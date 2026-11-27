@@ -13,7 +13,8 @@ docs/
 ```
 
 > 前缀含义：`v1` = 第一次全量（目标旅馆那轮）；`v1.1` = 清零接近奖励 + 朝向势函数；
-> `v1.2` = 修势函数采空 + 超时罚 dt 折扣 + 走廊放宽。当前生效参数见 `specs/agent_doing.md` **附录 A.0**。
+> `v1.2` = 修势函数采空 + 超时罚 dt 折扣 + 走廊放宽；`v1.3` = 势函数封口 + 驻留分步支付 +
+> 出口同价。**当前生效的系统全貌与参数见 [specs/architecture.md](specs/architecture.md)。**
 
 ---
 
@@ -21,6 +22,7 @@ docs/
 
 | 文件 | 内容 | 状态 |
 |---|---|---|
+| [architecture.md](specs/architecture.md) | **系统架构（活文档）**：时序、场景、路径管线、观测/动作、网络、算法、奖励、终止、参数速查、已知的坑 | **以代码为准的当前状态**；每次改动同步更新并追加 §14 变更记录 |
 | [agent_doing.md](specs/agent_doing.md) | B2W path-aware v2 重设计规格（Stage 0–G） | v1.0 正文冻结；**附录 A 是系统全貌，A.0 是 v1.2 当前口径**（A.1–A.12 写于 v1.1，对应条目已过期） |
 | [v1p1_next_plan.md](specs/v1p1_next_plan.md) | V1.1 下一步计划（qwen 文档梳理 + P0 实测裁决） | **已完成**：P0 已跑、P1 已实施；剩余项与风险见 `reports/v1p2_early_analysis_*.md` §5 |
 | [agent_do_qwen.md](specs/agent_do_qwen.md) | V1.1 执行手册（另一个模型提出） | **历史提案**：部分采纳，三处被证伪（裁决见 `v1p1_next_plan.md` §0） |
