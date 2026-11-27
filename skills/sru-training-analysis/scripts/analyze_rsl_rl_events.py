@@ -20,7 +20,7 @@ Usage
 
 Derived quantities (all use the run's own `params/env.yaml`, not hard-coded weights):
 
-    compl/ep      completions per episode = goal_reached_bonus * T / weight
+    compl/ep      completions per episode = goal_dwell_progress * T / bonus
     near$/ep      income from occupying the goal radius = (reach_goal + tight + soft) * T   [must be 0]
     head$/ep      heading_progress_to_path * T                    [a potential: |total| <= pi]
     toPaid        what one horizon timeout actually costs = time_out_penalty * T / timeout rate
@@ -67,6 +67,7 @@ GOAL_OCCUPANCY_TERMS = ("reach_goal", "reach_goal_xy_tight", "reach_goal_xy_soft
 # term -> config param used as a "per unit" divisor, so income can be reported in physical units
 PER_UNIT = {
     "progress_along_path": ("per_metre", "m"),
+    "goal_dwell_progress": (None, "completions"),
     "goal_reached_bonus": (None, "completions"),
 }
 
@@ -318,9 +319,16 @@ def derive(scalars, cfg, a: int, b: int) -> dict[str, float | None]:
         return None if v is None else v * T
 
     ep_len = wm("Train/mean_episode_length")
-    bonus = income("goal_reached_bonus")
-    w_bonus = w.get("goal_reached_bonus")
-    completions = bonus / w_bonus if (bonus is not None and w_bonus) else None
+    # v1.3 renamed the one-shot bonus to a dwell potential: the term now pays `bonus / 8` per dwell
+    # step, so its per-episode income is still exactly `bonus` per completion. v1.2 and earlier paid
+    # the weight itself once, so the divisor differs between the two.
+    if "goal_dwell_progress" in w:
+        bonus_total = cfg["params"].get("goal_dwell_progress", {}).get("bonus")
+        bonus = income("goal_dwell_progress")
+    else:
+        bonus_total = w.get("goal_reached_bonus")
+        bonus = income("goal_reached_bonus")
+    completions = bonus / bonus_total if (bonus is not None and bonus_total) else None
 
     near = 0.0
     near_terms = 0

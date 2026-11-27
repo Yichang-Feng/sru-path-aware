@@ -52,7 +52,16 @@ class B2WNavMDPORunnerCfg(RslRlOnPolicyRunnerCfg):
         value_loss_coef=0.02,
         use_clipped_value_loss=True,
         clip_param=0.2,
-        value_clip_param=0.2,
+        # 5.0, effectively off. With the default 0.2, `value_clipped = target + clamp(V - target,
+        # +-0.2)` and `torch.max` of the two squared errors means a sample whose value has moved
+        # more than 0.2 from the rollout value contributes *zero* gradient - so the critic can move
+        # at most 0.2 per iteration. Against returns of +25 / -50 that needs ~200 iterations before
+        # the value means anything: v1p2's explained variance was 0.002 / 0.003 / 0.072 / 0.155 /
+        # 0.303 / 0.534 / 0.722 at iterations 50 / 100 / 150 / 200 / 300 / 350 / 500, i.e. the
+        # policy spent its first 300 iterations optimising advantages that were essentially raw,
+        # uncentred returns. Not lowered alongside the other v1.3 fixes because they all land in the
+        # same run; see docs/reports/v1p2_early_analysis_2026-11-27.md section 8.
+        value_clip_param=5.0,
         # Entropy bonus annealed to zero: it must not keep pushing log_std up for the whole run.
         entropy_coef=0.001,
         entropy_schedule="cosine",

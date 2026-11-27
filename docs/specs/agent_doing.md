@@ -92,6 +92,16 @@
 走廊惩罚：`weight = −0.15`，`clamp(d_path − 0.5, 0, 1.5) × (relax_mask == 0)`
 
 ### 2.5 奖励表
+
+> **本表是 v1 的设计稿,之后又改了三轮;以
+> `sru-navigation-sim/isaaclab_nav_task/navigation/config/b2w/navigation_env_cfg.py::B2WRewardsCfg`
+> 为准。**
+> - **v1.1**：`reach_goal*` 三项全部置 0（目标旅馆,实测 34.2/回合）,新增 `velocity_at_goal −0.2`、
+>   `heading_progress_to_path 1.0`。
+> - **v1.2**：`time_out_penalty −250`（×dt 才是 −50）,走廊 0.5 → 1.5 m。
+> - **v1.3**：`goal_reached_bonus` → `goal_dwell_progress`(25 分 8 步付清,带高水位,不再是一次性赌注);
+>   `episode_termination −250`(撞墙与超时同价,堵掉提前退出套利);`value_clip_param 0.2 → 5.0`。
+> 依据见 `docs/reports/v1p2_early_analysis_2026-11-27.md` 的 §7–§9。
 | term | 旧 | **新** |
 |---|---|---|
 | `progress_along_path` | 0.05（百分比） | **1.2（米数）**，probability **1.0** |
@@ -822,7 +832,7 @@ actor
 | 1 | `lateral_movement` | −0.02 | −0.02 × \|v_y\| × 0.2 | 抑制横移 |
 | 2 | `rot_movement` | −1e-05 | 极小 | 抑制原地打转（数值上几乎可忽略） |
 | 0 | `joint_acc_l2_joint` | −1e-07 | 极小 | 关节二阶平滑 |
-| 4 | `episode_termination` | −50.0 | **−10/回合** | 任何原因终止都扣 |
+| 4 | `episode_termination` | −50.0 | **−10/回合** | 只算 `time_out=False` 的终止项（撞墙/侧翻），超时与完成不扣。v1.3 起因"撞墙比超时便宜 5 倍"改为 −250（实付 −50） |
 | 15 | `time_out_penalty` | −50.0 | **−10/超时回合** | 90 s 跑满 |
 
 **一局的收支（20 m 路径，理想情况）**

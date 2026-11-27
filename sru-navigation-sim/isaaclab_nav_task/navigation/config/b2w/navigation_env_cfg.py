@@ -38,15 +38,18 @@ class B2WRewardsCfg(RewardsCfg):
       progress_along_path : 1.2 per metre paid by the gated path tracker  ~+30
       progress (direct)   : 0.15 per metre of straight-line gain          ~+2.5
       heading_progress    : 1.0 per radian turned towards the path tangent ~+3 on a 180 deg start
-      goal_reached_bonus  : +25 one-shot on completing the 1.5 s dwell     +25
+      goal_dwell_progress : +25 total, paid 3.125 per dwell step           +25
       path_deviation      : -0.15 per metre beyond a 1.5 m corridor        ~0 when within 1.5 m
       velocity_at_goal    : -0.2 x speed inside 0.5 m                      -(arrive slowly)
-      time_out            : -50 on a true 90 s horizon timeout
+      time_out            : -50 on a true 90 s horizon timeout              -50
+      episode_termination : -50 on a crash / flip / fall                    -50
 
     **There is no positive reward for occupying the goal radius** (v1.1). Every `reach_goal*` term is
     weighted 0: a per-step income near the terminal state, combined with "completing ends the
     episode", makes "orbit the goal and never finish" the optimal policy - measured as 34.2/episode
-    of in-goal income against a 5.4 completion bonus in the v1 run.
+    of in-goal income against a 5.4 completion bonus in the v1 run. The v1.3 dwell potential below
+    is not an occupancy term: it pays each new dwell step once, through a high-water mark, so the
+    episode total stays bounded by 25 however long the robot mills around.
 
     The path term *dominates* the direct one (roughly 10:1 in favour of the path, instead of the
     previous 22:1 against it), which is what makes the path a binding constraint rather than a hint.
@@ -80,15 +83,23 @@ class B2WRewardsCfg(RewardsCfg):
     # rational policy is "stay inside, never finish" (measured: in-goal income 34.2/episode vs a
     # 5.4 completion bonus, 53 of 200 episodes stopping exactly one step short of the dwell).
     # A speed gate is not enough: a slow orbit still collects most of it. The only positive event
-    # near the goal now is the one-shot `goal_reached_bonus`; `velocity_at_goal` penalises loitering.
+    # near the goal now is the dwell potential below; `velocity_at_goal` penalises loitering.
     # `RewardManager` skips terms whose weight is 0, so nothing is even evaluated.
     reach_goal = RewTerm(
         func=mdp.reach_goal_direct,
         weight=0.0,
         params={"command_name": "robot_goal", "distance_threshold": 0.5},
     )
-    goal_reached_bonus = RewTerm(
-        func=mdp.goal_reached_bonus, weight=25.0, params={"command_name": "robot_goal"}
+    # v1.3: **partial credit instead of a one-shot pulse.** The all-or-nothing +25 turned "try to
+    # finish" into a bet: with a timeout at -50 and a crash at -10 the break-even success probability
+    # is p* = (C_crash - C_to) / (B - C_to) = 0.53, and v1p2 ran at p ~ 0.26 once its critic could see
+    # the -50 (crash rate 0.31 -> 0.49). Paying 3.125 for every new dwell step, bounded by a
+    # high-water mark, keeps the episode total at 25 while giving the braking behaviour a gradient:
+    # trying is then worth >= -50 + partial credit whatever p is, so it strictly dominates giving up.
+    goal_dwell_progress = RewTerm(
+        func=mdp.goal_dwell_progress,
+        weight=1.0,
+        params={"command_name": "robot_goal", "bonus": 25.0},
     )
     # Dense *negative* term inside the radius: it pays nothing for being there, but gives the
     # "arrive slowly" gradient that the zeroed shaping terms used to provide by accident.
@@ -144,6 +155,17 @@ class B2WRewardsCfg(RewardsCfg):
     # collecting path progress and heading income was cheaper than finishing (measured -5.93 per
     # episode in both v1 and v1.1 against a 0.6 timeout rate => -10 per timeout). -250 * 0.2 = -50.
     time_out_penalty = RewTerm(func=mdp.episode_time_out, weight=-250.0)
+
+    # v1.3: **crash and timeout must cost the same.** `mdp.is_terminated` reads
+    # `termination_manager.terminated`, which only collects the `time_out=False` terms
+    # (`base_contact`, `large_pitch_angle`) - this is the crash/flip price and nothing else. It paid
+    # -10 against a -50 horizon timeout, so giving up by driving into a wall was 5x cheaper than
+    # running out the clock: "walk the path, then crash" is worth about +9.7/episode, against
+    # -11.2 for attempting the dwell at p=0.26, which is why the crash rate tracked the success rate
+    # down in v1p2 (0.31 -> 0.49). At -50 for both exits, trying is worth
+    # `p*25 + (1-p)*(credit - 50)`, which beats crashing for every p because the partial dwell credit
+    # is never below zero. -250 * 0.2 = -50.
+    episode_termination = RewTerm(func=mdp.is_terminated, weight=-250.0)
 
 
 @configclass

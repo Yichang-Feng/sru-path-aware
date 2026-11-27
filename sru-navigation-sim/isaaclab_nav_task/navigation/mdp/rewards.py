@@ -128,18 +128,46 @@ def reach_goal_xyz(
     return reward
 
 
-def goal_reached_bonus(env: ManagerBasedRLEnv, command_name: str = "robot_goal") -> torch.Tensor:
-    """One-shot bonus paid on the single step the robot completes its goal dwell.
+def goal_dwell_progress(
+    env: ManagerBasedRLEnv,
+    command_name: str = "robot_goal",
+    bonus: float = 25.0,
+) -> torch.Tensor:
+    """Partial credit for the goal dwell, paid as a potential instead of an all-or-nothing pulse.
 
-    `RobotNavigationGoalCommand.goal_dwell_completed` is a one-step pulse set by
-    `terminations.at_goal_navigation` (which runs before the reward manager in `env.step()`), so this
-    term fires exactly once per successful episode and never on the same env twice.
+    The v1.1/v1.2 table paid the whole +25 on the single step the 8-step dwell completed and nothing
+    otherwise, so "try to finish" was a *bet*. With a timeout at -50 and a crash at -10, any success
+    probability below `p* = (C_crash - C_to) / (B - C_to) = 0.53` makes giving up the better move, and
+    v1p2 sat at `p ~ 0.26` once the critic could see the -50. The measured in-goal speed (1.26 m/s
+    p50) says the policy never learned to brake at all - widening the dwell tolerance would only
+    move `p` a little, not turn a bet into a climb.
 
-    The reward manager multiplies every term by `dt`, so the pulse is divided by `env.step_dt` here to
-    make the configured weight the actual one-shot amount (otherwise a "25" would pay 5).
+    This term pays `bonus / required_steps` for every *new* dwell step, tracked with a per-episode
+    high-water mark, which gives it three properties the pulse does not have:
+
+    * the episode total is bounded by `bonus` however long the robot mills around;
+    * leaving the radius resets `steps_at_goal` but not the high-water mark, so re-entering cannot
+      pay twice - it is a potential, not an occupancy reward;
+    * every step of braking toward the dwell is worth `bonus / 8`, which is the dense terminal
+      gradient the pulse never gave.
+
+    Because it is a potential (`F(s) = k * highwater(s)`) it reshapes without changing the optimal
+    policy. The reward manager multiplies every term by `dt`; the divide below cancels that so the
+    configured `bonus` is the actual episode total.
     """
     goal_cmd: RobotNavigationGoalCommand = env.command_manager.get_term(command_name)
-    return goal_cmd.goal_dwell_completed.float() / env.step_dt
+    steps = goal_cmd.steps_at_goal
+    highwater = getattr(env, "_goal_dwell_highwater", None)
+    if highwater is None or highwater.shape != steps.shape:
+        highwater = torch.zeros_like(steps)
+    # A new episode starts the mark from zero: the carried-over value belongs to the previous
+    # episode's goal, and `steps_at_goal` was reset along with the episode.
+    highwater = torch.where(env.episode_length_buf <= 1, torch.zeros_like(steps), highwater)
+    new_highwater = torch.maximum(highwater, steps)
+    delta = new_highwater - highwater
+    env._goal_dwell_highwater = new_highwater
+    per_step = bonus / max(int(goal_cmd.required_steps_at_goal), 1)
+    return delta * per_step / env.step_dt
 
 
 def path_deviation_penalty(
@@ -298,6 +326,14 @@ def heading_progress_to_path(
     Keeping a reference that only moves by the amount actually paid makes the episode total exactly
     `ref_0 - ref_T`, and clamping that reference to `[0, pi]` bounds it to `[-pi, pi]` while every
     single step still pays at most `max_step_rad`.
+
+    **The fade multiplies the state, never the payment.** v1.2 paid `fade * delta` while integrating
+    the unfaded error, so the total was `sum(fade_t * delta_t) != ref_0 - ref_T`: an error grown
+    inside the fade radius is charged at a discount and repaired outside it at full price, and the
+    total then drifts with the time spent near the goal (same start and end state, 121 / 181 / 301
+    steps: 1.29 / 1.41 / 1.67 paid against 1.20 of true change; closing ten laps around the goal with
+    zero true change paid -1.39 instead of 0). Folding it into the integrated state restores the
+    telescoping at any length and gives the approach shaping inside the radius for free.
     """
     import math  # noqa: PLC0415
 
@@ -306,26 +342,30 @@ def heading_progress_to_path(
     direction = local[:, -1, :2]
     err = torch.atan2(direction[:, 1], direction[:, 0]).abs()  # [0, pi]
 
+    # Heading matters less the closer the goal is: the fade keeps the term from fighting the goal
+    # attraction in the terminal region. It belongs on the *state* (see the docstring).
+    dist_goal = torch.norm(goal_cmd._get_unscaled_command()[:, :2], dim=1)
+    fade = torch.clamp(dist_goal / max(fade_distance_m, 1e-6), 0.0, 1.0)
+    q = fade * err  # in [0, pi]: err is, and fade <= 1
+
     ref = getattr(env, "_prev_path_heading_err", None)
     if ref is None or ref.shape != err.shape:
         # First call (or a different env batch): nothing has been paid yet, so anchor the reference.
-        env._prev_path_heading_err = err.clone()
+        env._prev_path_heading_err = q.clone()
         return torch.zeros_like(err)
 
-    delta = torch.clamp(ref - err, -max_step_rad, max_step_rad)
+    delta = torch.clamp(ref - q, -max_step_rad, max_step_rad)
     ref = torch.clamp(ref - delta, 0.0, math.pi)
-    # A new episode re-anchors the reference to the live error: the carried-over value belongs to the
+    # A new episode re-anchors the reference to the live state: the carried-over value belongs to the
     # previous episode's path and would otherwise pay (or charge) a spurious jump.
     fresh = env.episode_length_buf <= 1
-    ref = torch.where(fresh, err, ref)
+    ref = torch.where(fresh, q, ref)
     delta = torch.where(fresh, torch.zeros_like(delta), delta)
     env._prev_path_heading_err = ref
 
-    dist_goal = torch.norm(goal_cmd._get_unscaled_command()[:, :2], dim=1)
-    fade = torch.clamp(dist_goal / max(fade_distance_m, 1e-6), 0.0, 1.0)
     # Divided by dt so the configured weight is "reward per radian turned" - the reward manager
     # multiplies every term by dt again.
-    return fade * delta / env.step_dt
+    return delta / env.step_dt
 
 
 def velocity_at_goal_penalty(

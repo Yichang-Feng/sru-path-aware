@@ -352,4 +352,68 @@ V_try = 25p + (1-p)(9.4 - 50) = 65.6p - 40.6   vs   V_crash = -10   =>   p > 0.4
 本轮仍**不改代码**。待定项只有一件：是否把 1（驻留势函数）/ 2（fade 进势里）/ 3（出口价差）
 成批实施，并附上面 8.5 的两条单测。
 
+---
+
+## 9. v1.3 已实施（2026-11-27，用户批准后）
+
+四处改动 + 一条分析工具修正，全部落地，**没有动观测维度、`step()` 时序、`reward_shifting_value`**。
+
+### 9.1 改了什么
+
+| # | 文件 | 改动 | 依据 |
+|---|---|---|---|
+| 1 | `mdp/rewards.py::heading_progress_to_path` | `fade` 乘进被积分的状态 `q = fade * err`，支付就是 `delta`；`fresh` 分支锚到 `q` | §8.1–8.5 |
+| 2 | `mdp/rewards.py::goal_dwell_progress`（新）、`b2w/navigation_env_cfg.py` | 替代 `goal_reached_bonus`：25 分按 8 步支付，带高水位 | §7.4-1、§8.7 |
+| 3 | `b2w/navigation_env_cfg.py::episode_termination` | −50 → **−250**（实付 −10 → **−50**），撞墙/侧翻与超时同价 | §8.6 |
+| 4 | `b2w/agents/rsl_rl_cfg.py::value_clip_param` | 0.2 → **5.0**（实质关闭） | §7.1-2、§8.8 |
+| 5 | `skills/.../analyze_rsl_rl_events.py` | `comp` 改用 `goal_dwell_progress / bonus`，同时兼容旧 run 的 `goal_reached_bonus` | 改名 |
+
+### 9.2 改完之后的终端经济学
+
+| 结果 | v1.2 | **v1.3** |
+|---|---:|---:|
+| 完成 8 步驻留 | +25（一次性） | **+25（每步 +3.125）** |
+| 撞墙 / 侧翻 | −10 | **−50** |
+| 90 s 超时 | −50 | −50 |
+
+三个不变量现在都成立：
+
+1. **驻留总额 ≤ 25**：高水位单调不减，出圈再进不重复计费；
+2. **朝向项总额 = `q_0 - q_T`**，与回合长度无关（不再有 1.19 → 2.62 那种漂移）；
+3. **放弃没有任何便宜可占**：撞墙与超时同价，"尝试"恒 ≥ −50 + 部分信用，
+   所以**无论成功率多低，尝试都弱优于放弃**——这正是外部分析想要的 ∀p 弱占优，
+   通过拉平出口价直接拿到，而不是靠假设失败支路恰好落在撞墙上。
+
+### 9.3 单测
+
+`pytest sru-navigation-sim/tests/test_path_pipeline.py` → **35 passed**（原 32 条 + 新 3 条）。
+
+新增三条都验证过**在改动前会失败**：
+
+| 测试 | 旧实现 | 新实现 |
+|---|---:|---:|
+| `test_v13_heading_potential_is_independent_of_episode_length` | 60 步 +1.122 / 180 步 +1.724 | 两者都是 +1.008 |
+| `test_v13_heading_potential_pays_nothing_for_a_terminal_wiggle` | +0.181 | 0.000 |
+| `test_v13_dwell_potential_pays_partial_credit_and_never_repays` | 无此函数 | 8 步各 3.125，总额 25，出圈重进不再付 |
+
+另加 `test_v13_crash_costs_the_same_as_a_timeout`。
+
+### 9.4 下一轮要看什么
+
+| 量 | 现在（v1p2） | 修好后应看到 |
+|---|---|---|
+| 圈内速度 p50 | 1.26 m/s（v1.1 eval） | **下降**——这是刹车学会了的唯一硬证据 |
+| `Episode_Termination/base_contact` | 0.31 → 0.49 | 下降（它现在既是失败率也是套利指纹） |
+| `head`（每回合） | 1.19 → 2.62，随 ep_len 涨 | 与 ep_len **解耦**，约等于 `E[ref_0] ≈ 1.57` 以下 |
+| `head` 上界 | 判据 `≤ π` 太松 | 应当 ≤ π **且** 长回合不多收 |
+| `Loss/explained_variance` | 0.002(50) → 0.72(500) | 前 100 轮就过 0.5 |
+| `paid_m` | 13.9–15.5 m | 保持即可，**不要动路径奖励** |
+
+### 9.5 没做的
+
+- 观测补 `s_track/L`、`s_reward/L`、`gate_open`（三维）——与"不再增加观测维"的决定冲突，暂缓；
+- 重写 `step()` 让度量与奖励对齐当步——改动面大，暂缓；
+- `time_step_cost` 接线、`reward_shifting_value 0.05 → 0`——量级小，未纳入。
+
+
 

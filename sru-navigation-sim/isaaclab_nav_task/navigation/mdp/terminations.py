@@ -180,8 +180,9 @@ def at_goal_navigation(
     in_radius = xy_error < distance_threshold
 
     if reset_on_exit:
-        # ManagerBasedRLEnv.step() computes terminations *before* rewards, so both the counter and the
-        # one-step pulse updated here are what `goal_reached_bonus` sees on this very step.
+        # ManagerBasedRLEnv.step() computes terminations *before* rewards, so the counter (read by
+        # `goal_dwell_progress`) and the one-step pulse (read by nothing but the failure statistics)
+        # are what the reward manager sees on this very step.
         steps = torch.where(
             in_radius, goal_cmd_generator.steps_at_goal + 1.0, torch.zeros_like(goal_cmd_generator.steps_at_goal)
         )

@@ -392,7 +392,8 @@ class RobotNavigationGoalCommand(CommandTerm):
         self.steps_at_goal = torch.zeros(self.num_envs, device=self.device)
         self.time_at_goal = torch.zeros(self.num_envs, device=self.device)
         self.required_steps_at_goal = int(round(GOAL_DWELL_TIME_S / self.env.step_dt))
-        # Single-step pulse on the step the dwell requirement is met (read by `goal_reached_bonus`).
+        # Single-step pulse on the step the dwell requirement is met. `goal_dwell_progress` reads
+        # `steps_at_goal` instead (it pays partial credit); this pulse is kept for statistics only.
         self.goal_dwell_completed = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         # Fraction of episodes whose clock ran out while the robot happened to be inside the radius.
         # Not a success under the v1.1 rule (a completion always ends the episode first), but a direct

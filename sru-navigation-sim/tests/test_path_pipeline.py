@@ -449,23 +449,43 @@ def test_dwell_requires_consecutive_steps():
     assert fired == [False] * 7 + [True], "termination must happen exactly on the 8th consecutive step"
 
 
-def test_dwell_pulse_is_single_step():
-    from isaaclab_nav_task.navigation.mdp.rewards import goal_reached_bonus
+def test_v13_dwell_potential_pays_partial_credit_and_never_repays():
+    """v1.3 - the dwell pays 25/8 per new step (bounded by 25), and leaving the radius cannot reset it.
+
+    The all-or-nothing pulse made "try to finish" a bet whose break-even success probability was
+    0.53; partial credit makes trying worth at least the credit whatever that probability is.
+    """
+    from isaaclab_nav_task.navigation.mdp.rewards import goal_dwell_progress
     from isaaclab_nav_task.navigation.mdp.terminations import at_goal_navigation
 
     goal = FakeGoalCommand()
     set_distance(goal, 0.4)
     env = dwell_env(0.4, goal)
+    env.episode_length_buf = torch.tensor([10], dtype=torch.long)  # mid-episode, not the anchor step
 
-    bonuses = []
-    for _ in range(10):
+    paid = []
+    for _ in range(8):
         at_goal_navigation(env, reset_on_exit=True)
-        bonuses.append(float(goal_reached_bonus(env)))
+        paid.append(float(goal_dwell_progress(env)) * 0.2)  # the reward manager multiplies by dt
 
-    nonzero = [b for b in bonuses if b > 0]
-    assert len(nonzero) == 1, f"expected exactly one bonus pulse, got {bonuses}"
-    # `weight * value * dt` must equal the configured 25.0 one-shot amount
-    assert nonzero[0] * 0.2 * 25.0 == pytest.approx(25.0)
+    assert paid == pytest.approx([3.125] * 8), paid
+    assert sum(paid) == pytest.approx(25.0), "the episode total must still be the configured 25"
+
+    # Leaving the radius zeroes the counter but not the high-water mark: no second payout.
+    set_distance(goal, 3.0)
+    at_goal_navigation(env, reset_on_exit=True)
+    assert float(goal_dwell_progress(env)) == pytest.approx(0.0)
+    set_distance(goal, 0.4)
+    for _ in range(8):
+        at_goal_navigation(env, reset_on_exit=True)
+        assert float(goal_dwell_progress(env)) == pytest.approx(0.0), (
+            "re-entering the radius must not pay again"
+        )
+
+    # A new episode starts the mark over.
+    env.episode_length_buf = torch.tensor([1], dtype=torch.long)
+    goal.steps_at_goal = torch.tensor([1.0])
+    assert float(goal_dwell_progress(env)) * 0.2 == pytest.approx(3.125)
 
 
 # ---------------------------------------------------------------------------
@@ -486,11 +506,29 @@ def test_reward_economics_moving_beats_standing():
     standing = weights["time_out_penalty"] * dt  # timeout on the horizon, nothing else happens
     path_reward = weights["progress_along_path"] * 25.0  # per_metre=True: weight * metres
     direct_reward = weights["progress"] * 20.0
-    completing = path_reward + weights["goal_reached_bonus"] + weights["reach_goal"] * dt * 8 + direct_reward
+    completing = path_reward + cfg.goal_dwell_progress.params["bonus"] + weights["reach_goal"] * dt * 8 + direct_reward
 
     assert standing == pytest.approx(-50.0), "a horizon timeout must cost the configured -50, not -10"
     assert completing > 50.0, completing
     assert path_reward > 5.0 * direct_reward, "the path term must dominate the direct-goal term"
+
+
+def test_v13_crash_costs_the_same_as_a_timeout():
+    """v1.3 - no exit is cheaper than another, so "give up and crash" stops being an arbitrage.
+
+    `mdp.is_terminated` reads `termination_manager.terminated`, which only holds the `time_out=False`
+    terms, so `episode_termination` is the crash/flip price. At -10 against a -50 timeout, "walk the
+    path then crash" (+9.7/episode) beat "attempt the dwell" (-11.2) whenever p < 0.53, and v1p2's
+    crash rate rose with the success rate falling.
+    """
+    from isaaclab_nav_task.navigation.config.b2w.navigation_env_cfg import B2WRewardsCfg
+
+    cfg = B2WRewardsCfg()
+    dt = 0.2
+    crash = cfg.episode_termination.weight * dt
+    timeout = cfg.time_out_penalty.weight * dt
+    assert crash == pytest.approx(-50.0), f"a crash must cost -50, got {crash}"
+    assert crash == pytest.approx(timeout), "the two exit prices must be identical"
 
 
 # ---------------------------------------------------------------------------
@@ -596,7 +634,7 @@ def test_b2w_and_go2w_get_identical_v2_layers():
         weights = {n: t.weight for n, t in cfg.rewards.__dict__.items() if hasattr(t, "weight")}
         assert weights["progress_along_path"] == pytest.approx(1.2)
         assert weights["progress"] == pytest.approx(0.15)
-        assert weights["goal_reached_bonus"] == pytest.approx(25.0)
+        assert weights["goal_dwell_progress"] == pytest.approx(1.0)
         assert weights["path_deviation_penalty"] == pytest.approx(-0.15)
         # -250, not -50: the reward manager multiplies every term by dt (0.2), so -250 * 0.2 = -50.
         assert weights["time_out_penalty"] == pytest.approx(-250.0)
@@ -659,7 +697,8 @@ def test_v11_proximity_rewards_are_zeroed():
     assert cfg.reach_goal_xy_soft.weight == 0.0
     # the dense brake gradient and the completion bonus are what is left near the goal
     assert cfg.velocity_at_goal.weight == pytest.approx(-0.2)
-    assert cfg.goal_reached_bonus.weight == pytest.approx(25.0)
+    assert cfg.goal_dwell_progress.weight == pytest.approx(1.0)
+    assert cfg.goal_dwell_progress.params["bonus"] == pytest.approx(25.0)
     assert cfg.heading_progress_to_path.weight == pytest.approx(1.0)
 
 
@@ -852,6 +891,56 @@ def test_v11_heading_potential_is_bounded_under_a_sawtooth():
             total += float(reward_fn(env)) * 0.2
     assert total <= math.pi + 1e-6, f"sawtooth earned {total:.2f} rad, must stay within pi"
     assert total >= -math.pi - 1e-6
+
+
+def test_v13_heading_potential_is_independent_of_episode_length():
+    """v1.3 - `fade` must multiply the integrated state, or the total stops telescoping.
+
+    v1.2 paid `fade * delta` while integrating the unfaded error. The episode total was then
+    `sum(fade_t * delta_t)`, which grows with the time spent inside the 1 m fade radius: the v1p2
+    log reports 1.19 rad at 84-step episodes and 2.62 at 224-step ones, against a theoretical mean
+    of `E[ref_0] = pi/2`. Same start, same end, different length must now pay the same.
+    """
+    import math
+
+    def episode(wiggle_steps: int) -> float:
+        env, goal, reward_fn = heading_env(distance=4.0)
+        goal.direction = (math.cos(1.2), math.sin(1.2))
+        reward_fn(env)  # seed
+        total = 0.0
+        for k in range(1, 41):  # approach: err 1.2 -> 0.35, dist 4.0 -> 0.55
+            f = k / 40.0
+            angle = 1.2 - 0.85 * f
+            set_distance(goal, 4.0 - 3.45 * f)
+            goal.direction = (math.cos(angle), math.sin(angle))
+            total += float(reward_fn(env)) * 0.2
+        for k in range(1, wiggle_steps + 1):  # antiphase wiggle inside the fade radius
+            s = math.sin(2.0 * math.pi * k / 12.0)
+            goal.direction = (math.cos(0.35 + 0.25 * s), math.sin(0.35 + 0.25 * s))
+            set_distance(goal, 0.55 - 0.30 * s)
+            total += float(reward_fn(env)) * 0.2
+        return total
+
+    short, long = episode(60), episode(180)
+    assert short == pytest.approx(long, abs=1e-4), (
+        f"same start and end paid {short:.3f} over 60 wiggle steps and {long:.3f} over 180"
+    )
+
+
+def test_v13_heading_potential_pays_nothing_for_a_terminal_wiggle():
+    """v1.3 - a whole number of antiphase cycles inside the fade radius must net exactly zero."""
+    import math
+
+    env, goal, reward_fn = heading_env(distance=0.55)
+    goal.direction = (math.cos(0.35), math.sin(0.35))
+    reward_fn(env)  # seed at the same state the cycles return to
+    total = 0.0
+    for k in range(1, 37):  # 3 cycles of 12 steps
+        s = math.sin(2.0 * math.pi * k / 12.0)
+        goal.direction = (math.cos(0.35 + 0.25 * s), math.sin(0.35 + 0.25 * s))
+        set_distance(goal, 0.55 - 0.30 * s)
+        total += float(reward_fn(env)) * 0.2
+    assert total == pytest.approx(0.0, abs=1e-4), f"a closed wiggle paid {total:+.4f}"
 
 
 def test_v11_deviation_corridor_leaves_room_to_walk_around_an_obstacle():
