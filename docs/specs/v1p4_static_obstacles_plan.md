@@ -514,3 +514,43 @@ FPN 有感受野，sub-cell 的物体仍可能推动邻格激活——**这是�
 | 5 | "贴墙目标停不进圈"过强 | **采纳**。0.76 m 是充分非必要条件；并加入 goal–wall 距离分桶这一项便宜核查 | §6.1.3 |
 | 6 | 部署跨段要重置 SRU hidden | **采纳**，并补充：`num_envs=1` 时 `use_random_init=True` 的随机索引恒为 0，**reset 实际无效** | §1.1 |
 | 7 | `place_obstacles` 缺具体算法 | **采纳**，补 distance-transform + 分层抽样方案 | §6.2.5 |
+
+---
+
+## 13. 实施前的最后清单（2026-11-27 复核）
+
+### 13.1 已核实可用的实施锚点
+
+| 事项 | 结论 |
+|---|---|
+| 障碍物注入点 | `terrains/patches.py:212`：`z_gen = func(difficulty, cfg)` 之后、`heights[border:-border] = z_gen` 之前。每个子地形 tile 调一次 |
+| 子地形如何区分 | `HfMazeTerrainCfg` 的字段就够：`stairs=True`（楼梯块）、`dynamic_obstacles=True`（坑块）。**只在这两个都为 False 的块上放障碍**，即 `maze` 与 `non_maze` |
+| 障碍会不会变成斜坡 | 不会。`_patched_height_field_to_mesh` 直接对高度场建网格，第 4 个参数 `block_size=20` 是**网格简化块大小**、不是坡度阈值；0.5 m 跨一格的高差会生成**竖直面** |
+| 规划侧读哪个属性 | `prm.py:141` 读 `terrain._height_field_visual[tile_id]`；新增 `_height_field_planning` 并在此处切换 |
+| 掩码/目标域在哪改 | `patches.py:305` 把 `height_field_*` 收集进 `_height_field_storage`；障碍膨胀要插在**收集之后、挂到 importer 之前** |
+| 楼梯块内部仍有楼梯 | `maze` 的 `add_stairs_to_maze=True`，所以除了按块类型排除，还要保留 §6.2.4 的**局部高差守卫**（3 个航点内 |dz| > 0.15 m 不放） |
+
+### 13.2 实现时仍需定的三个小决定（附推荐默认值）
+
+1. **`pinch_mask` 用 world 还是 plan 的 clearance** → 推荐 **plan**。障碍段已经被标 `inv`，而
+   `relax = inv | (...)` 已经豁免了走廊惩罚；让障碍去制造 pinch 只会改变"噪声跳过哪些航点"，
+   收益小、副作用不明。
+2. **`chord_hits_obstacle` 的采样** → Bresenham 逐格，步长 1 cell，与 `prm.segment_passable`
+   的格扫一致。
+3. **障碍掩码如何暴露给度量** → 挂 `terrain._height_field_obstacle_mask[tile_id]`，
+   命令项与 `eval_policy.py` 都从这里读。
+
+### 13.3 必须先测的两个参数
+
+§8.1 的探针 A（通道净宽直方图）与 B（VAE 潜特征敏感性）。**结构不依赖它们，
+但 §7 的尺寸分布与高度下限依赖**——所以先跑探针可以让第一轮就有正确的参数，而不是先撞一次。
+
+### 13.4 原稿缺口：eval 侧的障碍覆盖
+
+`eval_policy.py` 用 `--terrain_rows 4 --terrain_cols 12`（48 块），子地形按 0.3/0.2/0.3/0.2 分配，
+所以只有约 **24 块**可能带障碍（`maze` + `non_maze`）。再乘上"路径是否真的经过障碍物"，
+eval 里"障碍回合"的占比可能远低于 50%。
+
+**实现时要一并做**：eval 启动日志打印"带障碍的块数 / 48"与"该局路径经过障碍物的比例"；
+如果后者 < 25%，给 eval 一个 `--force_obstacle_tiles` 开关，把 48 块里固定若干块设为带障碍的 `maze`。
+否则 `passed_obstacle` 与障碍分档会因为样本太少而没有统计意义。
