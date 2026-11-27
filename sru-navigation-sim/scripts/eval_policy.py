@@ -56,6 +56,19 @@ parser.add_argument(
     ),
 )
 parser.add_argument("--dump_json", type=str, default=None, help="Per-episode records (JSON) path.")
+parser.add_argument(
+    "--ablate_depth",
+    choices=("none", "shuffle", "zero"),
+    default="none",
+    help=(
+        "Depth-channel ablation. 'shuffle' permutes the encoded depth features across environments "
+        "(same marginal distribution, correlation with the scene destroyed); 'zero' blanks them. "
+        "Both answer one question: does the policy's behaviour depend on the depth channel at all, "
+        "or has it learned to read a blockage off the path's shape instead? The training distribution "
+        "only ever blocks the route by pushing a waypoint into a wall, which is visible in the path "
+        "observation, so a policy that ignores depth can still look competent there."
+    ),
+)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, _ = parser.parse_known_args()
 
@@ -439,6 +452,31 @@ def summarise(records):
     return {"all": agg(records), **{tile: agg(rows) for tile, rows in by_tile.items()}}
 
 
+def depth_span(env) -> tuple[int, int]:
+    """`(start, stop)` of the encoded depth term inside the flattened policy observation."""
+    mgr = env.unwrapped.observation_manager
+    offset = 0
+    for name, shape in zip(mgr.active_terms["policy"], mgr.group_obs_term_dim["policy"]):
+        n = int(np.prod(shape))
+        if "depth" in name or "image" in name:
+            return offset, offset + n
+        offset += n
+    raise RuntimeError(f"no depth term among {mgr.active_terms['policy']}")
+
+
+def ablate_depth(obs, span: tuple[int, int], mode: str):
+    """Overwrite the depth slice of `obs` in place (see `--ablate_depth`)."""
+    if mode == "none":
+        return obs
+    lo, hi = span
+    if mode == "zero":
+        obs[:, lo:hi] = 0.0
+    else:
+        perm = torch.randperm(obs.shape[0], device=obs.device)
+        obs[:, lo:hi] = obs[perm, lo:hi].clone()
+    return obs
+
+
 def main():
     spec = gym.spec(args_cli.task)
     env_cfg = spec.kwargs.get("env_cfg_entry_point")()
@@ -481,6 +519,14 @@ def main():
     if hasattr(obs, "keys"):
         obs = obs["policy"]
 
+    span = depth_span(env) if args_cli.ablate_depth != "none" else (0, 0)
+    if args_cli.ablate_depth != "none":
+        print(
+            f"[eval] depth ablation '{args_cli.ablate_depth}' on obs slice [{span[0]}:{span[1]}]",
+            flush=True,
+        )
+    ablate_depth(obs, span, args_cli.ablate_depth)
+
     tracker = EpisodeTracker(env)
     steps = 0
     while simulation_app.is_running() and not tracker.done and steps < args_cli.max_steps:
@@ -491,6 +537,7 @@ def main():
             obs = obs[0]
         if hasattr(obs, "keys"):
             obs = obs["policy"]
+        ablate_depth(obs, span, args_cli.ablate_depth)
         tracker.observe()
         steps += 1
 
