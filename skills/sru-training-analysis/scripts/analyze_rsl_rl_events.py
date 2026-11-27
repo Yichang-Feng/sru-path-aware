@@ -20,7 +20,9 @@ Usage
 
 Derived quantities (all use the run's own `params/env.yaml`, not hard-coded weights):
 
-    compl/ep      completions per episode = goal_dwell_progress * T / bonus
+    compl/ep      completions per episode, from Episode_Termination/early_termination (exact rule);
+                  falls back to goal_dwell_progress * T / bonus (or the v1.2 goal_reached_bonus) when
+                  the termination rate is missing
     near$/ep      income from occupying the goal radius = (reach_goal + tight + soft) * T   [must be 0]
     head$/ep      heading_progress_to_path * T                    [a potential: |total| <= pi]
     toPaid        what one horizon timeout actually costs = time_out_penalty * T / timeout rate
@@ -319,16 +321,19 @@ def derive(scalars, cfg, a: int, b: int) -> dict[str, float | None]:
         return None if v is None else v * T
 
     ep_len = wm("Train/mean_episode_length")
-    # v1.3 renamed the one-shot bonus to a dwell potential: the term now pays `bonus / 8` per dwell
-    # step, so its per-episode income is still exactly `bonus` per completion. v1.2 and earlier paid
-    # the weight itself once, so the divisor differs between the two.
-    if "goal_dwell_progress" in w:
-        bonus_total = cfg["params"].get("goal_dwell_progress", {}).get("bonus")
-        bonus = income("goal_dwell_progress")
-    else:
-        bonus_total = w.get("goal_reached_bonus")
-        bonus = income("goal_reached_bonus")
-    completions = bonus / bonus_total if (bonus is not None and bonus_total) else None
+    # The completion rate is read from the dwell *termination*, which is the rule itself and is exact
+    # for every run. The income-based derivation is only a fallback: from v1.3 on, `goal_dwell_progress`
+    # pays partial credit, so its income divided by the bonus is the *mean dwell fraction*, not the
+    # fraction of episodes that finished (v1p3 at iteration 500: income implies 0.50, the rule says 0.40).
+    completions = wm("Episode_Termination/early_termination")
+    if completions is None:
+        if "goal_dwell_progress" in w:
+            bonus_total = cfg["params"].get("goal_dwell_progress", {}).get("bonus")
+            bonus = income("goal_dwell_progress")
+        else:
+            bonus_total = w.get("goal_reached_bonus")
+            bonus = income("goal_reached_bonus")
+        completions = bonus / bonus_total if (bonus is not None and bonus_total) else None
 
     near = 0.0
     near_terms = 0
