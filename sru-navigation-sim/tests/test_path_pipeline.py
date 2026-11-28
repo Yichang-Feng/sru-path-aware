@@ -640,7 +640,7 @@ def test_b2w_and_go2w_get_identical_v2_layers():
         assert weights["time_out_penalty"] == pytest.approx(-250.0)
         assert weights["time_out_penalty"] * 0.2 == pytest.approx(-50.0)
         assert weights["heading_progress_to_path"] == pytest.approx(1.0)
-        assert weights["velocity_at_goal"] == pytest.approx(-0.2)
+        assert weights["velocity_at_goal"] == pytest.approx(-1.0)  # v1.4: was -0.2, too weak
 
         # `joint_acc_l2_joint` is inherited from the shared base `RewardsCfg`, whose regexes are the
         # AoW-D ones; every task that adopts the path-aware reward set must re-point them, otherwise
@@ -696,7 +696,7 @@ def test_v11_proximity_rewards_are_zeroed():
     assert cfg.reach_goal_xy_tight.weight == 0.0
     assert cfg.reach_goal_xy_soft.weight == 0.0
     # the dense brake gradient and the completion bonus are what is left near the goal
-    assert cfg.velocity_at_goal.weight == pytest.approx(-0.2)
+    assert cfg.velocity_at_goal.weight == pytest.approx(-1.0)  # v1.4: was -0.2, too weak
     assert cfg.goal_dwell_progress.weight == pytest.approx(1.0)
     assert cfg.goal_dwell_progress.params["bonus"] == pytest.approx(25.0)
     assert cfg.heading_progress_to_path.weight == pytest.approx(1.0)
@@ -1000,3 +1000,60 @@ def test_v11_log_std_schedule_reaches_the_final_wall_by_3600():
     assert fake.current_log_std_max == pytest.approx(-1.0)
     MDPO._update_log_std_bounds(fake, 4000)
     assert fake.current_log_std_max == pytest.approx(-1.0)
+
+
+# ---------------------------------------------------------------------------
+# v1.4: the dwell must pay for stopping, not for being there
+# ---------------------------------------------------------------------------
+
+
+def test_v14_dwell_step_requires_a_stopped_robot():
+    """v1.4 - "inside the radius" alone is the loophole v1p3 drove through.
+
+    It entered the 0.5 m circle at 1.2-1.7 m/s, braked by commanding reverse, and was carried out
+    the far side - a +-0.6 m pendulum with the streak capped at 5-7 of 8. A step spent passing
+    through was worth exactly as much as a step spent standing still, so nothing paid for stopping.
+    """
+    from isaaclab_nav_task.navigation.mdp.terminations import at_goal_navigation
+
+    def fresh(speed: float):
+        goal = FakeGoalCommand()
+        set_distance(goal, 0.4)  # well inside the radius
+        env = dwell_env(0.4, goal)
+        env.scene = {"robot": FakeRobot(lin=(speed, 0.0, 0.0))}
+        return env, goal
+
+    env, goal = fresh(1.4)
+    fired = [bool(at_goal_navigation(env, reset_on_exit=True, speed_threshold=0.25).item()) for _ in range(8)]
+    assert fired == [False] * 8
+    assert int(goal.steps_at_goal.item()) == 0, "a step taken at 1.4 m/s must not count toward the dwell"
+
+    env, goal = fresh(0.05)
+    fired = [bool(at_goal_navigation(env, reset_on_exit=True, speed_threshold=0.25).item()) for _ in range(8)]
+    assert fired == [False] * 7 + [True], fired
+
+    # Default (0.0) disables the gate, which is what keeps the Go2W legacy rule unchanged.
+    env, goal = fresh(1.4)
+    at_goal_navigation(env, reset_on_exit=True)
+    assert int(goal.steps_at_goal.item()) == 1
+
+
+def test_v14_goal_radius_brake_term_and_dwell_agree():
+    """The radius the dwell uses, the radius the brake penalty covers and the env wiring must match."""
+    from isaaclab_nav_task.navigation.config import path_aware
+    from isaaclab_nav_task.navigation.config.b2w.navigation_env_cfg import (
+        B2WNavigationEnvCfg,
+        B2WRewardsCfg,
+    )
+
+    assert path_aware.GOAL_RADIUS_M == pytest.approx(0.8)
+    assert path_aware.GOAL_STOP_SPEED_MPS == pytest.approx(0.25)
+
+    rewards = B2WRewardsCfg()
+    assert rewards.velocity_at_goal.weight == pytest.approx(-1.0)
+    assert rewards.velocity_at_goal.params["distance_threshold"] == pytest.approx(path_aware.GOAL_RADIUS_M)
+
+    params = B2WNavigationEnvCfg().terminations.early_termination.params
+    assert params["distance_threshold"] == pytest.approx(path_aware.GOAL_RADIUS_M)
+    assert params["speed_threshold"] == pytest.approx(path_aware.GOAL_STOP_SPEED_MPS)
+    assert params["reset_on_exit"] is True

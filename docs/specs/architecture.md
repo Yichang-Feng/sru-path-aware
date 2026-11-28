@@ -34,8 +34,19 @@
 - 环境/场景/时序 → §2、§3
 - 路径管线 → §4
 
-单测在 `sru-navigation-sim/tests/test_path_pipeline.py`（当前 35 条），
+单测在 `sru-navigation-sim/tests/`（当前 35 条），
 跑法：`PYTHONPATH="$PWD/sru-navigation-learning:$PWD/sru-navigation-sim" ~/miniforge3/envs/sru-pathaware/bin/python -m pytest sru-navigation-sim/tests -q`。
+
+### 0.3 同步是强制的，不是自觉
+
+- `CLAUDE.md` §1 把上面的映射写成工作规则，每个会话都会读到；
+- `.githooks/pre-commit`（+ `scripts/check_arch_sync.py`）在**提交时**检查：
+  暂存区里有被监视目录的改动、却没有本文件 → 拒绝提交，并打印"哪个文件对应哪一节"。
+  启用：`git config core.hooksPath .githooks`（`setup.sh` 会做）。确实是纯注释/格式化时
+  用 `ARCH_SKIP=1 git commit ...` 放行；
+- `/arch-sync` 这个 slash command 是"照着 diff 更新本文件"的固定流程；
+- `scripts/dump_env_cfg.py` 打印**实例化后**的奖励表/终止项/观测顺序，用来核对 §5、§9、§10
+  里的数字（Isaac Kit 会吞 stdout，所以写 `/tmp/b2w_env_cfg.md` 再 cat）。
 
 ---
 
@@ -395,7 +406,7 @@ loss_i = PPO_loss_i + distill_coef · KL(π_i || π_j)
 | `progress`（直连） | 0.15 | 0.15 / 米 | 直接朝目标的位移 | v1 里它压过路径项 22:1 → 无视路径 |
 | `heading_progress_to_path` | **1.0** | 1.0 / 弧度 | 转向路径切线的势函数 | 势函数不封闭 → 15.4/回合 |
 | `goal_dwell_progress` | **1.0** | 25 分按 8 步付 | 终端：刹车并停稳 | 一次性 +25 = 赌局 |
-| `velocity_at_goal` | −0.2 | −0.2 × 圈内速度 | 别高速掠过目标 | — |
+| `velocity_at_goal` | **−1.0** | −1.0 × 0.8 m 内速度 | 别高速掠过目标 | v1.3 的 −0.2 太弱，策略用倒车当刹车（v1p3） |
 | `path_deviation_penalty` | −0.15 | −0.15 / 米（超过 1.5 m） | 走廊护栏 | 0.5 m 走廊挡不住绕障 |
 | `reach_goal` | **0** | 0 | （已废弃） | 目标旅馆：34.2/回合 |
 | `reach_goal_xy_soft` / `_tight` | **0** | 0 | （已废弃） | 同上 |
@@ -436,7 +447,9 @@ pay  = delta / dt                         （再乘 dt 抵消）
 ```
 
 - 8 步 = 1.5 s，每步 3.125，总额 25；
-- 离开 0.5 m 半径后 `steps_at_goal` 归零，但**水位不降**，所以再进来不会重复领；
+- **一步只有在"0.8 m 半径内 且 速度 < 0.25 m/s"时才计数**（v1.4）。只判距离时，圈内移动和圈内
+  停住挣得一样多，v1p3 因此学会了以 1.2–1.7 m/s 摆过目标（见 §12 的 v1p3 诊断）；
+- 离开后 `steps_at_goal` 归零，但**水位不降**，所以再进来不会重复领；
 - 于是"尝试完成"的期望值 = `p·25 + (1−p)·(部分信用 − 50)`，**恒优于放弃**（放弃 = −50）。
 
 ### 9.5 终端经济学（设计意图）
@@ -474,7 +487,7 @@ action_rate/lateral   ~-2
 
 | term | `time_out` | 触发 | 价格 |
 |---|---|---:|---:|
-| `early_termination`（成功） | **True** | 连续 8 步在 0.5 m 内 | 不罚 |
+| `early_termination`（成功） | **True** | 连续 8 步在 0.8 m 内**且速度 < 0.25 m/s** | 不罚 |
 | `time_out` | **True** | 450 步 | −50 |
 | `terrain_fall` | **True** | z < −2.0 m | 不罚（本任务**从不触发**） |
 | `base_contact` | False | base/hip/thigh 接触力 > 1.0 | −50 |
@@ -485,7 +498,8 @@ action_rate/lateral   ~-2
 
 ### 10.2 成功判据
 
-连续 **8 步**（1.5 s）在目标 0.5 m 内，离开即计数归零。超时那一步即使人在圈内**也不算成功**
+连续 **8 步**（1.5 s）在目标 **0.8 m** 内，**且每一步都必须慢于 0.25 m/s**，离开或超速即计数归零
+（`at_goal_navigation(speed_threshold=...)`，Go2W 用默认 0.0 关闭该门）。超时那一步即使人在圈内**也不算成功**
 （`strict_success=True`），只记在 `metrics/in_goal_at_timeout`。
 
 ### 10.3 训练日志里的 success_rate 不能直接用
@@ -581,3 +595,4 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | v1.2 | `77e2ad9`, `ca239ef` | 势函数改为有界积分器；超时罚 −250（实付 −50）；走廊 0.5 → 1.5 m |
 | **v1.3** | `518964f` | 势函数的 `fade` 乘进状态；`goal_dwell_progress` 取代一次性 +25；撞墙与超时同价 −50；`value_clip_param` 5.0 |
 | — | `41dec43`, `273c4ea` | 分析：v1p2 早期读数、外部结论逐条复核（本文 §12 的 1/2 就是那两轮的结论） |
+| **v1.4** | （本次） | 驻留判定加**速度门**（< 0.25 m/s）+ 半径 0.5 → 0.8 m；`velocity_at_goal` −0.2 → −1.0 并覆盖 0.8 m；评测脚本的 in-goal 统计同步读该配置 |

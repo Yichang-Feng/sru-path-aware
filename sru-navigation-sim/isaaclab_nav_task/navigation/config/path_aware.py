@@ -23,8 +23,9 @@ What it does
   repair, structured blocking events, and per-segment feasibility/pinch masks
 * path categories -> `[0.45, 0.25, 0.20, 0.10]` (optimal paths are the majority again)
 * `seg_passable` padding -> 0.31 m (measured body half-width + 0.05, not the PRM's 0.4 m)
-* termination -> 1.5 s consecutive goal dwell (counter reset on exit), timeout success judged on
-  the timeout step itself
+* termination -> 1.5 s consecutive goal dwell (counter reset on exit), where a step only counts if
+  the robot is also slower than 0.25 m/s inside an 0.8 m radius; timeout success judged on the
+  timeout step itself
 * horizon -> 90 s (the reward-log normaliser changes with it: `Episode_Reward/* x 90`)
 * observations -> `distance_to_path` (1) and a 6 m local path (60) join the global path (60), for
   both the policy and the critic group
@@ -49,6 +50,13 @@ LOCAL_PATH_HORIZON_M = 6.0
 # bearing from them; a separate explicit bearing angle is neither more accurate at deployment nor
 # more informative.
 HEADING_LOOKAHEAD_M = 1.5
+# v1.4 terminal. The dwell used to be "8 consecutive steps within 0.5 m, moving or not", and v1p3
+# satisfied it by swinging through the goal at 1.2-1.7 m/s: a step spent inside was worth the same
+# whether the robot stood there or passed through, so nothing paid for stopping. The radius grows to
+# 0.8 m to leave braking room, and a step only counts below 0.25 m/s, so "stop" is what the dwell
+# pays for. Diagnosis: docs/reports/v1p3_final_diagnosis_2026-11-28.md.
+GOAL_RADIUS_M: float = 0.8
+GOAL_STOP_SPEED_MPS: float = 0.25
 
 
 def insert_obs_terms(group, before: dict | None = None, after: dict | None = None) -> None:
@@ -101,7 +109,11 @@ def apply_path_aware_v2(
     if getattr(env_cfg.terminations, "time_out", None) is not None:
         env_cfg.terminations.time_out.params = {"distance_threshold": 0.5, "strict_success": True}
     if getattr(env_cfg.terminations, "early_termination", None) is not None:
-        env_cfg.terminations.early_termination.params = {"distance_threshold": 0.5, "reset_on_exit": True}
+        env_cfg.terminations.early_termination.params = {
+            "distance_threshold": GOAL_RADIUS_M,
+            "reset_on_exit": True,
+            "speed_threshold": GOAL_STOP_SPEED_MPS,
+        }
 
     # --- horizon --------------------------------------------------------------------
     # 60 s at ~0.6 m/s covers ~35 m, i.e. barely more than the longest planned paths: every

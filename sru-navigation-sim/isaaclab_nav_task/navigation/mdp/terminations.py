@@ -148,6 +148,7 @@ def at_goal_navigation(
     distance_threshold: float = 0.5,
     goal_cmd_name: str = "robot_goal",
     reset_on_exit: bool = False,
+    speed_threshold: float = 0.0,
 ) -> torch.Tensor:
     """Terminate the episode when the goal has been reached and held.
 
@@ -157,12 +158,22 @@ def at_goal_navigation(
     (`time_at_goal > 0`, never reset) made brushing past the goal at full speed a success 4 s later,
     which is exactly the behaviour the policy learned to exploit.
 
+    **`speed_threshold > 0` additionally requires the robot to be stopped** for a step to count.
+    Without it "inside" alone was the whole condition, so a step spent crossing the radius at 1.6 m/s
+    was worth exactly as much as a step spent standing still. v1p3 exploited precisely that: it
+    entered at 1.2-1.7 m/s, braked by commanding reverse, was carried out the far side, and repeated
+    - a +-0.6 m pendulum through the goal whose streak capped at 5-7 of the 8 required steps (see
+    `docs/reports/v1p3_final_diagnosis_2026-11-28.md`). Gating on speed makes "stop" the thing that
+    pays, which is also what the deployment wants from an inspection waypoint.
+
     Args:
         env: The learning environment.
         asset_cfg: The name of the robot asset.
         distance_threshold: The distance threshold to the goal.
         goal_cmd_name: The name of the goal command term.
         reset_on_exit: Use consecutive-dwell semantics (see above) instead of the legacy latch.
+        speed_threshold: Body-frame linear speed below which a step counts as "stopped", in m/s.
+            0.0 (the default) disables the gate, which keeps the Go2W legacy behaviour untouched.
 
     Returns:
         Boolean tensor indicating whether the goal is reached.
@@ -178,6 +189,9 @@ def at_goal_navigation(
 
     # Check conditions for termination
     in_radius = xy_error < distance_threshold
+    if speed_threshold > 0.0:
+        speed_2d = torch.norm(asset.data.root_lin_vel_b[:, :2], dim=1)
+        in_radius = in_radius & (speed_2d < speed_threshold)
 
     if reset_on_exit:
         # ManagerBasedRLEnv.step() computes terminations *before* rewards, so the counter (read by

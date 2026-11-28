@@ -159,6 +159,11 @@ class EpisodeTracker:
         self._start_dist = torch.zeros(n, device=self.unwrapped.device)
         self._tile = ["all"] * n
         self._prev_steps_at_goal = torch.zeros(n, device=self.unwrapped.device)
+        # The dwell these diagnostics count must be the dwell the environment actually enforces,
+        # otherwise "in-goal steps" and the success rule disagree. Read it off the termination.
+        dwell_params = self.unwrapped.cfg.terminations.early_termination.params
+        self.dwell_radius = float(dwell_params.get("distance_threshold", 0.5))
+        self.dwell_speed = float(dwell_params.get("speed_threshold", 0.0) or 0.0)
         # In-goal behaviour diagnostics (Q1 of the 2026-11-26 analysis): does the policy *leave* the
         # radius because it cannot brake (high speed, short runs) or because staying near the goal
         # pays better than completing (low speed, streaks that stop just short of the dwell)?
@@ -206,7 +211,11 @@ class EpisodeTracker:
         # In-goal speed / dwell-streak accumulation. Envs that just reset are excluded: for them the
         # state read here is already the new episode's spawn.
         fresh = self.unwrapped.episode_length_buf <= 1
-        inside = (xy_err < 0.5) & ~fresh
+        inside = (xy_err < self.dwell_radius) & ~fresh
+        if self.dwell_speed > 0.0:
+            # v1.4: a dwell step also requires the robot to be stopped, mirroring
+            # `terminations.at_goal_navigation(speed_threshold=...)`.
+            inside = inside & (speed_w < self.dwell_speed)
         speed_2d = speed_w
         self._in_goal_steps += inside.float()
         self._run = torch.where(inside, self._run + 1.0, torch.zeros_like(self._run))

@@ -40,7 +40,7 @@ class B2WRewardsCfg(RewardsCfg):
       heading_progress    : 1.0 per radian turned towards the path tangent ~+3 on a 180 deg start
       goal_dwell_progress : +25 total, paid 3.125 per dwell step           +25
       path_deviation      : -0.15 per metre beyond a 1.5 m corridor        ~0 when within 1.5 m
-      velocity_at_goal    : -0.2 x speed inside 0.5 m                      -(arrive slowly)
+      velocity_at_goal    : -1.0 x speed inside 0.8 m                      -(arrive slowly)
       time_out            : -50 on a true 90 s horizon timeout              -50
       episode_termination : -50 on a crash / flip / fall                    -50
 
@@ -103,10 +103,13 @@ class B2WRewardsCfg(RewardsCfg):
     )
     # Dense *negative* term inside the radius: it pays nothing for being there, but gives the
     # "arrive slowly" gradient that the zeroed shaping terms used to provide by accident.
+    # v1.4: -1.0 (was -0.2) and covering the full 0.8 m dwell radius. At -0.2 the term was ~10x too
+    # weak to compete with the dwell credit, so the policy braked by commanding reverse at 1.4 m/s
+    # while inside the radius and was carried out the far side (v1p3 diagnosis).
     velocity_at_goal = RewTerm(
         func=mdp.velocity_at_goal_penalty,
-        weight=-0.2,
-        params={"command_name": "robot_goal", "distance_threshold": 0.5},
+        weight=-1.0,
+        params={"command_name": "robot_goal", "distance_threshold": 0.8},
     )
     # Heading potential towards the path tangent (see `mdp.heading_progress_to_path`). Without it the
     # only heading gradient in the table points at the *goal*, and a path that starts behind the robot
