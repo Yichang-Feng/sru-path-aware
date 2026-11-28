@@ -6,10 +6,9 @@
 # Run it detached (`setsid nohup ... &`) so an app restart does not kill 13 h of training.
 #
 # Stages
-#   1. resume from model_1000.pt with --max_iterations 4000 (train.py treats that as the absolute
-#      target, so it runs 3000 more and keeps the LR / entropy / log_std schedules on the original
-#      curve; sigma reaches 0.55 at iteration 2200 and 0.37 at 3600)
-#   2. evaluate model_2200 -- the sigma-wall milestone named in the judgement criteria -- at 90 s
+#   1. train from scratch to 4000 (or resume, if RESUME_CKPT is set: train.py then treats
+#      --max_iterations as the absolute target and keeps every schedule on the original curve)
+#   2. evaluate model_2000 and model_3000 at 90 s -- the clean success rate at two mid-run points
 #   3. evaluate the final checkpoint three ways: 60 s baseline (comparable with the older evals),
 #      90 s baseline (comparable with training), 60 s depth shuffle (is the depth channel still
 #      load-bearing once sigma has dropped?)
@@ -20,8 +19,8 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RUN_NAME="${RUN_NAME:-b2w_pathfix_v1p3}"
-RESUME_CKPT="${RESUME_CKPT:-model_1000\\.pt}"
+RUN_NAME="${RUN_NAME:-b2w_pathfix_v1p4}"
+RESUME_CKPT="${RESUME_CKPT:-}"   # empty = fresh run; set to e.g. model_1000\\.pt to resume
 EPISODES="${EPISODES:-200}"
 STAMP="$(date +%Y-%m-%d)"
 LOG_DIR="$ROOT/logs"
@@ -41,11 +40,17 @@ say "start (run_name=$RUN_NAME, resume=$RESUME_CKPT, target=4000)"
 
 # --- 1. training ------------------------------------------------------------
 say "training -> $TRAIN_LOG"
-"$ROOT/train_b2w_pathaware.sh" \
-  --task Isaac-Nav-MDPO-B2W-v0 --num_envs 1046 --max_iterations 4000 --seed 60 \
-  --run_name "$RUN_NAME" --resume --load_run ".*${RUN_NAME}" \
-  --load_checkpoint "$RESUME_CKPT" --resume_same_log_dir \
-  --headless --no_debug_vis >>"$TRAIN_LOG" 2>&1
+if [[ -n "$RESUME_CKPT" ]]; then
+  "$ROOT/train_b2w_pathaware.sh" \
+    --task Isaac-Nav-MDPO-B2W-v0 --num_envs 1046 --max_iterations 4000 --seed 60 \
+    --run_name "$RUN_NAME" --resume --load_run ".*${RUN_NAME}" \
+    --load_checkpoint "$RESUME_CKPT" --resume_same_log_dir \
+    --headless --no_debug_vis >>"$TRAIN_LOG" 2>&1
+else
+  "$ROOT/train_b2w_pathaware.sh" \
+    --task Isaac-Nav-MDPO-B2W-v0 --num_envs 1046 --max_iterations 4000 --seed 60 \
+    --run_name "$RUN_NAME" --headless --no_debug_vis >>"$TRAIN_LOG" 2>&1
+fi
 TRAIN_RC=$?
 say "training exited with $TRAIN_RC"
 
@@ -80,7 +85,12 @@ run_eval() {
   say "eval $tag exited with $?"
 }
 
-run_eval "$RUN_DIR/model_2200.pt" "${RUN_NAME}_2200_90s" 90
+# Clean success rate at two mid-run checkpoints: the training metric runs with action noise and
+# random pushes, and on v1p3 that hid a 5.4x overstatement by the end. These are the points where a
+# human would otherwise only find out after the fact.
+for ck in 2000 3000; do
+  run_eval "$RUN_DIR/model_${ck}.pt" "${RUN_NAME}_${ck}_90s" 90
+done
 [[ -n "$LATEST_CKPT" ]] && run_eval "$LATEST_CKPT" "${RUN_NAME}_final_60s" 60
 [[ -n "$LATEST_CKPT" ]] && run_eval "$LATEST_CKPT" "${RUN_NAME}_final_90s" 90
 [[ -n "$LATEST_CKPT" ]] && run_eval "$LATEST_CKPT" "${RUN_NAME}_final_depthshuffle" 60 shuffle
@@ -93,7 +103,8 @@ from pathlib import Path
 
 root, run, stamp = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 rows = []
-for tag in (f"{run}_2200_90s", f"{run}_final_60s", f"{run}_final_90s", f"{run}_final_depthshuffle"):
+for tag in (f"{run}_2000_90s", f"{run}_3000_90s", f"{run}_final_60s", f"{run}_final_90s",
+            f"{run}_final_depthshuffle"):
     p = root / "docs" / "evals" / f"{tag}.json"
     if not p.is_file():
         continue
