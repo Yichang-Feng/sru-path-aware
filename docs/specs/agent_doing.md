@@ -54,7 +54,7 @@
 ### 2.1 路径生成
 | 参数 | 值 |
 |---|---|
-| `category_weights` | `[0.45, 0.25, 0.20, 0.10]` |
+| `category_weights` | `[0.60, 0.25, 0.05, 0.10]` |
 | 全局噪声位置 | 重采样**前**的稀疏路点 |
 | 全局噪声幅度 | `min(0.35, 0.5 × clearance(p_i))` 米，逐点 |
 | 噪声保底 | 拒绝采样（≤5 次）保证点与前后段可行；失败则保留原点 |
@@ -438,7 +438,7 @@ time_out_penalty = RewTerm(func=mdp.episode_time_out, weight=-50.0)
 ### D3. 路径分布覆盖（⛔ 不改上游默认，G9）
 ```python
 # B2WNavigationEnvCfg.__post_init__
-self.commands.robot_goal.path_cfg.category_weights = [0.45, 0.25, 0.20, 0.10]
+self.commands.robot_goal.path_cfg.category_weights = [0.60, 0.25, 0.05, 0.10]
 ```
 
 ### D4. 经济学验算（脚本，不训练）
@@ -865,7 +865,7 @@ actor
 | 参数 | 值 | 位置 |
 |---|---|---|
 | 采样点数（稀疏/密集） | 15 / 64 | `GlobalPathConfig` |
-| 类别权重 | optimal 0.45 / mildly 0.25 / highly 0.20 / infeasible 0.10 | `path_aware.DEFAULT_PATH_CATEGORY_WEIGHTS` |
+| 类别权重 | optimal 0.60 / mildly 0.25 / highly 0.05 / infeasible 0.10 | `path_aware.DEFAULT_PATH_CATEGORY_WEIGHTS` |
 | 机体半径判据 `seg_padding_m` | **0.31 m** | 实测整机半宽 0.26 + 0.05 |
 | pinch 阈值 | 0.45 m | 小于此值视为窄门/窄道 |
 | 航点噪声 | ≤ min(0.35 m, 0.5×clearance)，pinch 段不加噪 | |

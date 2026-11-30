@@ -21,7 +21,7 @@ What it does
 ------------
 * path pipeline -> "v2": clearance-adaptive noise on sparse waypoints (endpoints locked), corner
   repair, structured blocking events, and per-segment feasibility/pinch masks
-* path categories -> `[0.45, 0.25, 0.20, 0.10]` (optimal paths are the majority again)
+* path categories -> `[0.60, 0.25, 0.05, 0.10]` (optimal paths are the majority)
 * `seg_passable` padding -> 0.31 m (measured body half-width + 0.05, not the PRM's 0.4 m)
 * termination -> 1.5 s consecutive goal dwell (counter reset on exit), where a step only counts if
   the robot is also slower than 0.25 m/s inside an 0.8 m radius; timeout success judged on the
@@ -40,7 +40,16 @@ from isaaclab.managers import ObservationTermCfg as ObsTerm
 
 from isaaclab_nav_task.navigation.mdp.custom_noise import DeltaTransformPathNoiseCfg
 
-DEFAULT_PATH_CATEGORY_WEIGHTS = [0.45, 0.25, 0.20, 0.10]
+# `optimal / mildly_non_optimal / highly_non_optimal / infeasible`.
+# v1.5-F (2026-11-30): `[0.45, 0.25, 0.20, 0.10]` -> `[0.60, 0.25, 0.05, 0.10]`. The deployment
+# contract is "every segment is the globally planned optimum", and `highly_non_optimal` is the one
+# category that is *deliberately* meandering: it runs GBFS with the per-waypoint LOS variant, so the
+# path keeps most of the raw roadmap nodes and reads as a zigzag in playback. 0.20 -> 0.05 keeps a
+# little of that robustness. `infeasible` stays at 0.10: it is the only source of "the path is drawn
+# into a wall", which is what teaches the robot not to trust a blocked segment
+# (`docs/specs/v1p5_obstacle_plan.md` section 0.3). `mildly_non_optimal` is unchanged - smooth but
+# still longer than optimal.
+DEFAULT_PATH_CATEGORY_WEIGHTS = [0.60, 0.25, 0.05, 0.10]
 DEFAULT_SEG_PADDING_M = 0.31
 DEFAULT_EPISODE_LENGTH_S = 90.0
 LOCAL_PATH_HORIZON_M = 6.0

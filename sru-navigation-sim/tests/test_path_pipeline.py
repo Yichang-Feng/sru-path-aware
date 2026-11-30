@@ -613,7 +613,7 @@ def test_b2w_and_go2w_get_identical_v2_layers():
     for cfg in (b2w, go2w):
         path_cfg = cfg.commands.robot_goal.path_cfg
         assert path_cfg.path_pipeline == "v2"
-        assert path_cfg.category_weights == [0.45, 0.25, 0.20, 0.10]
+        assert path_cfg.category_weights == [0.60, 0.25, 0.05, 0.10]
         assert path_cfg.seg_padding_m == pytest.approx(0.31)
         assert cfg.episode_length_s == pytest.approx(90.0)
         assert cfg.terminations.time_out.params["strict_success"] is True
