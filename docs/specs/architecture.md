@@ -521,6 +521,11 @@ action_rate/lateral   ~-2
 按地形分档。它用的是**当前环境的终止规则**，所以和 `Metrics/success_rate` 不可比
 （后者是历史口径）。基线：旧策略 SR 0.480（驻留口径）。
 
+逐局记录里有 `freeze_frac`（`|v| < 0.1 m/s` 且 `|ωz| < 0.15` 的步占比）、`d_path_at_freeze`、
+`dz_max_m`（规划路径最大高差）。v1p4 就是靠这三个字段把"超时"拆成"冻住"、把"路径没有垂直结构"
+量出来的：90 s 的 10 个超时 `freeze_frac` 全部 ≥ 0.34，190/200 局 `dz_max < 0.05 m`。
+诊断见 `reports/v1p4_freeze_diagnosis_2026-11-30.md`。
+
 ---
 
 ## 11. 参数速查
