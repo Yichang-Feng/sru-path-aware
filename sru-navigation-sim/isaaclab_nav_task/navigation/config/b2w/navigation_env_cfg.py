@@ -125,7 +125,10 @@ class B2WRewardsCfg(RewardsCfg):
         weight=-0.5,
         params={
             "command_name": "robot_goal",
-            "speed_threshold": 0.05,
+            # Same definition as the evaluation's `freeze_frac`: < 0.1 m/s and < 0.15 rad/s. A
+            # 0.05 m/s gate was live for 1346 iterations of the first v1p5 run and never fired.
+            "speed_threshold": 0.1,
+            "yaw_rate_threshold": 0.15,
             "grace_steps": 5,
             "goal_radius": GOAL_RADIUS_M,
         },

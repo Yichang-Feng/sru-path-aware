@@ -1170,3 +1170,16 @@ def test_v15_focus_goals_are_drawn_from_the_focus_region_and_spawns_from_outside
     idx1 = torch.ones(50, dtype=torch.long)
     gx1, _, _ = sampler.sample(idx1, focus=torch.ones(50, dtype=torch.bool))
     assert float(gx1.min()) < -2.45, "no focus cells -> ordinary goal sampling"
+
+
+def test_v15_standstill_penalty_does_not_fire_on_a_robot_turning_in_place():
+    """The gate is the evaluation's freeze definition, which also requires a low yaw rate."""
+    from isaaclab_nav_task.navigation.mdp.rewards import standstill_penalty
+
+    goal = FakeGoalCommand()
+    set_distance(goal, 5.0)
+    env = dwell_env(5.0, goal)
+    env.episode_length_buf = torch.tensor([10], dtype=torch.long)
+    env.scene = {"robot": FakeRobot(lin=(0.0, 0.0, 0.0), ang=(0.0, 0.0, 0.5))}
+
+    assert [float(standstill_penalty(env)) for _ in range(6)] == [0.0] * 6

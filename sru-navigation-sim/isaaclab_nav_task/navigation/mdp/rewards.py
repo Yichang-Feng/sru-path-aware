@@ -391,7 +391,8 @@ def velocity_at_goal_penalty(
 def standstill_penalty(
     env: ManagerBasedRLEnv,
     command_name: str = "robot_goal",
-    speed_threshold: float = 0.05,
+    speed_threshold: float = 0.1,
+    yaw_rate_threshold: float = 0.15,
     grace_steps: int = 5,
     goal_radius: float = 0.8,
 ) -> torch.Tensor:
@@ -406,11 +407,16 @@ def standstill_penalty(
 
     The gate is conservative on purpose: only a *sustained* standstill (5 steps = 1 s at 5 Hz)
     counts, and the goal radius is exempt, so the v1.4 "stop and hold" terminal is untouched.
+    "Standing still" means the same state the evaluation calls a freeze: under 0.1 m/s and under
+    0.15 rad/s of yaw. A tighter speed gate (0.05 m/s) was tried first and never fired once in
+    1346 logged iterations - the locomotion controller never settles that hard while the policy
+    noise is high - so the term was inert exactly when it was needed.
 
     Args:
         env: The learning environment.
         command_name: Name of the goal command.
         speed_threshold: Speed (m/s) below which a step counts as "not moving".
+        yaw_rate_threshold: Yaw rate (rad/s) below which a step counts as "not turning".
         grace_steps: Consecutive still steps before the penalty starts.
         goal_radius: Inside this distance from the goal the robot is supposed to stop - exempt.
 
@@ -422,8 +428,9 @@ def standstill_penalty(
 
     asset: Articulation = env.scene["robot"]
     speed = torch.norm(asset.data.root_lin_vel_b[:, :2], dim=1)
+    yaw_rate = torch.abs(asset.data.root_ang_vel_b[:, 2])
 
-    still = (speed < speed_threshold) & (dist > goal_radius)
+    still = (speed < speed_threshold) & (yaw_rate < yaw_rate_threshold) & (dist > goal_radius)
     run = getattr(env, "_standstill_run", None)
     if run is None or run.shape != still.shape:
         run = torch.zeros_like(speed)
