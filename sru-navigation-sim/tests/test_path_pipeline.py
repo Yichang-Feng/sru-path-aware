@@ -618,6 +618,10 @@ def test_b2w_and_go2w_get_identical_v2_layers():
         assert cfg.episode_length_s == pytest.approx(90.0)
         assert cfg.terminations.time_out.params["strict_success"] is True
         assert cfg.terminations.early_termination.params["reset_on_exit"] is True
+        # v1.5-F: a share of episodes is routed to a focus goal region (stair platform).
+        from isaaclab_nav_task.navigation.config import path_aware
+
+        assert cfg.commands.robot_goal.focus_goal_prob == pytest.approx(path_aware.FOCUS_GOAL_PROB)
         # All difficulty rows available from the start (the curriculum manager has no terrain-level
         # term wired), so a run is not silently pinned to the easiest row.
         assert cfg.scene.terrain.terrain_generator.curriculum is False
@@ -1065,9 +1069,104 @@ def test_v14_goal_radius_brake_term_and_dwell_agree():
 
     rewards = B2WRewardsCfg()
     assert rewards.velocity_at_goal.weight == pytest.approx(-1.0)
+    # v1.5-F3: freezing costs something, and the goal-radius stop is exempt.
+    assert rewards.standstill_penalty.weight == pytest.approx(-0.5)
+    assert rewards.standstill_penalty.params["grace_steps"] == 5
+    assert rewards.standstill_penalty.params["goal_radius"] == pytest.approx(path_aware.GOAL_RADIUS_M)
     assert rewards.velocity_at_goal.params["distance_threshold"] == pytest.approx(path_aware.GOAL_RADIUS_M)
 
     params = B2WNavigationEnvCfg().terminations.early_termination.params
     assert params["distance_threshold"] == pytest.approx(path_aware.GOAL_RADIUS_M)
     assert params["speed_threshold"] == pytest.approx(path_aware.GOAL_STOP_SPEED_MPS)
     assert params["reset_on_exit"] is True
+
+
+# ---------------------------------------------------------------------------
+# v1.5: obstacle-aware free space, focus goals, standstill penalty
+# ---------------------------------------------------------------------------
+
+
+def test_v15_free_mask_excludes_obstacles_that_sit_in_the_walkable_height_band():
+    """A 0.75 m pillar is inside [0, 205] height units: only the obstacle mask can exclude it."""
+    from isaaclab_nav_task.navigation.mdp.navigation.prm import Prm, PrmConfig
+
+    height = torch.zeros((40, 40))
+    height[10:20, 10:20] = 150.0  # 0.75 m, below PLATFORM_MAX (205) - "walkable" by height alone
+
+    prm = Prm.__new__(Prm)
+    prm.cfg = PrmConfig()
+    prm.height_map = height
+    prm.obstacle_mask = None
+    prm.compute_free_mask()
+    assert bool(prm.free_mask[15, 15]), "height alone calls a 0.75 m pillar walkable"
+
+    obstacle = torch.zeros_like(height, dtype=torch.bool)
+    obstacle[10:20, 10:20] = True
+    prm.obstacle_mask = obstacle
+    prm.compute_free_mask()
+    assert not bool(prm.free_mask[15, 15]), "the generator's obstacle mask must exclude it"
+    assert bool(prm.free_mask[0, 0]), "and must not touch free ground"
+
+
+def test_v15_standstill_penalty_needs_a_sustained_stop_and_spares_the_goal_radius():
+    from isaaclab_nav_task.navigation.mdp.rewards import standstill_penalty
+
+    goal = FakeGoalCommand()
+    set_distance(goal, 5.0)
+    env = dwell_env(5.0, goal)
+    env.scene = {"robot": FakeRobot(lin=(0.0, 0.0, 0.0), ang=(0.0, 0.0, 0.0))}
+    # Past the first steps of the episode: `episode_length_buf <= 1` means "just reset", and the
+    # counter is cleared on those steps.
+    env.episode_length_buf = torch.tensor([10], dtype=torch.long)
+
+    # 5 steps of grace, then it starts paying.
+    values = [float(standstill_penalty(env)) for _ in range(6)]
+    assert values[:4] == [0.0, 0.0, 0.0, 0.0]
+    assert values[4] == pytest.approx(1.0)
+    assert values[5] == pytest.approx(1.0)
+
+    # Moving again resets the counter.
+    env.scene = {"robot": FakeRobot(lin=(0.5, 0.0, 0.0), ang=(0.0, 0.0, 0.0))}
+    assert float(standstill_penalty(env)) == 0.0
+    env.scene = {"robot": FakeRobot(lin=(0.0, 0.0, 0.0), ang=(0.0, 0.0, 0.0))}
+    assert float(standstill_penalty(env)) == 0.0, "counter restarted"
+
+    # Standing still *inside* the goal radius is the terminal, not a freeze.
+    for _ in range(6):
+        set_distance(goal, 0.4)
+        assert float(standstill_penalty(env)) == 0.0
+
+
+def test_v15_focus_goals_are_drawn_from_the_focus_region_and_spawns_from_outside():
+    from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import PositionSampler
+
+    n = 60
+    valid = torch.ones(2, n, n, dtype=torch.bool)
+    focus = torch.zeros(2, n, n, dtype=torch.bool)
+    focus[0, 5:10, 5:10] = True  # terrain 0 has a focus region, terrain 1 does not
+
+    sampler = PositionSampler(
+        heights=torch.zeros(2, n, n),
+        valid_mask=valid,
+        platform_mask=torch.zeros_like(valid),
+        terrain_size=n * 0.1,
+        horizontal_scale=0.1,
+        device=torch.device("cpu"),
+        spawn_mask=valid,
+        focus_mask=focus,
+    )
+
+    idx = torch.zeros(200, dtype=torch.long)
+    gx, gy, _ = sampler.sample(idx, focus=torch.ones(200, dtype=torch.bool))
+    # cells 5..9 map to [(i + 1) * 0.1 - n * 0.1 / 2] = [-2.4, -2.0]
+    assert float(gx.min()) >= -2.45 and float(gx.max()) <= -1.95
+    assert float(gy.min()) >= -2.45 and float(gy.max()) <= -1.95
+
+    sx, sy, _ = sampler.sample_spawn(idx, focus=torch.ones(200, dtype=torch.bool))
+    outside = ~((sx >= -2.45) & (sx <= -1.95) & (sy >= -2.45) & (sy <= -1.95))
+    assert bool(outside.all()), "a focus episode must not spawn inside the pocket"
+
+    # A tile without focus cells falls back to the ordinary table.
+    idx1 = torch.ones(50, dtype=torch.long)
+    gx1, _, _ = sampler.sample(idx1, focus=torch.ones(50, dtype=torch.bool))
+    assert float(gx1.min()) < -2.45, "no focus cells -> ordinary goal sampling"

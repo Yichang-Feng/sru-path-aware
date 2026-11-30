@@ -14,6 +14,8 @@ The patches add these attributes to TerrainImporter (accessed via env.scene.terr
 - _height_field_valid_mask: Valid goal positions with safety padding
 - _height_field_platform_mask: Platform positions for curriculum
 - _height_field_spawn_mask: Valid spawn positions with larger padding
+- _height_field_obstacle_mask: Obstacle cells, snapshotted before any safety padding
+- _height_field_focus_mask: Goal regions that force climbing or squeezing (v1.5-F)
 """
 
 from __future__ import annotations
@@ -39,6 +41,8 @@ _height_field_storage = {
     "height_field_valid_mask": None,
     "height_field_platform_mask": None,
     "height_field_spawn_mask": None,
+    "height_field_obstacle_mask": None,
+    "height_field_focus_mask": None,
 }
 
 
@@ -249,6 +253,8 @@ def _patch_terrain_generator():
         "height_field_valid_mask",
         "height_field_platform_mask",
         "height_field_spawn_mask",
+        "height_field_obstacle_mask",
+        "height_field_focus_mask",
     ]
 
     def _patched_init(self, cfg, device: str = "cpu"):
@@ -406,6 +412,8 @@ def _patch_terrain_importer():
         "height_field_valid_mask",
         "height_field_platform_mask",
         "height_field_spawn_mask",
+        "height_field_obstacle_mask",
+        "height_field_focus_mask",
     ]
 
     def _patched_importer_init(self, cfg):

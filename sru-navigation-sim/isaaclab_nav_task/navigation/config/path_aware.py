@@ -67,6 +67,14 @@ HEADING_LOOKAHEAD_M = 1.5
 GOAL_RADIUS_M: float = 0.8
 GOAL_STOP_SPEED_MPS: float = 0.25
 
+# v1.5-F: share of episodes whose goal is drawn from the terrain's *focus* region - today the
+# stair platform - with the spawn drawn from outside it, so the planned path has to climb a
+# staircase. Without this the axis simply does not exist in the training distribution: v1p4's eval
+# had 190/200 flat paths, and every episode whose path climbed failed
+# (docs/reports/v1p4_freeze_diagnosis_2026-11-30.md). The narrow-door half of F is blocked on the
+# planner - see docs/specs/v1p5_obstacle_plan.md section 0.5.
+FOCUS_GOAL_PROB: float = 0.2
+
 # Playback and the clean evaluation share one terrain grid, and both use this one. The Play config
 # used to shrink the grid to 2x2 = 4 tiles while the eval used 4x12; 4 tiles is fewer than the number
 # of sub-terrains (maze 0.3 / non_maze 0.2 / stairs 0.3 / pits 0.2), so a playback session regularly
@@ -123,6 +131,11 @@ def apply_path_aware_v2(
     path_cfg.path_pipeline = "v2"
     path_cfg.category_weights = list(category_weights or DEFAULT_PATH_CATEGORY_WEIGHTS)
     path_cfg.seg_padding_m = float(seg_padding_m)
+
+    # --- goal placement (v1.5-F) ------------------------------------------------------
+    # A share of episodes is routed to a focus region (stair platform) so that climbing is an
+    # ordinary part of the distribution instead of a rarity.
+    env_cfg.commands.robot_goal.focus_goal_prob = float(FOCUS_GOAL_PROB)
 
     # --- termination ----------------------------------------------------------------
     # Success requires holding the goal radius for 1.5 s (8 steps) with the counter reset on exit,

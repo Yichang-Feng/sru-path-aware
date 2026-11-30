@@ -388,6 +388,52 @@ def velocity_at_goal_penalty(
 
     return at_goal * (lin_vel_2d + 0.5 * ang_vel_z)
 
+def standstill_penalty(
+    env: ManagerBasedRLEnv,
+    command_name: str = "robot_goal",
+    speed_threshold: float = 0.05,
+    grace_steps: int = 5,
+    goal_radius: float = 0.8,
+) -> torch.Tensor:
+    """Return 1.0 per step while the robot has been standing still for at least `grace_steps`.
+
+    v1.5-F3. Freezing is a stable attractor, not an accident: a crash costs -50 *now*, while a
+    timeout costs -50 after 450 steps - worth about -32 today at gamma = 0.999. So whenever the
+    policy expects to crash on what it sees (a stair riser, a door jamb), waiting out the horizon
+    beats trying. Measured on v1p4: every timeout is a frozen episode, half of the stairs episodes
+    never move, and shuffling the depth image removes all of them
+    (`docs/reports/v1p4_freeze_diagnosis_2026-11-30.md`).
+
+    The gate is conservative on purpose: only a *sustained* standstill (5 steps = 1 s at 5 Hz)
+    counts, and the goal radius is exempt, so the v1.4 "stop and hold" terminal is untouched.
+
+    Args:
+        env: The learning environment.
+        command_name: Name of the goal command.
+        speed_threshold: Speed (m/s) below which a step counts as "not moving".
+        grace_steps: Consecutive still steps before the penalty starts.
+        goal_radius: Inside this distance from the goal the robot is supposed to stop - exempt.
+
+    Returns:
+        1.0 for each environment currently penalised, 0.0 otherwise (multiply by a negative weight).
+    """
+    goal_cmd: RobotNavigationGoalCommand = env.command_manager.get_term(command_name)
+    dist = torch.norm(goal_cmd._get_unscaled_command()[:, :2], dim=1)
+
+    asset: Articulation = env.scene["robot"]
+    speed = torch.norm(asset.data.root_lin_vel_b[:, :2], dim=1)
+
+    still = (speed < speed_threshold) & (dist > goal_radius)
+    run = getattr(env, "_standstill_run", None)
+    if run is None or run.shape != still.shape:
+        run = torch.zeros_like(speed)
+    # A new episode starts with a clean counter (the first step still reads the previous episode).
+    run = torch.where(env.episode_length_buf <= 1, torch.zeros_like(run), run)
+    run = torch.where(still, run + 1.0, torch.zeros_like(run))
+    env._standstill_run = run
+    return (run >= float(grace_steps)).float()
+
+
 def reach_goal_direct(
     env: ManagerBasedRLEnv, command_name: str = "robot_goal", distance_threshold: float = 0.5
 ) -> torch.Tensor:

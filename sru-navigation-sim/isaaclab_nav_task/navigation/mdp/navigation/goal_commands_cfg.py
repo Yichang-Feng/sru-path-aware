@@ -40,3 +40,11 @@ class RobotNavigationGoalCommandCfg(CommandTermCfg):
     prm_cfg: PrmConfig = PrmConfig()
     """Configuration for the per-terrain-tile probabilistic roadmap the path is planned over."""
 
+    focus_goal_prob: float = 0.0
+    """Share of episodes whose goal is drawn from the terrain's focus region (v1.5-F).
+
+    Focus cells are stair platforms and the interior of the narrow-gate ring. On those episodes the
+    spawn is drawn from outside the region, so the planned path has to climb a staircase or pass the
+    1 m opening. 0.0 keeps the legacy distribution.
+    """
+

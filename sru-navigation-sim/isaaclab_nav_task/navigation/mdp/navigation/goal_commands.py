@@ -86,6 +86,7 @@ class PositionSampler:
         platform_repeat_count: int = 10,
         spawn_mask: torch.Tensor = None,
         border_width: float = 0.0,
+        focus_mask: torch.Tensor = None,
     ):
         """Initialize the sampler.
 
@@ -100,6 +101,8 @@ class PositionSampler:
             spawn_mask: Boolean mask of valid spawn positions with larger padding.
                         If None, defaults to valid_mask.
             border_width: Border width around terrain in meters (from terrain config).
+            focus_mask: Boolean mask of goal regions that force a behaviour to reach (stair
+                platforms, gate pockets). Optional; empty if not provided.
         """
         self.device = device
         self.terrain_size = terrain_size
@@ -109,6 +112,9 @@ class PositionSampler:
         self.platform_mask = platform_mask
         # Use spawn_mask if provided, otherwise fall back to valid_mask
         self.spawn_mask = spawn_mask if spawn_mask is not None else valid_mask
+        self.focus_mask = (
+            focus_mask if focus_mask is not None else torch.zeros_like(valid_mask)
+        )
 
         # Use horizontal_scale as cell size (correct resolution)
         self.cell_size = horizontal_scale
@@ -212,42 +218,82 @@ class PositionSampler:
             if num_pos > 0:
                 self.spawn_positions[terrain_idx, :num_pos] = terrain_positions
 
-    def sample(self, terrain_indices: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # =========================
+        # Focus tables (v1.5-F)
+        # =========================
+        # Goals that can only be reached by climbing a staircase or squeezing through the gate
+        # opening, plus spawns that are guaranteed to start *outside* that region. Drawn only for
+        # the episodes the command term marks as focus episodes (`focus_goal_prob`), so the rest of
+        # the distribution is unchanged.
+        self.focus_positions, self.focus_count_per_terrain = self._table_from_mask(
+            self.focus_mask & self.valid_mask
+        )
+        self.spawn_outside_focus_positions, self.spawn_outside_focus_count = self._table_from_mask(
+            self.spawn_mask & ~self.focus_mask
+        )
+
+    @staticmethod
+    def _table_from_mask(mask: torch.Tensor):
+        """`(table, counts)` in the same layout `_sample_from_table` expects: `(t, x, y)`, -1 padded."""
+        num_terrains = mask.shape[0]
+        indices = mask.nonzero(as_tuple=False)
+        per_terrain = [indices[indices[:, 0] == t] for t in range(num_terrains)]
+        counts = torch.tensor(
+            [len(p) for p in per_terrain], dtype=torch.long, device=mask.device
+        )
+        max_count = max(1, int(counts.max().item()) if len(counts) else 1)
+        table = torch.full((num_terrains, max_count, 3), -1, dtype=torch.long, device=mask.device)
+        for t, sel in enumerate(per_terrain):
+            if len(sel):
+                table[t, : len(sel)] = sel
+        return table, counts
+
+    def sample(self, terrain_indices: torch.Tensor, focus: torch.Tensor | None = None) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Sample GOAL positions for given terrain indices.
 
         Uses valid_mask with platform repetition for curriculum learning.
 
         Args:
             terrain_indices: Tensor of terrain indices to sample from.
+            focus: Optional per-sample boolean. Where true (and the tile has focus cells), the
+                goal comes from the focus table instead - a stair platform or the gate pocket.
 
         Returns:
             Tuple of (x, y, z) local coordinates in meters.
         """
-        return self._sample_from_table(
+        base = self._sample_from_table(
             terrain_indices,
             self.positions,
-            self.count_per_terrain
+            self.count_per_terrain,
+        )
+        return self._maybe_focus(
+            base, terrain_indices, focus, self.focus_positions, self.focus_count_per_terrain
         )
 
-    def sample_spawn(self, terrain_indices: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Sample SPAWN positions for given terrain indices.
-
-        Uses spawn_mask with larger padding to account for:
-        - Robot body dimensions with random orientation
-        - Platform edge safety margins
-        - Controller startup behavior
-
-        Args:
-            terrain_indices: Tensor of terrain indices to sample from.
-
-        Returns:
-            Tuple of (x, y, z) local coordinates in meters.
-        """
-        return self._sample_from_table(
+    def sample_spawn(
+        self, terrain_indices: torch.Tensor, focus: torch.Tensor | None = None
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Sample SPAWN positions, optionally outside the focus region (see `sample`)."""
+        base = self._sample_from_table(
             terrain_indices,
             self.spawn_positions,
-            self.spawn_count_per_terrain
+            self.spawn_count_per_terrain,
         )
+        return self._maybe_focus(
+            base,
+            terrain_indices,
+            focus,
+            self.spawn_outside_focus_positions,
+            self.spawn_outside_focus_count,
+        )
+
+    def _maybe_focus(self, base, terrain_indices, focus, table, counts):
+        """Replace rows where `focus` is set (and the tile has cells) with a draw from `table`."""
+        if focus is None or not bool(focus.any()):
+            return base
+        alt = self._sample_from_table(terrain_indices, table, counts)
+        usable = focus.bool() & (counts[terrain_indices] > 0)
+        return tuple(torch.where(usable, a, b) for a, b in zip(alt, base))
 
     def _sample_from_table(
         self,
@@ -517,6 +563,7 @@ class RobotNavigationGoalCommand(CommandTerm):
         valid_mask_raw = getattr(terrain, '_height_field_valid_mask', None)
         platform_mask_raw = getattr(terrain, '_height_field_platform_mask', None)
         spawn_mask_raw = getattr(terrain, '_height_field_spawn_mask', None)
+        focus_mask_raw = getattr(terrain, '_height_field_focus_mask', None)
 
         if heights_raw is None or valid_mask_raw is None:
             raise ValueError(
@@ -540,6 +587,12 @@ class RobotNavigationGoalCommand(CommandTerm):
         else:
             spawn_mask = valid_mask  # Fall back to goal mask
 
+        # Focus regions (v1.5-F); empty when the terrain has none
+        if focus_mask_raw is not None:
+            focus_mask = focus_mask_raw.to(self.device).bool()
+        else:
+            focus_mask = torch.zeros_like(valid_mask)
+
         # Get terrain configuration parameters
         terrain_cfg = self.env.scene.terrain.cfg.terrain_generator
         horizontal_scale = terrain_cfg.horizontal_scale
@@ -558,6 +611,7 @@ class RobotNavigationGoalCommand(CommandTerm):
             device=self.device,
             spawn_mask=spawn_mask,
             border_width=sub_terrain_border_width,
+            focus_mask=focus_mask,
         )
 
         self._sampling_initialized = True
@@ -614,10 +668,19 @@ class RobotNavigationGoalCommand(CommandTerm):
         # Get terrain indices
         terrain_indices = self._get_terrain_indices(env_ids_tensor)
 
+        # v1.5-F: a share of episodes draws its goal from the focus region (stair platform or gate
+        # pocket) and its spawn from outside it, so the path *must* climb a staircase or squeeze
+        # through a 1 m opening. The rest of the distribution is unchanged.
+        focus_prob = float(getattr(self.cfg, "focus_goal_prob", 0.0))
+        if focus_prob > 0.0:
+            focus = torch.rand(len(env_ids_tensor), device=self.device) < focus_prob
+        else:
+            focus = None
+
         # Sample goal positions (from valid_mask with smaller padding)
-        goal_x, goal_y, goal_z = self._position_sampler.sample(terrain_indices)
+        goal_x, goal_y, goal_z = self._position_sampler.sample(terrain_indices, focus)
         # Sample spawn positions (from spawn_mask with larger padding for robot body)
-        spawn_x, spawn_y, spawn_z = self._position_sampler.sample_spawn(terrain_indices)
+        spawn_x, spawn_y, spawn_z = self._position_sampler.sample_spawn(terrain_indices, focus)
 
         # Convert to world coordinates
         terrain = self.env.scene.terrain

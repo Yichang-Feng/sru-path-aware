@@ -137,6 +137,18 @@ step():
 比子地形种类还少，一次 playback 里经常一块楼梯都没有——而楼梯正是评测里最差的一档（SR 0.333，
 15 局 11 局撞停）。`eval_policy.py` 因此不再默认覆盖地形尺寸，`--terrain_rows/cols` 只作实验用。
 
+生成器在每个瓦片上额外产出三张掩码（`terrains/patches.py` 挂到 terrain 上）：
+
+| 属性 | 含义 |
+|---|---|
+| `_height_field_valid_mask` | 可放目标的位置（已做 5 格安全 padding、边界排除、楼梯高差 padding） |
+| `_height_field_spawn_mask` | 可出生的位置（6 格 padding） |
+| **`_height_field_obstacle_mask`** | 生成器**实际放置**的障碍/坑，在任何 padding 之前快照；PRM 的自由格靠它排除（v1.5） |
+| `_height_field_focus_mask` | 需要特定行为才能到达的目标区：楼梯平台（`platform_mask`），供 v1.5-F 的定点采样 |
+
+楼梯**踏面**在 v1.5 起记为 valid：它们本来就是可走的，之前记成 invalid 只影响目标采样，
+但有了障碍掩码之后会被误判成"墙"，让所有平台目标不可达。
+
 ### 3.2 传感器
 
 | 传感器 | 参数 | 用途 |
@@ -188,16 +200,15 @@ B2W 用 `path_pipeline = "v2"`；Go2W 仍是 `"legacy"`，两者不要混。
 
 ### 4.2 生成
 
-1. **free_mask**：`[GROUND_MIN, PLATFORM_MAX] = [0, 205]`（高度单位，×0.005 = 0~1.025 m）。
-   台阶踏面（40/80/120/160）与抬高平台（200）**都在里面**——v1.1 之前用的是
+1. **free_mask**：`[GROUND_MIN, PLATFORM_MAX] = [0, 205]`（高度单位，×0.005 = 0~1.025 m）
+   **再减去生成器的障碍物掩码** `~_height_field_obstacle_mask`。
+   台阶踏面（40/80/120/160）与抬高平台（200）都在高度带里——v1.1 之前用的是
    `ground(0–10) | platform(195–205)`，把整条台阶从可通行集里剔掉了，导致 stairs 瓦片的
    invalid 段数高达 8.14（修复后 0.95）。
-   **副作用（v1.5 要修的）**：这是一条纯高度判据，生成器的 `valid_mask`（含障碍物）根本没被读；
-   障碍物高度是 `1.5 m × U(0.5,1.5) = 0.75–2.25 m`，其中 **≤1.025 m 的那部分（约 18%）对规划是"自由"的**。
-   clearance / 噪声幅度 / pinch 判定 / 阻塞事件落点都基于这张 mask，所以**路径可以被噪声或阻塞事件
-   推进一个低障碍物里**；之后 `seg_passable` 的 0.25 m 高度差检查会把它标成 invalid（门放宽到 1.6 m），
-   但路径形状已经画穿过去了。实测量级很小（200 局里 3 局有 height 型 invalid 段，SR 0.33），
-   这是"路径直线穿过细障碍物、机器人撞上去"观测的来源。修法见 `v1p5_obstacle_plan.md` §1.1。
+   **v1.5 修掉的漏洞**：单靠高度判据时，障碍物（`1.5 m × U(0.5,1.5) = 0.75–2.25 m`）
+   里 **≤1.025 m 的那约 18% 对规划是"自由"的**，clearance / 噪声幅度 / pinch / 阻塞事件落点
+   全按"这里空着"处理，路径可以被推着穿过低障碍物。现在 `terrains/patches.py` 在
+   `apply_padding` **之前**把 `~valid_mask` 存成 `_height_field_obstacle_mask`，PRM 直接读它。
 2. **PRM**：N = 3000 个自由样本，k = 11 近邻，`padding = 4` 格；
    边的高度差上限 50 单位 = **0.25 m**。
 3. **A***（optimal 类）或 **GBFS**（其它类）。
@@ -251,6 +262,18 @@ progress = payable and advance > EPS(0.04) ? advance : 0
 
 - **全局路径**：15 个点 × 4（机体坐标系下的 x, y, z, log 距离）= 60 维；
 - **局部路径**：从 `s_track` 起 6 m 内 15 个点 × 4 = 60 维。
+
+### 4.7 目标落点（v1.5-F）
+
+每回合以 `focus_goal_prob`（默认 **0.2**，`path_aware.FOCUS_GOAL_PROB`）的概率把目标抽到
+**focus 区**（楼梯平台），出生点则从 focus 区**之外**抽——这样两者的连线必须翻过楼梯。
+其余回合照旧从 `valid_mask` 抽（平台点仍按原逻辑重复 10 倍）。
+
+存在的理由：v1p4 的 200 局评测里 190 局的路径起伏 < 5 cm，而起伏 0.2–0.5 m 的 3 局全失败；
+"路径要爬楼梯"在训练分布里几乎没有（`reports/v1p4_freeze_diagnosis_2026-11-30.md`）。
+
+> 窄门（1.0 m 开口）**没有**落进这一版：实测 PRM 穿不过 1.0–1.2 m 的洞（`v1p5_obstacle_plan.md` §0.5），
+> 需要先改规划器。
 
 ---
 
@@ -418,6 +441,7 @@ loss_i = PPO_loss_i + distill_coef · KL(π_i || π_j)
 | `heading_progress_to_path` | **1.0** | 1.0 / 弧度 | 转向路径切线的势函数 | 势函数不封闭 → 15.4/回合 |
 | `goal_dwell_progress` | **1.0** | 25 分按 8 步付 | 终端：刹车并停稳 | 一次性 +25 = 赌局 |
 | `velocity_at_goal` | **−1.0** | −1.0 × 0.8 m 内速度 | 别高速掠过目标 | v1.3 的 −0.2 太弱，策略用倒车当刹车（v1p3） |
+| `standstill_penalty` | **−0.5** | −0.5 × 静止步（≥ 5 步起算，圈外） | 别冻住不动（v1.5-F3） | 撞 −50 立刻、超时 −50 在 450 步后（折现 −32）→ 停住更划算 |
 | `path_deviation_penalty` | −0.15 | −0.15 / 米（超过 1.5 m） | 走廊护栏 | 0.5 m 走廊挡不住绕障 |
 | `reach_goal` | **0** | 0 | （已废弃） | 目标旅馆：34.2/回合 |
 | `reach_goal_xy_soft` / `_tight` | **0** | 0 | （已废弃） | 同上 |
@@ -614,3 +638,5 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **v1.4** | （本次） | 驻留判定加**速度门**（< 0.25 m/s）+ 半径 0.5 → 0.8 m；`velocity_at_goal` −0.2 → −1.0 并覆盖 0.8 m；评测脚本的 in-goal 统计同步读该配置 |
 | **v1.5-A** | （本次） | Play 地形 2×2 → **4×12，与评测同网格**（`EVAL_TERRAIN_ROWS/COLS`）；`eval_policy.py` 默认不再覆盖地形尺寸 |
 | **v1.5-F1** | （本次） | 路径类别配比 `[0.45,0.25,0.20,0.10]` → **`[0.60,0.25,0.05,0.10]`**（部署契约是每段最优，锯齿降为兜底） |
+| **v1.5-F2** | （本次） | 规划自由格 **减去生成器的障碍掩码**（`_height_field_obstacle_mask`，padding 前快照）；楼梯踏面改记 valid（否则会被当成墙） |
+| **v1.5-F3** | （本次） | 目标落点：`focus_goal_prob = 0.2` 抽楼梯平台做目标、出生点抽在平台外；新增 `standstill_penalty`（−0.5，连续 ≥ 5 步静止、圈外、圈内豁免） |

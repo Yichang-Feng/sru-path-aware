@@ -50,6 +50,21 @@ class HfMazeTerrainCfg(HfTerrainBaseCfg):
     height_field_spawn_mask: torch.Tensor = None
     """Boolean mask of valid spawn positions (larger padding for robot body)."""
 
+    height_field_obstacle_mask: torch.Tensor = None
+    """Boolean mask of obstacle cells, snapshotted before any safety padding.
+
+    The planner's free space must be built from this, not from a height range: obstacle heights
+    are 0.75-2.25 m and the walkable height band is 0-1.025 m, so a third of the pillars are
+    indistinguishable from a stair tread by height alone (v1.5).
+    """
+
+    height_field_focus_mask: torch.Tensor = None
+    """Boolean mask of goal regions that force a specific behaviour to reach.
+
+    Today that is the stair platform: a goal sampled there can only be reached by climbing the
+    staircase. The goal sampler draws from it for a configured share of episodes (v1.5-F).
+    """
+
     # =========================================================================
     # Maze Generation Parameters
     # =========================================================================

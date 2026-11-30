@@ -139,6 +139,12 @@ class Prm:
         self.cfg = cfg
         self.tile_id = tile_id
         self.height_map = env.scene.terrain._height_field_visual[tile_id]
+        # v1.5: the generator's own obstacle mask (walls/pillars/pits as *placed*, before any
+        # safety padding). Without it the free mask cannot tell a 0.75 m pillar from a stair
+        # tread - both sit inside the walkable height band - and the path can be drawn through a
+        # low obstacle (measured: 3/200 v1p4 episodes, SR 0.33).
+        obstacle = getattr(env.scene.terrain, "_height_field_obstacle_mask", None)
+        self.obstacle_mask = None if obstacle is None else obstacle[tile_id]
 
         self.compute_free_mask()
         self.compute_padding_mask()
@@ -182,7 +188,15 @@ class Prm:
         `PLATFORM_MAX` still excludes both.
         """
         h = self.height_map
-        self.free_mask = (h >= THRESHOLDS.GROUND_MIN) & (h <= THRESHOLDS.PLATFORM_MAX)
+        free = (h >= THRESHOLDS.GROUND_MIN) & (h <= THRESHOLDS.PLATFORM_MAX)
+        # v1.5: subtract the obstacles the generator actually placed. The height range above is a
+        # *walkable height* test, and obstacle heights (1.5 m x U(0.5, 1.5) = 0.75-2.25 m) overlap
+        # it: the ~18% below 1.025 m used to read as free space, so clearance, the noise amplitude,
+        # the pinch test and the blocking-event push all treated them as open floor.
+        obstacle = getattr(self, "obstacle_mask", None)
+        if obstacle is not None:
+            free = free & ~obstacle.to(free.device).bool()
+        self.free_mask = free
 
     def compute_padding_mask(self):
         """Mark cells near a height "cliff" (large height jump between neighbors) as non-traversable.

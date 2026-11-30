@@ -398,7 +398,11 @@ class StairGenerator:
         cell_px = STAIRS.SINGLE_CELL_PIXELS
 
         heights = np.zeros((size, size), dtype=np.float32)
-        valid_mask = np.zeros((size, size), dtype=bool)
+        # v1.5: the stair **treads** are walkable, so they must not end up in the obstacle mask
+        # (which is `~valid_mask` snapshotted before the safety padding). They used to start as
+        # invalid, which only affected goal sampling; now it would also tell the planner that the
+        # staircase is a wall and make every platform goal unreachable.
+        valid_mask = np.ones((size, size), dtype=bool)
         platform_mask = np.zeros((size, size), dtype=bool)
 
         for gx, gy in layout["platforms"]:
@@ -470,6 +474,17 @@ def maze_terrain(difficulty: float, cfg: "hf_terrains_maze_cfg.HfMazeTerrainCfg"
 
     clear_center(maze, terrain, cell_pixels)
 
+    # v1.5-F: goal regions that force a behaviour to reach. Today that is the stair platform (the
+    # path has to climb). A walled pocket with a 1 m doorway was designed and dropped: see
+    # `docs/specs/v1p5_obstacle_plan.md` section 0.5 - the PRM cannot thread an opening narrower
+    # than ~1.4 m, so those goals would be unreachable rather than hard.
+    focus_mask = terrain.platform_mask.copy()
+
+    # v1.5: snapshot the generator's own obstacle mask *before* any height-transition or safety
+    # padding. This is the "what is a wall" answer the planner needs; it cannot be recovered from
+    # heights, because a 0.75 m pillar and a 0.8 m stair tread are both inside the walkable band.
+    obstacle_mask = (~terrain.valid_mask).copy()
+
     # Apply height transition padding for stair terrain
     if cfg.stairs:
         terrain.apply_height_transition_padding(
@@ -494,6 +509,8 @@ def maze_terrain(difficulty: float, cfg: "hf_terrains_maze_cfg.HfMazeTerrainCfg"
         cfg.height_field_valid_mask = torch.from_numpy(terrain.valid_mask.copy()).unsqueeze(0)
         cfg.height_field_platform_mask = torch.from_numpy(terrain.platform_mask.copy()).unsqueeze(0)
         cfg.height_field_spawn_mask = torch.from_numpy(spawn_mask.copy()).unsqueeze(0)
+        cfg.height_field_obstacle_mask = torch.from_numpy(obstacle_mask).unsqueeze(0)
+        cfg.height_field_focus_mask = torch.from_numpy(focus_mask).unsqueeze(0)
 
     return terrain.heights
 
