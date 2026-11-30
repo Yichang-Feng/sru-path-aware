@@ -110,7 +110,10 @@ for tag in (f"{run}_2000_90s", f"{run}_3000_90s", f"{run}_final_60s", f"{run}_fi
         continue
     rec = json.loads(p.read_text())
     n = len(rec)
-    reached = [r for r in rec if r["min_dist"] < 0.5]
+    # Bucket "reached" with the radius the dwell enforces, not a hard-coded 0.5 m: with the v1.4
+    # 0.8 m radius the two disagree and the conversion column reads above 1.
+    radius = float(rec[0].get("dwell_radius", 0.8)) if rec else 0.8
+    reached = [r for r in rec if r["min_dist"] < radius]
     comp = [r for r in rec if r["success"]]
     fail = [r for r in reached if not r["success"]]
 

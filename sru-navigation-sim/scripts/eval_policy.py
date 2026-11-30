@@ -318,6 +318,12 @@ class EpisodeTracker:
                 "path_len": float(self._path_len[env_id]),
                 "traveled": float(self._prev_traveled[env_id]),
                 "min_dist": float(self._min_dist[env_id]),
+                # The radius/speed pair the dwell actually enforces in this run. Recorded so the
+                # summary can bucket "reached the goal" with the same rule the success flag uses -
+                # with the v1.4 0.8 m dwell and a hard-coded 0.5 m "reached", the conversion column
+                # exceeds 1 and reads as nonsense.
+                "dwell_radius": float(self.dwell_radius),
+                "dwell_speed": float(self.dwell_speed),
                 "d_path_median": float(np.median(samples)) if samples else float("nan"),
                 "d_path_p90": float(np.percentile(samples, 90)) if samples else float("nan"),
                 "steps": steps,
