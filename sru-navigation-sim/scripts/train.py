@@ -66,7 +66,22 @@ parser.add_argument(
         "so headless training is both faster and able to start without network access."
     ),
 )
-parser.add_argument("--resume", action="store_true", default=False, help="Resume training from a checkpoint.")
+parser.add_argument(
+    "--resume",
+    action="store_true",
+    default=False,
+    help="Resume a run: load the weights *and* continue the schedule from the checkpoint's iteration.",
+)
+parser.add_argument(
+    "--warm_start",
+    action="store_true",
+    default=False,
+    help=(
+        "(resume) Load the weights but restart the iteration counter, so the LR / entropy / "
+        "log_std schedules start over. Use it when the task distribution changed and the old "
+        "schedule has already annealed to its floor."
+    ),
+)
 parser.add_argument("--load_run", type=str, default=None, help="(resume) Regex of the run directory to load.")
 parser.add_argument(
     "--load_checkpoint", type=str, default=None, help="(resume) Regex of the checkpoint file to load."
@@ -135,7 +150,7 @@ def main():
         for term_name, term_cfg in env_cfg.commands.__dict__.items():
             if getattr(term_cfg, "debug_vis", False):
                 term_cfg.debug_vis = False
-    if args_cli.resume:
+    if args_cli.resume or args_cli.warm_start:
         agent_cfg.resume = True
     if args_cli.load_run is not None:
         agent_cfg.load_run = args_cli.load_run
@@ -187,6 +202,16 @@ def main():
     num_learning_iterations = agent_cfg.max_iterations
     if resume_path is not None:
         runner.load(resume_path)
+        if args_cli.warm_start:
+            # Weights (and optimizer state) are loaded, but the counter restarts so every schedule -
+            # LR, entropy and the `log_std` ceiling - is evaluated from 0 again. `--max_iterations`
+            # then means "N more iterations", which is what a warm start after a distribution
+            # change needs: on v1p4 the `log_std` ceiling had already annealed to its floor.
+            print(
+                f"[INFO] Warm start: weights from iteration {runner.current_learning_iteration}, "
+                "schedules restart at 0."
+            )
+            runner.current_learning_iteration = 0
         # `learn()` runs `num_learning_iterations` *additional* iterations on top of the loaded
         # iteration, and the LR / entropy / clip schedules are evaluated against
         # `current + additional`. Treating `--max_iterations` as the absolute target of the whole

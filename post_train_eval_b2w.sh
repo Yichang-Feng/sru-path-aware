@@ -20,7 +20,14 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUN_NAME="${RUN_NAME:-b2w_pathfix_v1p4}"
-RESUME_CKPT="${RESUME_CKPT:-}"   # empty = fresh run; set to e.g. model_1000\\.pt to resume
+# Warm start: point RESUME_RUN at the run directory *regex* and RESUME_CKPT at the checkpoint
+# *file-name regex* inside it. Both are regexes resolved under `IsaacLab/logs/rsl_rl/<experiment>/`
+# (an absolute path in RESUME_CKPT does not work: `get_checkpoint_path` matches file names inside
+# the run dir). Empty RESUME_RUN = fresh run.
+RESUME_RUN="${RESUME_RUN:-}"
+RESUME_CKPT="${RESUME_CKPT:-model_3999\\.pt}"
+TARGET_ITERATIONS="${TARGET_ITERATIONS:-4000}"   # warm start: iterations to run in total
+MID_CHECKPOINTS="${MID_CHECKPOINTS:-2000 3000}"  # clean evals at these checkpoints
 EPISODES="${EPISODES:-200}"
 STAMP="$(date +%Y-%m-%d)"
 LOG_DIR="$ROOT/logs"
@@ -40,15 +47,17 @@ say "start (run_name=$RUN_NAME, resume=$RESUME_CKPT, target=4000)"
 
 # --- 1. training ------------------------------------------------------------
 say "training -> $TRAIN_LOG"
-if [[ -n "$RESUME_CKPT" ]]; then
+if [[ -n "$RESUME_RUN" ]]; then
+  # Warm start: weights load, the schedules (LR / entropy / log_std ceiling) restart at 0, and a
+  # fresh run directory is used so the old curve is not overwritten.
   "$ROOT/train_b2w_pathaware.sh" \
-    --task Isaac-Nav-MDPO-B2W-v0 --num_envs 1046 --max_iterations 4000 --seed 60 \
-    --run_name "$RUN_NAME" --resume --load_run ".*${RUN_NAME}" \
-    --load_checkpoint "$RESUME_CKPT" --resume_same_log_dir \
+    --task Isaac-Nav-MDPO-B2W-v0 --num_envs 1046 --max_iterations "$TARGET_ITERATIONS" --seed 60 \
+    --run_name "$RUN_NAME" --resume --warm_start \
+    --load_run "$RESUME_RUN" --load_checkpoint "$RESUME_CKPT" \
     --headless --no_debug_vis >>"$TRAIN_LOG" 2>&1
 else
   "$ROOT/train_b2w_pathaware.sh" \
-    --task Isaac-Nav-MDPO-B2W-v0 --num_envs 1046 --max_iterations 4000 --seed 60 \
+    --task Isaac-Nav-MDPO-B2W-v0 --num_envs 1046 --max_iterations "$TARGET_ITERATIONS" --seed 60 \
     --run_name "$RUN_NAME" --headless --no_debug_vis >>"$TRAIN_LOG" 2>&1
 fi
 TRAIN_RC=$?
@@ -88,7 +97,7 @@ run_eval() {
 # Clean success rate at two mid-run checkpoints: the training metric runs with action noise and
 # random pushes, and on v1p3 that hid a 5.4x overstatement by the end. These are the points where a
 # human would otherwise only find out after the fact.
-for ck in 2000 3000; do
+for ck in $MID_CHECKPOINTS; do
   run_eval "$RUN_DIR/model_${ck}.pt" "${RUN_NAME}_${ck}_90s" 90
 done
 [[ -n "$LATEST_CKPT" ]] && run_eval "$LATEST_CKPT" "${RUN_NAME}_final_60s" 60
@@ -97,14 +106,17 @@ done
 
 # --- 4. summary -------------------------------------------------------------
 say "writing summary"
-"$ENV_DIR/bin/python" - "$ROOT" "$RUN_NAME" "$STAMP" <<'PY' >>"$EVAL_LOG" 2>&1
+"$ENV_DIR/bin/python" - "$ROOT" "$RUN_NAME" "$STAMP" "$MID_CHECKPOINTS" <<'PY' >>"$EVAL_LOG" 2>&1
 import json, statistics as st, sys
 from pathlib import Path
 
-root, run, stamp = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+root, run, stamp = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+mids = sys.argv[4].split() if len(sys.argv) > 4 else []
 rows = []
-for tag in (f"{run}_2000_90s", f"{run}_3000_90s", f"{run}_final_60s", f"{run}_final_90s",
-            f"{run}_final_depthshuffle"):
+tags = [f"{run}_{m}_90s" for m in mids] + [
+    f"{run}_final_60s", f"{run}_final_90s", f"{run}_final_depthshuffle"
+]
+for tag in tags:
     p = root / "docs" / "evals" / f"{tag}.json"
     if not p.is_file():
         continue
