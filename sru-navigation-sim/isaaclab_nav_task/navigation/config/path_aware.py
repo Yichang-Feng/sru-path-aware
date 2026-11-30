@@ -75,6 +75,18 @@ GOAL_STOP_SPEED_MPS: float = 0.25
 # planner - see docs/specs/v1p5_obstacle_plan.md section 0.5.
 FOCUS_GOAL_PROB: float = 0.2
 
+# v1.5-F3c: what a *standstill* is, for both the reward and the `Metrics/` diagnostics.
+# The v1.5-F3 version measured the instantaneous base velocity and required 5 consecutive decision
+# steps below 0.1 m/s. That gate is unreachable in a rollout: actions are velocity commands scaled
+# by 1.5 m/s, so at the warm start's exploration noise (std ~0.9) the sampled command dithers by
+# ~0.5 m/s and the robot is never still - measured as exactly 0.0000 for 1.4M env-steps across two
+# runs. Net motion over a 2 s window is the deployment quantity the evaluation calls a freeze
+# (`freeze_frac`), integrated so the zero-mean dither cancels: 0.25 m over 2 s = 0.125 m/s, 0.3 rad
+# over 2 s = 0.15 rad/s, both the thresholds of the instantaneous definition.
+STANDSTILL_WINDOW_S: float = 2.0
+STANDSTILL_DISPLACEMENT_M: float = 0.25
+STANDSTILL_YAW_RAD: float = 0.3
+
 # Playback and the clean evaluation share one terrain grid, and both use this one. The Play config
 # used to shrink the grid to 2x2 = 4 tiles while the eval used 4x12; 4 tiles is fewer than the number
 # of sub-terrains (maze 0.3 / non_maze 0.2 / stairs 0.3 / pits 0.2), so a playback session regularly
@@ -136,6 +148,14 @@ def apply_path_aware_v2(
     # A share of episodes is routed to a focus region (stair platform) so that climbing is an
     # ordinary part of the distribution instead of a rarity.
     env_cfg.commands.robot_goal.focus_goal_prob = float(FOCUS_GOAL_PROB)
+
+    # --- standstill detection (v1.5-F3c) -----------------------------------------------
+    # The reward term only reads `standstill_active`; the window and its thresholds live on the
+    # command term, which is where the per-step position history is kept.
+    env_cfg.commands.robot_goal.standstill_window_s = float(STANDSTILL_WINDOW_S)
+    env_cfg.commands.robot_goal.standstill_displacement_m = float(STANDSTILL_DISPLACEMENT_M)
+    env_cfg.commands.robot_goal.standstill_yaw_rad = float(STANDSTILL_YAW_RAD)
+    env_cfg.commands.robot_goal.standstill_goal_radius_m = float(GOAL_RADIUS_M)
 
     # --- termination ----------------------------------------------------------------
     # Success requires holding the goal radius for 1.5 s (8 steps) with the counter reset on exit,

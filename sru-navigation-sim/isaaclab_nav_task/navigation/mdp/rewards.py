@@ -388,57 +388,35 @@ def velocity_at_goal_penalty(
 
     return at_goal * (lin_vel_2d + 0.5 * ang_vel_z)
 
-def standstill_penalty(
-    env: ManagerBasedRLEnv,
-    command_name: str = "robot_goal",
-    speed_threshold: float = 0.1,
-    yaw_rate_threshold: float = 0.15,
-    grace_steps: int = 5,
-    goal_radius: float = 0.8,
-) -> torch.Tensor:
-    """Return 1.0 per step while the robot has been standing still for at least `grace_steps`.
+def standstill_penalty(env: ManagerBasedRLEnv, command_name: str = "robot_goal") -> torch.Tensor:
+    """Return 1.0 per step while the episode's last motion window went nowhere (v1.5-F3c).
 
-    v1.5-F3. Freezing is a stable attractor, not an accident: a crash costs -50 *now*, while a
-    timeout costs -50 after 450 steps - worth about -32 today at gamma = 0.999. So whenever the
-    policy expects to crash on what it sees (a stair riser, a door jamb), waiting out the horizon
-    beats trying. Measured on v1p4: every timeout is a frozen episode, half of the stairs episodes
-    never move, and shuffling the depth image removes all of them
+    Freezing is a stable attractor, not an accident: a crash costs -50 *now*, while a timeout costs
+    -50 after 450 steps - worth about -32 today at gamma = 0.999. So whenever the policy expects to
+    crash on what it sees (a stair riser, a door jamb), waiting out the horizon beats trying.
+    Measured on v1p4: every timeout is a frozen episode, half of the stairs episodes never move, and
+    shuffling the depth image removes all of them
     (`docs/reports/v1p4_freeze_diagnosis_2026-11-30.md`).
 
-    The gate is conservative on purpose: only a *sustained* standstill (5 steps = 1 s at 5 Hz)
-    counts, and the goal radius is exempt, so the v1.4 "stop and hold" terminal is untouched.
-    "Standing still" means the same state the evaluation calls a freeze: under 0.1 m/s and under
-    0.15 rad/s of yaw. A tighter speed gate (0.05 m/s) was tried first and never fired once in
-    1346 logged iterations - the locomotion controller never settles that hard while the policy
-    noise is high - so the term was inert exactly when it was needed.
+    F3 measured the instantaneous base velocity (5 consecutive steps under 0.1 m/s and 0.15 rad/s)
+    and fired exactly zero times in 1.4M env-steps across two runs. The reason is structural: the
+    actions are velocity commands scaled by 1.5 m/s, so at the warm start's exploration noise (std
+    ~0.9, and 0.37 even at the end of v1p4) the sampled command dithers far above 0.1 m/s and the
+    robot is never *momentarily* still. A freeze lives in the mean policy, which a sampled rollout
+    cannot show. F3b therefore integrates: the command term closes a
+    `standstill_window_s` window every few steps, and flags the ones whose net displacement and net
+    yaw change stayed below the same thresholds scaled by time. The goal radius stays exempt, so the
+    v1.4 "stop and hold" terminal is untouched.
 
     Args:
         env: The learning environment.
-        command_name: Name of the goal command.
-        speed_threshold: Speed (m/s) below which a step counts as "not moving".
-        yaw_rate_threshold: Yaw rate (rad/s) below which a step counts as "not turning".
-        grace_steps: Consecutive still steps before the penalty starts.
-        goal_radius: Inside this distance from the goal the robot is supposed to stop - exempt.
+        command_name: Name of the goal command, which owns the window state.
 
     Returns:
         1.0 for each environment currently penalised, 0.0 otherwise (multiply by a negative weight).
     """
     goal_cmd: RobotNavigationGoalCommand = env.command_manager.get_term(command_name)
-    dist = torch.norm(goal_cmd._get_unscaled_command()[:, :2], dim=1)
-
-    asset: Articulation = env.scene["robot"]
-    speed = torch.norm(asset.data.root_lin_vel_b[:, :2], dim=1)
-    yaw_rate = torch.abs(asset.data.root_ang_vel_b[:, 2])
-
-    still = (speed < speed_threshold) & (yaw_rate < yaw_rate_threshold) & (dist > goal_radius)
-    run = getattr(env, "_standstill_run", None)
-    if run is None or run.shape != still.shape:
-        run = torch.zeros_like(speed)
-    # A new episode starts with a clean counter (the first step still reads the previous episode).
-    run = torch.where(env.episode_length_buf <= 1, torch.zeros_like(run), run)
-    run = torch.where(still, run + 1.0, torch.zeros_like(run))
-    env._standstill_run = run
-    return (run >= float(grace_steps)).float()
+    return goal_cmd.standstill_active
 
 
 def reach_goal_direct(

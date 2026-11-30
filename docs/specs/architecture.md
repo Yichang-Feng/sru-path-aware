@@ -441,7 +441,7 @@ loss_i = PPO_loss_i + distill_coef · KL(π_i || π_j)
 | `heading_progress_to_path` | **1.0** | 1.0 / 弧度 | 转向路径切线的势函数 | 势函数不封闭 → 15.4/回合 |
 | `goal_dwell_progress` | **1.0** | 25 分按 8 步付 | 终端：刹车并停稳 | 一次性 +25 = 赌局 |
 | `velocity_at_goal` | **−1.0** | −1.0 × 0.8 m 内速度 | 别高速掠过目标 | v1.3 的 −0.2 太弱，策略用倒车当刹车（v1p3） |
-| `standstill_penalty` | **−0.5** | −0.5 × 静止步（< 0.1 m/s 且 < 0.15 rad/s，连续 ≥ 5 步、圈外） | 别冻住不动（v1.5-F3） | 撞 −50 立刻、超时 −50 在 450 步后（折现 −32）→ 停住更划算；0.05 m/s 的门从没触发过 |
+| `standstill_penalty` | **−0.5** | −0.5 × 静止步（2 s 窗口内净位移 < 0.25 m 且净偏航 < 0.3 rad、圈外） | 别冻住不动（v1.5-F3c） | 撞 −50 立刻、超时 −50 在 450 步后（折现 −32）→ 停住更划算；瞬时速度判据（连续 5 步 < 0.1 m/s）在 140 万环境步里一次没触发 |
 | `path_deviation_penalty` | −0.15 | −0.15 / 米（超过 1.5 m） | 走廊护栏 | 0.5 m 走廊挡不住绕障 |
 | `reach_goal` | **0** | 0 | （已废弃） | 目标旅馆：34.2/回合 |
 | `reach_goal_xy_soft` / `_tight` | **0** | 0 | （已废弃） | 同上 |
@@ -558,6 +558,13 @@ action_rate/lateral   ~-2
 量出来的：90 s 的 10 个超时 `freeze_frac` 全部 ≥ 0.34，190/200 局 `dz_max < 0.05 m`。
 诊断见 `reports/v1p4_freeze_diagnosis_2026-11-30.md`。
 
+训练侧的对应量是 `Metrics/robot_goal/standstill_frac`（本回合处在静止窗口的步占比），外加窗口判定
+用的 `standstill_disp_m` / `standstill_dyaw_rad`。窗口由命令项按 `standstill_window_s`（2 s = 10 步）
+闭合，重置步开窗（`episode_length_buf == 0`），阈值 0.25 m / 0.3 rad 就是 0.125 m/s / 0.15 rad/s
+乘窗口长度。**逐步测速度测不到冻结**：动作是 1.5 m/s 量纲的速度指令，warm start 的探索噪声
+σ ≈ 0.9（v1p4 收尾也有 0.37），采样指令每步抖动 ±0.5 m/s 量级，机器人从不"瞬时静止"——而冻结是
+**均值策略**的性质。把 2 s 的净位移积掉零均值抖动后才看得见。
+
 ---
 
 ## 11. 参数速查
@@ -641,3 +648,4 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **v1.5-F2** | （本次） | 规划自由格 **减去生成器的障碍掩码**（`_height_field_obstacle_mask`，padding 前快照）；楼梯踏面改记 valid（否则会被当成墙） |
 | **v1.5-F3** | （本次） | 目标落点：`focus_goal_prob = 0.2` 抽楼梯平台做目标、出生点抽在平台外；新增 `standstill_penalty`（−0.5，连续 ≥ 5 步静止、圈外、圈内豁免） |
 | **v1.5-F3b** | （本次） | 静止罚的判据改为 **< 0.1 m/s 且 < 0.15 rad/s**（与评测 `freeze_frac` 同口径）：0.05 m/s 在首轮 1346 轮里一次都没触发 |
+| **v1.5-F3c** | （本次） | 静止罚改判 **2 s 窗口的净位移/净偏航**（0.25 m / 0.3 rad，窗口在命令项里闭合），奖励项只读 `standstill_active`；新增 `Metrics/robot_goal/standstill_{frac,disp_m,dyaw_rad}`。瞬时判据在第二轮 80 轮里仍为 0：动作是 1.5 m/s 量纲的速度指令，σ ≈ 0.9 时机器人从不瞬时静止 |

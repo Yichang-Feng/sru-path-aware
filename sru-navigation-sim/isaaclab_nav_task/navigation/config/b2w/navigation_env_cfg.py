@@ -14,7 +14,6 @@ from isaaclab_nav_task.navigation.navigation_env_cfg import NavigationEnvCfg, Re
 from isaaclab_nav_task.navigation.config.path_aware import (  # noqa: F401
     EVAL_TERRAIN_COLS,
     EVAL_TERRAIN_ROWS,
-    GOAL_RADIUS_M,
     HEADING_LOOKAHEAD_M,
     apply_path_aware_v2,
     insert_obs_terms,
@@ -114,24 +113,19 @@ class B2WRewardsCfg(RewardsCfg):
         weight=-1.0,
         params={"command_name": "robot_goal", "distance_threshold": 0.8},
     )
-    # v1.5-F3: **stopping is not free.** A crash costs -50 now, a timeout -50 after 450 steps
+    # v1.5-F3c: **stopping is not free.** A crash costs -50 now, a timeout -50 after 450 steps
     # (~-32 in today's value at gamma 0.999), so standing still beats trying whenever the policy
     # expects to crash - which is exactly what it does on staircases and narrow doors (every v1p4
-    # timeout is a frozen episode; shuffling depth removes all of them). This makes a *sustained*
-    # standstill (>= 1 s) cost 0.5/step, i.e. about -45 over a full horizon, while leaving the
-    # goal-radius stop exempt. docs/reports/v1p4_freeze_diagnosis_2026-11-30.md.
+    # timeout is a frozen episode; shuffling depth removes all of them). A standstill window costs
+    # 0.5/step, i.e. about -45 over a full horizon, while leaving the goal-radius stop exempt.
+    # F3 measured the instantaneous velocity and never fired (0.0000 over 1.4M env-steps): the
+    # actions are velocity commands scaled by 1.5 m/s, so at the exploration noise the robot is
+    # never momentarily still. The window state lives on the command term (net displacement and yaw
+    # change per `standstill_window_s`); `Metrics/robot_goal/standstill_*` report whether it fires.
     standstill_penalty = RewTerm(
         func=mdp.standstill_penalty,
         weight=-0.5,
-        params={
-            "command_name": "robot_goal",
-            # Same definition as the evaluation's `freeze_frac`: < 0.1 m/s and < 0.15 rad/s. A
-            # 0.05 m/s gate was live for 1346 iterations of the first v1p5 run and never fired.
-            "speed_threshold": 0.1,
-            "yaw_rate_threshold": 0.15,
-            "grace_steps": 5,
-            "goal_radius": GOAL_RADIUS_M,
-        },
+        params={"command_name": "robot_goal"},
     )
     # Heading potential towards the path tangent (see `mdp.heading_progress_to_path`). Without it the
     # only heading gradient in the table points at the *goal*, and a path that starts behind the robot

@@ -1069,11 +1069,17 @@ def test_v14_goal_radius_brake_term_and_dwell_agree():
 
     rewards = B2WRewardsCfg()
     assert rewards.velocity_at_goal.weight == pytest.approx(-1.0)
-    # v1.5-F3: freezing costs something, and the goal-radius stop is exempt.
+    # v1.5-F3c: freezing costs something. The term only reads the command term's window state, and
+    # the window (and its goal-radius exemption) is wired onto the goal command.
     assert rewards.standstill_penalty.weight == pytest.approx(-0.5)
-    assert rewards.standstill_penalty.params["grace_steps"] == 5
-    assert rewards.standstill_penalty.params["goal_radius"] == pytest.approx(path_aware.GOAL_RADIUS_M)
+    assert rewards.standstill_penalty.params == {"command_name": "robot_goal"}
     assert rewards.velocity_at_goal.params["distance_threshold"] == pytest.approx(path_aware.GOAL_RADIUS_M)
+
+    command_cfg = B2WNavigationEnvCfg().commands.robot_goal
+    assert command_cfg.standstill_window_s == pytest.approx(path_aware.STANDSTILL_WINDOW_S)
+    assert command_cfg.standstill_displacement_m == pytest.approx(path_aware.STANDSTILL_DISPLACEMENT_M)
+    assert command_cfg.standstill_yaw_rad == pytest.approx(path_aware.STANDSTILL_YAW_RAD)
+    assert command_cfg.standstill_goal_radius_m == pytest.approx(path_aware.GOAL_RADIUS_M)
 
     params = B2WNavigationEnvCfg().terminations.early_termination.params
     assert params["distance_threshold"] == pytest.approx(path_aware.GOAL_RADIUS_M)
@@ -1108,33 +1114,115 @@ def test_v15_free_mask_excludes_obstacles_that_sit_in_the_walkable_height_band()
     assert bool(prm.free_mask[0, 0]), "and must not touch free ground"
 
 
-def test_v15_standstill_penalty_needs_a_sustained_stop_and_spares_the_goal_radius():
+class _StandstillProbe:
+    """Stand-in for the goal command: only what `_update_standstill_state` reads."""
+
+    def __init__(self, goal_distance: float = 5.0):
+        from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import (
+            RobotNavigationGoalCommand,
+        )
+
+        cmd = RobotNavigationGoalCommand.__new__(RobotNavigationGoalCommand)
+        # `num_envs` / `device` are read-only properties that proxy the env.
+        cmd._env = SimpleNamespace(num_envs=1, device=torch.device("cpu"))
+        cmd.cfg = SimpleNamespace(
+            standstill_window_s=2.0,
+            standstill_displacement_m=0.25,
+            standstill_yaw_rad=0.3,
+            standstill_goal_radius_m=0.8,
+        )
+        cmd.env = SimpleNamespace(step_dt=0.2, episode_length_buf=torch.zeros(1, dtype=torch.long))
+        cmd.robot = SimpleNamespace(
+            data=SimpleNamespace(root_pos_w=torch.zeros(1, 3), root_quat_w=torch.zeros(1, 4))
+        )
+        cmd.robot.data.root_quat_w[:, 0] = 1.0
+        cmd.distance_to_goal = torch.tensor([goal_distance])
+        cmd._init_standstill_buffers()
+        self.cmd = cmd
+
+    def reset(self, x: float = 0.0, y: float = 0.0) -> float:
+        """The reset step: `_reset_idx` zeroes the counter, then the command manager runs."""
+        cmd = self.cmd
+        cmd.env.episode_length_buf.zero_()
+        cmd.standstill_active.zero_()
+        cmd._standstill_steps.zero_()
+        cmd._standstill_disp.zero_()
+        cmd._standstill_dyaw.zero_()
+        cmd.robot.data.root_pos_w[:, 0] = x
+        cmd.robot.data.root_pos_w[:, 1] = y
+        cmd.robot.data.root_quat_w[:] = torch.tensor([[1.0, 0.0, 0.0, 0.0]])
+        return self._update()
+
+    def step(self, x: float = 0.0, y: float = 0.0, yaw: float = 0.0) -> float:
+        """One env step: the counter increments, then the command manager updates."""
+        import math
+
+        cmd = self.cmd
+        cmd.env.episode_length_buf += 1
+        cmd.robot.data.root_pos_w[:, 0] = x
+        cmd.robot.data.root_pos_w[:, 1] = y
+        cmd.robot.data.root_quat_w[:] = torch.tensor(
+            [[math.cos(yaw / 2.0), 0.0, 0.0, math.sin(yaw / 2.0)]]
+        )
+        return self._update()
+
+    def _update(self) -> float:
+        self.cmd._update_standstill_state()
+        return float(self.cmd.standstill_active[0])
+
+
+def test_v15_standstill_penalty_fires_only_when_a_window_goes_nowhere():
+    probe = _StandstillProbe()
+    probe.reset(0.0, 0.0)
+
+    # The first window of an episode opens at the spawn; ten steps without net motion is a standstill.
+    assert [probe.step(0.0, 0.0) for _ in range(9)] == [0.0] * 9
+    assert probe.step(0.0, 0.0) == pytest.approx(1.0)
+
+    # The next window covers 1 m: not a standstill, and the flag clears at its close.
+    assert [probe.step(0.1 * k, 0.0) for k in range(1, 11)][-1] == 0.0
+
+    # A reset re-opens the window even if the robot never moved.
+    assert probe.reset(0.1, 0.0) == 0.0
+
+
+def test_v15_standstill_window_sees_the_dither_an_instantaneous_gate_cannot():
+    """+-5 cm at 0.25 m/s: every single step looks "fast", yet the robot goes nowhere.
+
+    This is the case v1.5-F3 missed. Its gate demanded 5 consecutive steps under 0.1 m/s; with the
+    actions being velocity commands scaled by 1.5 m/s, the sampled command dithers far above that at
+    every step and the freeze - a property of the mean policy - was invisible (0.0000 in 1.4M
+    env-steps). The window integrates the dither away.
+    """
+    probe = _StandstillProbe()
+    probe.reset(0.0, 0.0)
+    xs = [0.05 if k % 2 else 0.0 for k in range(1, 11)]
+    assert [probe.step(x, 0.0) for x in xs][-1] == pytest.approx(1.0)
+
+
+def test_v15_standstill_penalty_spares_the_goal_radius_and_turning_in_place():
+    # Stopping inside the goal radius is the terminal, not a freeze.
+    at_goal = _StandstillProbe(goal_distance=0.4)
+    at_goal.reset(0.0, 0.0)
+    assert [at_goal.step(0.0, 0.0) for _ in range(10)][-1] == 0.0
+
+    # Turning in place: 0.5 rad over the window, so the yaw gate keeps it out.
+    turning = _StandstillProbe()
+    turning.reset(0.0, 0.0)
+    assert [turning.step(0.0, 0.0, yaw=0.05 * k) for k in range(11)][-1] == 0.0
+
+
+def test_v15_standstill_reward_reads_the_command_terms_window_state():
     from isaaclab_nav_task.navigation.mdp.rewards import standstill_penalty
 
     goal = FakeGoalCommand()
     set_distance(goal, 5.0)
     env = dwell_env(5.0, goal)
-    env.scene = {"robot": FakeRobot(lin=(0.0, 0.0, 0.0), ang=(0.0, 0.0, 0.0))}
-    # Past the first steps of the episode: `episode_length_buf <= 1` means "just reset", and the
-    # counter is cleared on those steps.
-    env.episode_length_buf = torch.tensor([10], dtype=torch.long)
 
-    # 5 steps of grace, then it starts paying.
-    values = [float(standstill_penalty(env)) for _ in range(6)]
-    assert values[:4] == [0.0, 0.0, 0.0, 0.0]
-    assert values[4] == pytest.approx(1.0)
-    assert values[5] == pytest.approx(1.0)
-
-    # Moving again resets the counter.
-    env.scene = {"robot": FakeRobot(lin=(0.5, 0.0, 0.0), ang=(0.0, 0.0, 0.0))}
-    assert float(standstill_penalty(env)) == 0.0
-    env.scene = {"robot": FakeRobot(lin=(0.0, 0.0, 0.0), ang=(0.0, 0.0, 0.0))}
-    assert float(standstill_penalty(env)) == 0.0, "counter restarted"
-
-    # Standing still *inside* the goal radius is the terminal, not a freeze.
-    for _ in range(6):
-        set_distance(goal, 0.4)
-        assert float(standstill_penalty(env)) == 0.0
+    goal.standstill_active = torch.tensor([1.0])
+    assert float(standstill_penalty(env)[0]) == pytest.approx(1.0)
+    goal.standstill_active = torch.tensor([0.0])
+    assert float(standstill_penalty(env)[0]) == 0.0
 
 
 def test_v15_focus_goals_are_drawn_from_the_focus_region_and_spawns_from_outside():
@@ -1171,15 +1259,3 @@ def test_v15_focus_goals_are_drawn_from_the_focus_region_and_spawns_from_outside
     gx1, _, _ = sampler.sample(idx1, focus=torch.ones(50, dtype=torch.bool))
     assert float(gx1.min()) < -2.45, "no focus cells -> ordinary goal sampling"
 
-
-def test_v15_standstill_penalty_does_not_fire_on_a_robot_turning_in_place():
-    """The gate is the evaluation's freeze definition, which also requires a low yaw rate."""
-    from isaaclab_nav_task.navigation.mdp.rewards import standstill_penalty
-
-    goal = FakeGoalCommand()
-    set_distance(goal, 5.0)
-    env = dwell_env(5.0, goal)
-    env.episode_length_buf = torch.tensor([10], dtype=torch.long)
-    env.scene = {"robot": FakeRobot(lin=(0.0, 0.0, 0.0), ang=(0.0, 0.0, 0.5))}
-
-    assert [float(standstill_penalty(env)) for _ in range(6)] == [0.0] * 6

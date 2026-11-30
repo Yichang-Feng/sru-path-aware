@@ -384,12 +384,26 @@ class SuccessRateTracker:
 # Main Navigation Goal Command Generator
 # =============================================================================
 
+def window_displacement(
+    pos_xy: torch.Tensor, yaw: torch.Tensor, ref_xy: torch.Tensor, ref_yaw: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Net translation and net yaw change since a window opened (v1.5-F3c).
+
+    Integrated over a window, the zero-mean dither of the sampled actions cancels and what is left
+    is what the *mean* policy actually did - the same quantity the evaluation's `freeze_frac`
+    measures. An instantaneous speed gate cannot see that: the actions are velocity commands scaled
+    by 1.5 m/s, so at the warm start's exploration noise the robot is never momentarily still.
+    """
+    displacement = torch.norm(pos_xy - ref_xy, dim=1)
+    dyaw = torch.remainder(yaw - ref_yaw + math.pi, 2.0 * math.pi) - math.pi
+    return displacement, torch.abs(dyaw)
+
+
 class RobotNavigationGoalCommand(CommandTerm):
     """Command generator for robot navigation goal positions.
 
     Samples goal and spawn positions from terrain-provided valid_mask.
     """
-
     cfg: RobotNavigationGoalCommandCfg
 
     def __init__(self, cfg: RobotNavigationGoalCommandCfg, env: ManagerBasedRLEnv):
@@ -407,6 +421,7 @@ class RobotNavigationGoalCommand(CommandTerm):
         # Initialize buffers
         self._init_command_buffers()
         self._init_tracking_buffers()
+        self._init_standstill_buffers()
         self._init_metrics()
 
         # Position sampling (lazy initialization)
@@ -462,6 +477,19 @@ class RobotNavigationGoalCommand(CommandTerm):
         self._cached_path_dist: Optional[torch.Tensor] = None
         self._cached_path_progress: Optional[torch.Tensor] = None
 
+    def _init_standstill_buffers(self):
+        """Windowed standstill state (v1.5-F3c), consumed by `rewards.standstill_penalty`."""
+        self._standstill_ref_xy = torch.zeros(self.num_envs, 2, device=self.device)
+        self._standstill_ref_yaw = torch.zeros(self.num_envs, device=self.device)
+        # 1.0 while the last closed window elapsed without net motion; the reward term reads this
+        # every step, so a standstill that spans several windows is penalised on each of them.
+        self.standstill_active = torch.zeros(self.num_envs, device=self.device)
+        # What the last window decided on - logged so the thresholds can be set from data.
+        self._standstill_disp = torch.zeros(self.num_envs, device=self.device)
+        self._standstill_dyaw = torch.zeros(self.num_envs, device=self.device)
+        # Steps of the current episode spent under an active standstill (for `standstill_frac`).
+        self._standstill_steps = torch.zeros(self.num_envs, device=self.device)
+
     def _init_metrics(self):
         """Initialize performance metrics."""
         self.metrics["velocity_toward_goal"] = torch.zeros(self.num_envs, device=self.device)
@@ -469,6 +497,9 @@ class RobotNavigationGoalCommand(CommandTerm):
         self.metrics["success_rate"] = torch.zeros(self.num_envs, device=self.device)
         self.metrics["distance_to_path"] = torch.zeros(self.num_envs, device=self.device)
         self.metrics["path_progress"] = torch.zeros(self.num_envs, device=self.device)
+        self.metrics["standstill_frac"] = torch.zeros(self.num_envs, device=self.device)
+        self.metrics["standstill_disp_m"] = torch.zeros(self.num_envs, device=self.device)
+        self.metrics["standstill_dyaw_rad"] = torch.zeros(self.num_envs, device=self.device)
 
     # =========================================================================
     # Command Interface
@@ -749,6 +780,13 @@ class RobotNavigationGoalCommand(CommandTerm):
         self.goal_dwell_completed[env_ids] = False
         self.total_distance_traveled[env_ids] = 0.0
         self.previous_position[env_ids] = self.robot.data.root_pos_w[env_ids].clone()
+        # A new episode opens a new standstill window (v1.5-F3c). The window's anchor position is
+        # taken in `_update_standstill_state` on the reset step, i.e. after the robot has been
+        # teleported to this episode's spawn (this hook runs before that teleport).
+        self.standstill_active[env_ids] = 0.0
+        self._standstill_steps[env_ids] = 0.0
+        self._standstill_disp[env_ids] = 0.0
+        self._standstill_dyaw[env_ids] = 0.0
 
     def _update_command(self):
         """Update command in body frame."""
@@ -788,6 +826,42 @@ class RobotNavigationGoalCommand(CommandTerm):
         self._refresh_path_metrics()
 
         self._update_distance_tracking()
+        self._update_standstill_state()
+
+    def _update_standstill_state(self):
+        """Close a motion window every `standstill_window_s` and flag the ones that went nowhere.
+
+        The window opens on the reset step (`episode_length_buf == 0`, set in `_reset_idx` before the
+        command manager runs) and closes every `window` steps, so each environment is judged against
+        its own anchor: no leakage across episodes and no partial window at the start of one.
+        """
+        window = max(1, int(round(self.cfg.standstill_window_s / self.env.step_dt)))
+        step = self.env.episode_length_buf
+        pos_xy = self.robot.data.root_pos_w[:, :2]
+        yaw = math_utils.euler_xyz_from_quat(self.robot.data.root_quat_w)[2]
+
+        self._standstill_steps += self.standstill_active
+
+        anchor = step <= 0
+        close = (step % window == 0) & (step > 0)
+        if bool(anchor.any()):
+            self._standstill_ref_xy[anchor] = pos_xy[anchor]
+            self._standstill_ref_yaw[anchor] = yaw[anchor]
+            self.standstill_active[anchor] = 0.0
+        if not bool(close.any()):
+            return
+
+        disp, dyaw = window_displacement(pos_xy, yaw, self._standstill_ref_xy, self._standstill_ref_yaw)
+        stalled = (
+            (disp < self.cfg.standstill_displacement_m)
+            & (dyaw < self.cfg.standstill_yaw_rad)
+            & (self.distance_to_goal > self.cfg.standstill_goal_radius_m)
+        )
+        self._standstill_disp = torch.where(close, disp, self._standstill_disp)
+        self._standstill_dyaw = torch.where(close, dyaw, self._standstill_dyaw)
+        self.standstill_active = torch.where(close, stalled.float(), self.standstill_active)
+        self._standstill_ref_xy = torch.where(close.unsqueeze(1), pos_xy, self._standstill_ref_xy)
+        self._standstill_ref_yaw = torch.where(close, yaw, self._standstill_ref_yaw)
 
     def _update_distance_tracking(self):
         """Update distance metrics."""
@@ -829,6 +903,15 @@ class RobotNavigationGoalCommand(CommandTerm):
         if self._cached_path_dist is not None:
             self.metrics["distance_to_path"] = self._cached_path_dist
             self.metrics["path_progress"] = self._cached_path_progress
+
+        # v1.5-F3c: is the robot actually going anywhere? `standstill_frac` is the training-side
+        # analogue of the evaluation's `freeze_frac`; the other two are what the last closed window
+        # was judged on, so the thresholds can be calibrated from these numbers instead of guessed.
+        self.metrics["standstill_frac"] = self._standstill_steps / torch.clamp(
+            self.env.episode_length_buf.float(), min=1.0
+        )
+        self.metrics["standstill_disp_m"] = self._standstill_disp
+        self.metrics["standstill_dyaw_rad"] = self._standstill_dyaw
 
         # Path *quality* diagnostics, straight off the per-episode segment masks. `invalid_seg_frac`
         # is the assertion on path quality (dilation does not change it); `relax_frac` is the part of
