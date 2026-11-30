@@ -12,6 +12,8 @@ from isaaclab.managers import RewardTermCfg as RewTerm, SceneEntityCfg
 
 from isaaclab_nav_task.navigation.navigation_env_cfg import NavigationEnvCfg, RewardsCfg
 from isaaclab_nav_task.navigation.config.path_aware import (  # noqa: F401
+    EVAL_TERRAIN_COLS,
+    EVAL_TERRAIN_ROWS,
     HEADING_LOOKAHEAD_M,
     apply_path_aware_v2,
     insert_obs_terms,
@@ -240,9 +242,11 @@ class B2WNavigationEnvCfg_PLAY(B2WNavigationEnvCfg):
         self.scene.num_envs = 20
         self.scene.env_spacing = 2.5
         self.scene.terrain.max_init_terrain_level = None
+        # Same grid as the clean evaluation (48 tiles, not 2x2): playback has to show the map the
+        # eval numbers come from, stairs included - see `EVAL_TERRAIN_ROWS/COLS` in `path_aware.py`.
         if self.scene.terrain.terrain_generator is not None:
-            self.scene.terrain.terrain_generator.num_rows = 2
-            self.scene.terrain.terrain_generator.num_cols = 2
+            self.scene.terrain.terrain_generator.num_rows = EVAL_TERRAIN_ROWS
+            self.scene.terrain.terrain_generator.num_cols = EVAL_TERRAIN_COLS
 
         self.observations.policy.enable_corruption = False
         self.events.base_external_force_torque = None

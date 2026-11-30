@@ -655,6 +655,20 @@ def test_b2w_and_go2w_get_identical_v2_layers():
     assert B2WNavigationEnvCfg_PLAY().episode_length_s == pytest.approx(60.0)
     assert Go2WNavigationEnvCfg_PathAwareV2_PLAY().episode_length_s == pytest.approx(60.0)
 
+    # Playback runs the same terrain grid as the clean evaluation (the eval inherits its grid from
+    # the Play config now). 2x2 = 4 tiles is fewer than the number of sub-terrains, so a playback
+    # session could contain no stairs tile at all - the worst terrain was invisible in playback.
+    from isaaclab_nav_task.navigation.config.path_aware import EVAL_TERRAIN_COLS, EVAL_TERRAIN_ROWS
+
+    gen = B2WNavigationEnvCfg_PLAY().scene.terrain.terrain_generator
+    assert (gen.num_rows, gen.num_cols) == (EVAL_TERRAIN_ROWS, EVAL_TERRAIN_COLS)
+    assert gen.num_rows * gen.num_cols >= 40
+    for name, sub in gen.sub_terrains.items():
+        # Every sub-terrain gets enough tiles to show up in a 20-env playback session.
+        assert gen.num_rows * gen.num_cols * sub.proportion >= 9, name
+    # The training scene keeps its own (larger) grid - only playback/eval share this one.
+    assert b2w.scene.terrain.terrain_generator.num_rows * b2w.scene.terrain.terrain_generator.num_cols > 48
+
 
 def test_go2w_v2_runners_match_the_b2w_schedule():
     from isaaclab_nav_task.navigation.config.b2w.agents.rsl_rl_cfg import (

@@ -33,8 +33,18 @@ parser.add_argument("--num_envs", type=int, default=20)
 parser.add_argument("--episode_length_s", type=float, default=None)
 parser.add_argument("--policy_idx", type=int, default=1, choices=(1, 2))
 parser.add_argument("--max_steps", type=int, default=20000, help="Safety cap on total steps.")
-parser.add_argument("--terrain_rows", type=int, default=4, help="Terrain rows for the evaluation scene.")
-parser.add_argument("--terrain_cols", type=int, default=12, help="Terrain cols for the evaluation scene.")
+parser.add_argument(
+    "--terrain_rows",
+    type=int,
+    default=None,
+    help="Terrain rows. Default: whatever the task's Play config carries (4), i.e. the same grid playback shows.",
+)
+parser.add_argument(
+    "--terrain_cols",
+    type=int,
+    default=None,
+    help="Terrain cols. Default: whatever the task's Play config carries (12), i.e. the same grid playback shows.",
+)
 parser.add_argument("--out", type=str, default=None, help="Markdown report path.")
 parser.add_argument(
     "--no_debug_vis",
@@ -500,11 +510,14 @@ def main():
     env_cfg.scene.num_envs = args_cli.num_envs
     if args_cli.episode_length_s is not None:
         env_cfg.episode_length_s = args_cli.episode_length_s
-    # The Play config shrinks the terrain to 2x2 tiles, which is far too few to bucket results by
-    # terrain type. Use a wider grid (the sub-terrain mix stays the same proportions).
+    # Playback and evaluation run the *same* terrain grid (`EVAL_TERRAIN_ROWS/COLS` in
+    # `config/path_aware.py`, carried by the Play config), so by default there is nothing to
+    # override here. The flags stay for experiments on a different grid.
     if env_cfg.scene.terrain.terrain_generator is not None:
-        env_cfg.scene.terrain.terrain_generator.num_rows = args_cli.terrain_rows
-        env_cfg.scene.terrain.terrain_generator.num_cols = args_cli.terrain_cols
+        if args_cli.terrain_rows is not None:
+            env_cfg.scene.terrain.terrain_generator.num_rows = args_cli.terrain_rows
+        if args_cli.terrain_cols is not None:
+            env_cfg.scene.terrain.terrain_generator.num_cols = args_cli.terrain_cols
     if args_cli.no_debug_vis:
         for term_cfg in env_cfg.commands.__dict__.values():
             if getattr(term_cfg, "debug_vis", False):

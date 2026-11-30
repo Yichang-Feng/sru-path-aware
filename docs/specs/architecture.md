@@ -132,7 +132,10 @@ step():
 | `stairs` | 0.30 | 5 级台阶，每级 0.2 m 高、0.4 m 深，总爬升 1 m（26.6°） |
 | `pits` | 0.20 | 深坑 |
 
-训练用 `num_rows=6, num_cols=30`（180 块，按 1046 envs 分摊）；Play 用 2×2。
+训练用 `num_rows=6, num_cols=30`（180 块，按 1046 envs 分摊）。**Play 与评测共用同一个网格**
+（`config/path_aware.py` 的 `EVAL_TERRAIN_ROWS/COLS` = 4×12 = 48 块）：原来 Play 缩到 2×2 = 4 块，
+比子地形种类还少，一次 playback 里经常一块楼梯都没有——而楼梯正是评测里最差的一档（SR 0.333，
+15 局 11 局撞停）。`eval_policy.py` 因此不再默认覆盖地形尺寸，`--terrain_rows/cols` 只作实验用。
 
 ### 3.2 传感器
 
@@ -596,3 +599,4 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **v1.3** | `518964f` | 势函数的 `fade` 乘进状态；`goal_dwell_progress` 取代一次性 +25；撞墙与超时同价 −50；`value_clip_param` 5.0 |
 | — | `41dec43`, `273c4ea` | 分析：v1p2 早期读数、外部结论逐条复核（本文 §12 的 1/2 就是那两轮的结论） |
 | **v1.4** | （本次） | 驻留判定加**速度门**（< 0.25 m/s）+ 半径 0.5 → 0.8 m；`velocity_at_goal` −0.2 → −1.0 并覆盖 0.8 m；评测脚本的 in-goal 统计同步读该配置 |
+| **v1.5-A** | （本次） | Play 地形 2×2 → **4×12，与评测同网格**（`EVAL_TERRAIN_ROWS/COLS`）；`eval_policy.py` 默认不再覆盖地形尺寸 |

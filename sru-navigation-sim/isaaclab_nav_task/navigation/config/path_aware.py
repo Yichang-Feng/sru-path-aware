@@ -58,6 +58,18 @@ HEADING_LOOKAHEAD_M = 1.5
 GOAL_RADIUS_M: float = 0.8
 GOAL_STOP_SPEED_MPS: float = 0.25
 
+# Playback and the clean evaluation share one terrain grid, and both use this one. The Play config
+# used to shrink the grid to 2x2 = 4 tiles while the eval used 4x12; 4 tiles is fewer than the number
+# of sub-terrains (maze 0.3 / non_maze 0.2 / stairs 0.3 / pits 0.2), so a playback session regularly
+# contained no stairs tile at all - the worst terrain in the v1p4 eval (SR 0.333 against 0.88
+# elsewhere, 11/15 ending in a crash) was invisible exactly where it was being inspected by hand.
+# 4x12 = 48 tiles gives every sub-terrain at least 9 tiles by proportion, and makes `play.py` show
+# the same map family the eval numbers are computed on. Tile *content* is still drawn per run
+# (`TerrainGeneratorCfg.seed is None`, `use_cache=False`), so "same map" means the same generator and
+# grid, not the same bricks.
+EVAL_TERRAIN_ROWS: int = 4
+EVAL_TERRAIN_COLS: int = 12
+
 
 def insert_obs_terms(group, before: dict | None = None, after: dict | None = None) -> None:
     """Insert observation terms into an `ObsGroup` config, keeping `target_path` as the anchor.

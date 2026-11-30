@@ -26,8 +26,10 @@
 
 - 训练地形 `MAZE_TERRAIN_CFG`：`num_rows=6, num_cols=30` = 180 tile，含 stairs / pits / maze / non_maze；
 - eval（`eval_policy.py` 默认 `--terrain_rows 4 --terrain_cols 12`）= 48 tile，**stairs 出现 15/200 = 7.5%**；
-- **`B2WNavigationEnvCfg_PLAY` 把地形缩成 `num_rows=2, num_cols=2` = 4 tile**，五种子地形按比例随机分配，
+- **`B2WNavigationEnvCfg_PLAY` 原先把地形缩成 `num_rows=2, num_cols=2` = 4 tile**，五种子地形按比例随机分配，
   4 个 tile 抽不到楼梯是常态 —— 这就是"地图中没有看到楼梯情景"的原因。
+  **已修（v1.5-A）**：Play 与评测改用同一个网格 `EVAL_TERRAIN_ROWS/COLS = 4×12`（48 tile），
+  由 Play 配置携带、`eval_policy.py` 直接继承；playback 现在就是评测那张图。
 
 而楼梯本身就是短板：eval 里 **stairs SR 0.333**（其余 0.88–0.89），
 15 局里 11 局**提前终止（撞停）**、`min_dist` 中位数 4.95 m ——
@@ -146,11 +148,13 @@
 ## 3. 顺序与依赖
 
 ```
-A. 测量修复（play 地形 2×2 → 2×8；eval 记录 path category）   ← 半天，不训练
-B. 离线探针（通道直方图、VAE 潜特征）                          ← 一天，不训练
+A. 测量修复
+   A1 已完成（v1.5-A）：Play 地形 = 评测网格 4×12（不再另造一张 2×8 的新图）
+   A2 待做：eval 记录 path category                                   ← 半天，不训练
+B. 离线探针（通道直方图、VAE 潜特征）   ← 暂缓（用户 2026-11-30 决定先改地图，不先做探针）
 C. patches.py + PRM 双图 + 掩码侧 world 判据 + 放置契约        ← v1.5 代码
 D. v1.5 训练（热启动 3000 轮）+ 分档 eval
 E. v1.6：配比 → 楼梯
 ```
 
-A 是必须的：play 图看不见楼梯，等于看不见目前最差的那一档。
+A1 是必须的：play 图看不见楼梯，等于看不见目前最差的那一档。
