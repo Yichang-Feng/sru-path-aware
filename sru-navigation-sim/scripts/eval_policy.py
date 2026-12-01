@@ -19,9 +19,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import statistics
-from collections import defaultdict
+from collections import defaultdict, deque
 
 from isaaclab.app import AppLauncher
 
@@ -66,6 +67,42 @@ parser.add_argument(
     ),
 )
 parser.add_argument("--dump_json", type=str, default=None, help="Per-episode records (JSON) path.")
+parser.add_argument(
+    "--trace_out",
+    type=str,
+    default=None,
+    help=(
+        "Optional torch.save path. When set, records a ring buffer of the last `--trace_window` "
+        "steps (policy observation, per-env SRU hidden state, and the attn_image_net / memory_a / "
+        "attn_path_net / linear_dropout_actor outputs) for every environment that enters a sustained "
+        "freeze, and saves those buffers. This is the real-state input for offline layer attribution; "
+        "the default (unset) leaves the evaluation untouched."
+    ),
+)
+parser.add_argument("--trace_window", type=int, default=40, help="Steps kept per environment in the trace ring.")
+parser.add_argument(
+    "--trace_freeze_run", type=int, default=12, help="Dump a ring buffer once the frozen run reaches this many steps."
+)
+parser.add_argument(
+    "--query_lookahead",
+    type=float,
+    default=None,
+    help=(
+        "Zero-shot query substitution: use the path point this many metres ahead as the image "
+        "cross-attention query (direction + log(dist+1)) instead of the final goal. Only the query "
+        "is changed; the RNN still receives the original target. Default: off."
+    ),
+)
+parser.add_argument(
+    "--query_keep_distance",
+    action="store_true",
+    default=False,
+    help=(
+        "With --query_lookahead: only replace the query direction, keep the original goal "
+        "log-distance. Separates 'attend to the next point' from 'the goal is close', which is the "
+        "same distance feature the policy uses to brake near the goal."
+    ),
+)
 parser.add_argument(
     "--ablate_depth",
     choices=("none", "shuffle", "zero"),
@@ -502,6 +539,124 @@ def ablate_depth(obs, span: tuple[int, int], mode: str):
     return obs
 
 
+class ActivationTracer:
+    """Records the actor's per-step observation + stage activations around a sustained freeze.
+
+    Only the stages that exist in `ActorCriticSRU` are captured; the concat feature is rebuilt
+    offline as `cat(rnn_out, path_embed)`. The ring keeps the steps *before* the freeze, so the
+    offline analysis sees both the moving approach and the decision that stopped it.
+    """
+
+    KEYS = ("obs", "act", "img_feat", "rnn_out", "path_embed", "head", "h", "c", "speed", "wz", "d_path", "frozen")
+
+    def __init__(self, actor_critic, num_envs: int, window: int, freeze_run: int, tile_labels, tracker):
+        self.ac = actor_critic
+        self.n = num_envs
+        self.window = max(4, int(window))
+        self.freeze_threshold = int(freeze_run)
+        self.tile_labels = tile_labels
+        self.tracker = tracker
+        self.captured: dict[str, torch.Tensor] = {}
+        self.handles = [
+            actor_critic.attn_image_net.register_forward_hook(self._hook("img_feat")),
+            actor_critic.memory_a.register_forward_hook(self._hook("rnn_out")),
+            actor_critic.attn_path_net.register_forward_hook(self._hook("path_embed")),
+            actor_critic.linear_dropout_actor.register_forward_hook(self._hook("head")),
+        ]
+        self.rings = [deque(maxlen=self.window) for _ in range(num_envs)]
+        self.freeze_run = torch.zeros(num_envs)
+        self.dumped = [False] * num_envs
+        self.samples: list[dict] = []
+        # Normal-driving states, used as donors by the offline attribution: most stair freezes start
+        # before the robot has moved at all, so the episode itself has no moving state to patch from.
+        self.driving: list[dict] = []
+        self._step_count = 0
+
+    def _hook(self, name):
+        def fn(module, inputs, output):
+            if isinstance(output, tuple):
+                output = output[0]
+            self.captured[name] = output.detach()
+        return fn
+
+    def capture(self, obs: torch.Tensor, actions: torch.Tensor) -> dict:
+        h, c = self.ac.memory_a.hidden_states
+        return {
+            "obs": obs.detach().clone(),
+            "act": actions.detach().clone(),
+            "img_feat": self.captured["img_feat"].detach().clone(),
+            "rnn_out": self.captured["rnn_out"].squeeze(0).detach().clone(),
+            "path_embed": self.captured["path_embed"].detach().clone(),
+            "head": self.captured["head"].detach().clone(),
+            "h": h.detach().clone(),
+            "c": c.detach().clone(),
+        }
+
+    def after_step(self, entry: dict, env) -> None:
+        unwrapped = env.unwrapped
+        robot = unwrapped.scene["robot"]
+        speed = torch.norm(robot.data.root_state_w[:, 7:9], dim=1)
+        wz = torch.abs(robot.data.root_ang_vel_b[:, 2])
+        live = unwrapped.episode_length_buf > 1
+        frozen = (speed < 0.1) & (wz < 0.15) & live
+        if self.freeze_run.device != frozen.device:
+            self.freeze_run = self.freeze_run.to(frozen.device)
+        self.freeze_run = torch.where(frozen, self.freeze_run + 1.0, torch.zeros_like(self.freeze_run))
+        dist_to_path, _ = unwrapped.command_manager.get_term("robot_goal").get_path_metrics()
+        for i in range(self.n):
+            self.rings[i].append(
+                {
+                    "obs": entry["obs"][i].clone(),
+                    "act": entry["act"][i].clone(),
+                    "img_feat": entry["img_feat"][i].clone(),
+                    "rnn_out": entry["rnn_out"][i].clone(),
+                    "path_embed": entry["path_embed"][i].clone(),
+                    "head": entry["head"][i].clone(),
+                    "h": entry["h"][0, i].clone(),
+                    "c": entry["c"][0, i].clone(),
+                    "speed": float(speed[i]),
+                    "wz": float(wz[i]),
+                    "d_path": float(dist_to_path[i]),
+                    "frozen": bool(frozen[i]),
+                    "step": int(unwrapped.episode_length_buf[i]),
+                }
+            )
+            if not live[i]:
+                self.dumped[i] = False
+            elif self.freeze_run[i] >= self.freeze_threshold and not self.dumped[i]:
+                self.samples.append(self._sample(i))
+                self.dumped[i] = True
+        self._step_count += 1
+        if self._step_count % 25 == 0 and len(self.driving) < 400:
+            for i in range(self.n):
+                if live[i] and not frozen[i] and float(speed[i]) > 0.5:
+                    self.driving.append(
+                        {
+                            "obs": entry["obs"][i].clone(), "img_feat": entry["img_feat"][i].clone(),
+                            "rnn_out": entry["rnn_out"][i].clone(), "path_embed": entry["path_embed"][i].clone(),
+                            "head": entry["head"][i].clone(), "h": entry["h"][0, i].clone(),
+                            "c": entry["c"][0, i].clone(), "speed": float(speed[i]),
+                            "tile": self.tracker._tile[i],
+                        }
+                    )
+
+    def _sample(self, env_id: int) -> dict:
+        entries = list(self.rings[env_id])
+        out = {}
+        for k in self.KEYS:
+            vals = [e[k] for e in entries]
+            out[k] = torch.stack(vals) if isinstance(vals[0], torch.Tensor) else torch.tensor(vals)
+        out["step"] = torch.tensor([e["step"] for e in entries])
+        out["env_id"] = env_id
+        out["tile"] = self.tracker._tile[env_id]
+        return out
+
+    def save(self, path: str) -> None:
+        for handle in self.handles:
+            handle.remove()
+        torch.save({"freeze": self.samples, "driving": self.driving}, path)
+
+
 def main():
     spec = gym.spec(args_cli.task)
     env_cfg = spec.kwargs.get("env_cfg_entry_point")()
@@ -556,10 +711,46 @@ def main():
     ablate_depth(obs, span, args_cli.ablate_depth)
 
     tracker = EpisodeTracker(env)
+    query_dir = {"v": None}
+    if args_cli.query_lookahead is not None:
+        if runner.is_mdpo:
+            ac = runner.alg.actor_critic_2 if args_cli.policy_idx == 2 else runner.alg.actor_critic_1
+        else:
+            ac = runner.alg.actor_critic
+        orig_forward = ac.attn_image_net.forward
+        lookahead = float(args_cli.query_lookahead)
+
+        def patched_image_forward(img, info):
+            info = info.clone()
+            if query_dir["v"] is not None:
+                info[:, 12:15] = query_dir["v"]
+                if not args_cli.query_keep_distance:
+                    info[:, 15] = math.log(lookahead + 1.0)
+            return orig_forward(img, info)
+
+        ac.attn_image_net.forward = patched_image_forward
+        print(f"[eval] image cross-attention query = path point {lookahead:.2f} m ahead", flush=True)
+    tracer = None
+    if args_cli.trace_out:
+        if runner.is_mdpo:
+            ac = runner.alg.actor_critic_2 if args_cli.policy_idx == 2 else runner.alg.actor_critic_1
+        else:
+            ac = runner.alg.actor_critic
+        tracer = ActivationTracer(
+            ac, env.unwrapped.num_envs, args_cli.trace_window, args_cli.trace_freeze_run,
+            tracker.tile_labels, tracker,
+        )
+        print(f"[eval] tracing stage activations to {args_cli.trace_out}", flush=True)
     steps = 0
     while simulation_app.is_running() and not tracker.done and steps < args_cli.max_steps:
+        if args_cli.query_lookahead is not None:
+            local = env.unwrapped.command_manager.get_term("robot_goal").get_path_local(
+                float(args_cli.query_lookahead)
+            )
+            query_dir["v"] = local[:, -1, :3].clone() if float(local.abs().sum()) > 0 else None
         with torch.inference_mode():
             actions = policy(obs)
+            entry = tracer.capture(obs, actions) if tracer is not None else None
         obs, _, _, _ = env.step(actions)
         if isinstance(obs, tuple):
             obs = obs[0]
@@ -567,6 +758,8 @@ def main():
             obs = obs["policy"]
         ablate_depth(obs, span, args_cli.ablate_depth)
         tracker.observe()
+        if tracer is not None:
+            tracer.after_step(entry, env)
         steps += 1
 
     summary = summarise(tracker.records)
@@ -600,6 +793,10 @@ def main():
         with open(args_cli.out, "w") as f:
             f.write("\n".join(lines) + "\n")
         print(f"[eval] report written to {args_cli.out}")
+
+    if args_cli.trace_out and tracer is not None:
+        tracer.save(args_cli.trace_out)
+        print(f"[eval] saved {len(tracer.samples)} freeze traces to {args_cli.trace_out}", flush=True)
 
     env.close()
 

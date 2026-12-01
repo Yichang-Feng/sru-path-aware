@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Probe A for the v1.4 obstacle plan: how wide are the corridors this terrain actually makes?
 
-`docs/specs/v1p4_static_obstacles_plan.md` §6.2.2 assumes an obstacle can be placed in a
+`docs/archive/v1p4_static_obstacles_plan.md` §6.2.2 assumes an obstacle can be placed in a
 "medium-width corridor" with `W >= w_obs + 1.15 m` and `W in [1.5, 3.0]`. The maze is configured with
 `cell_size = 2.0 m`, but nothing in the repo has measured the resulting free-space width
 distribution, and `randomize_wall` / stairs / pits can narrow it.
