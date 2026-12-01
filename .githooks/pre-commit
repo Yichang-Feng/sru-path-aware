@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Versioned git hook. Enable once per clone:
+#     git config core.hooksPath .githooks
+# (`setup.sh` does this for new clones.)
+#
+# Its only job: refuse a commit that changes the navigation stack without updating
+# docs/specs/architecture.md. The mapping lives in scripts/check_arch_sync.py.
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+PY="$(command -v python3 || true)"
+if [[ -z "$PY" ]]; then
+  echo "[arch-sync] python3 not found; skipping the architecture-doc check." >&2
+  exit 0
+fi
+
+exec "$PY" "$ROOT/scripts/check_arch_sync.py" --staged

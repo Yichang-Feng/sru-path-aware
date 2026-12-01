@@ -50,6 +50,13 @@ for m in isaaclab isaaclab_assets isaaclab_contrib isaaclab_mimic isaaclab_tasks
   run_py -m pip install --no-deps -e "$SCRIPT_DIR/IsaacLab/source/$m"
 done
 
+# Versioned git hooks: refuse a commit that changes the navigation stack without updating
+# docs/specs/architecture.md (see scripts/check_arch_sync.py).
+if git -C "$SCRIPT_DIR" rev-parse --git-dir >/dev/null 2>&1; then
+  git -C "$SCRIPT_DIR" config core.hooksPath .githooks
+  echo "[INFO] Enabled versioned git hooks (core.hooksPath=.githooks)"
+fi
+
 echo "[INFO] Verifying import paths"
 run_py - <<'PY'
 import isaaclab
