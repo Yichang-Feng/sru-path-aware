@@ -26,7 +26,12 @@ RUN_NAME="${RUN_NAME:-b2w_pathfix_v1p4}"
 # the run dir). Empty RESUME_RUN = fresh run.
 RESUME_RUN="${RESUME_RUN:-}"
 RESUME_CKPT="${RESUME_CKPT:-model_3999\\.pt}"
-TARGET_ITERATIONS="${TARGET_ITERATIONS:-4000}"   # warm start: iterations to run in total
+# 1 (default) = warm start: weights load but the schedules (LR / entropy / log_std ceiling) restart
+# at 0, which re-opens the log_std clamp and inflates sigma. 0 = plain resume: the iteration counter
+# comes from the checkpoint, so every schedule continues from where the run left off. Use 0 to
+# extend a run's budget; use 1 when the distribution under the policy has changed.
+WARM_START="${WARM_START:-1}"
+TARGET_ITERATIONS="${TARGET_ITERATIONS:-4000}"   # absolute target: warm start ends here, resume too
 MID_CHECKPOINTS="${MID_CHECKPOINTS:-2000 3000}"  # clean evals at these checkpoints
 EPISODES="${EPISODES:-200}"
 STAMP="$(date +%Y-%m-%d)"
@@ -43,16 +48,20 @@ fi
 
 say() { echo "[post_train_eval $(date -Is)] $*" | tee -a "$EVAL_LOG"; }
 
-say "start (run_name=$RUN_NAME, resume=$RESUME_CKPT, target=4000)"
+say "start (run_name=$RUN_NAME, resume=$RESUME_CKPT, warm_start=$WARM_START, target=$TARGET_ITERATIONS)"
 
 # --- 1. training ------------------------------------------------------------
 say "training -> $TRAIN_LOG"
 if [[ -n "$RESUME_RUN" ]]; then
   # Warm start: weights load, the schedules (LR / entropy / log_std ceiling) restart at 0, and a
-  # fresh run directory is used so the old curve is not overwritten.
+  # fresh run directory is used so the old curve is not overwritten. WARM_START=0 instead keeps the
+  # checkpoint's iteration counter, so the schedules continue (and the LR cosine is re-spread over
+  # the new target).
+  WARM_FLAG=""
+  [[ "$WARM_START" == "1" ]] && WARM_FLAG="--warm_start"
   "$ROOT/train_b2w_pathaware.sh" \
     --task Isaac-Nav-MDPO-B2W-v0 --num_envs 1046 --max_iterations "$TARGET_ITERATIONS" --seed 60 \
-    --run_name "$RUN_NAME" --resume --warm_start \
+    --run_name "$RUN_NAME" --resume $WARM_FLAG \
     --load_run "$RESUME_RUN" --load_checkpoint "$RESUME_CKPT" \
     --headless --no_debug_vis >>"$TRAIN_LOG" 2>&1
 else
