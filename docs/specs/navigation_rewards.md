@@ -1,5 +1,9 @@
 # Navigation Reward Reference
 
+> **状态（2026-12-01 复核）**：§2「B2W 当前 reward 配置」是 **2026-11-24 的快照**，早已过期——
+> B2W 的现行奖励表（含 v1.3–v1.5 的全部改动与权重）以 `specs/architecture.md` §9 为准。
+> §3 的 Go2W reward helper 说明仍可作为参考（Go2W 走 legacy 管线，本工作区未改动它）。
+
 本文档整理当前工作区中的导航 reward 函数、默认 B2W/Go2W reward 配置，以及容易混淆的 **reference path 路径进度** 与 **single goal 点跟踪** 的区别。
 
 相关源码：
