@@ -300,13 +300,16 @@ class Go2WNavigationEnvCfg_Paper(B2WNavigationEnvCfg):
             ISAACLAB_NAV_TASKS_ASSETS_DIR, "Policies", "locomotion", "go2w", "policy_go2w_rlsar.pt"
         )
 
-        # v1.7: rl_sar's Go2W policy was trained with `lin_vel_x` in [-1.0, 1.0] (robot_lab's base
-        # default; the Go2W rough_env_cfg's (-1.5, 1.5) override is commented out). Commanding up to
-        # 1.5 m/s asked for 50 % more than it had ever seen: in the first 118 iterations the run
-        # reached the goal as often as the DreamWaQ baseline (in_goal_at_timeout 17 % vs 20 %) but
-        # settled inside it far less, so the dwell never completed and the timeouts piled up.
+        # v1.8: back to 1.5 m/s. The v1.7 cap to 1.0 was added on the theory that rl_sar only ever
+        # saw `lin_vel_x` in [-1, 0, 1.0] (robot_lab's base default), so asking for 1.5 was 50 %
+        # over-envelope. Measurement does not support that: running the same checkpoint at 1.0 and
+        # 1.5 leaves the completion collapse identical, and the one thing the cap does change is
+        # where the robot stops - "ever came within 0.5 m of the goal" falls 0.650 (1.5) -> 0.510
+        # (1.5, other terrain) -> 0.170 (1.0), i.e. at 1.0 it settles in the 0.5-0.8 m band instead
+        # of at the waypoint. Overall success is not better at 1.0 either (0.805 vs 0.840 on the
+        # same checkpoint). Deployment wants the close stop, so the cap goes.
         # `GO2W_MAX_SPEED` stays as an env override for A/B runs; vy and omega already match.
-        _vx = float(os.environ.get("GO2W_MAX_SPEED", "").strip() or 1.0)
+        _vx = float(os.environ.get("GO2W_MAX_SPEED", "").strip() or 1.5)
         self.actions.velocity_command.policy_scaling = [_vx, 1.0, 1.0]
 
         # rl_sar's native gains (Kp 20 / Kd 0.5 on the legs, 0.5 on the wheels). At DreamWaQ's

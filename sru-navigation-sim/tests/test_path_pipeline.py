@@ -864,10 +864,11 @@ def test_go2w_low_level_is_rlsar():
     assert "stiffness = 20.0" in source and "damping = 0.5" in source
     assert "(0.0, 0.0, 0.38)" in source
     assert '"F.*thigh_joint": 0.5' in source and '"R.*thigh_joint": 0.8' in source
-    # rl_sar was trained on lin_vel_x in [-1.0, 1.0]; asking for 1.5 m/s put the policy outside its
-    # envelope (it reached the goal as often as the DreamWaQ baseline but never settled there).
+    # v1.8: 1.5 m/s, not the 1.0 cap v1.7 introduced. The cap did not change the completion collapse
+    # (identical at both scales) and it pushed the robot's stopping point out into the 0.5-0.8 m band:
+    # "ever came within 0.5 m of the goal" is 0.650 at 1.5 against 0.170 at 1.0 on the same checkpoint.
     assert "policy_scaling = [_vx, 1.0, 1.0]" in source
-    assert 'or 1.0)' in source
+    assert 'or 1.5)' in source
 
     path = os.path.join(
         ISAACLAB_NAV_TASKS_ASSETS_DIR, "Policies", "locomotion", "go2w", "policy_go2w_rlsar.pt"

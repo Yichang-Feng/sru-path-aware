@@ -435,10 +435,12 @@ v1.1 曾讨论加 2 维（1.5 m 处路径的 cos/sin），**被否决**：
 | Go2W（v1.7） | 适配层内置 ×0.125 / 0.25 | ×5.0 | 动作项 `scale=1.0`，rl_sar 的尺度写进 checkpoint 里 |
 | B2W | 动作项 ×0.5 | ×5.0 | `policy_b2w_new_2.pt` 自带 |
 
-**速度上限**：Go2W v1.7 是 `policy_scaling = [1.0, 1.0, 1.0]`（vx 从 1.5 降到 **1.0**，`GO2W_MAX_SPEED`
-可覆盖）。原因是 rl_sar 的 Go2W 策略只在 `lin_vel_x ∈ [-1.0, 1.0]` 上训练（robot_lab 基类默认值；
-Go2W `rough_env_cfg.py` 里放宽到 ±1.5 的那行是注释掉的），允许多命令 50% 会让它在门口超速、
-刹不住。B2W 仍是 `[1.5, 1.0, 1.0]`。
+**速度上限**：Go2W v1.8 是 `policy_scaling = [1.5, 1.0, 1.0]`（`GO2W_MAX_SPEED` 可覆盖）。v1.7 曾降到
+**1.0**，理由是 rl_sar 只在 `lin_vel_x ∈ [-1.0, 1.0]` 上训练、多给 50% 会让它在门口超速。实测不支持
+这个推理：同一 checkpoint 在 1.0 和 1.5 下的完成率塌陷**完全一样**（说明限速不是瓶颈），而限速唯一
+确凿改变的是**停车位置**——"任意时刻进过 0.5 m 圈"从 **0.650（1.5）→ 0.170（1.0）**，即 1.0 时它停在
+0.5–0.8 m 这一带而不是贴到航点；整体成功率在 1.0 下也没有更好（0.805 vs 0.840）。部署要求贴点停车，
+所以 v1.8 恢复 1.5。B2W 一直是 `[1.5, 1.0, 1.0]`。
 
 **Go2W 低层（v1.7 起是 rl_sar，不再是 DreamWaQ）**：`policy_go2w_rlsar.pt` =
 `~/rl_sar/policy/go2w/robot_lab/policy.pt` 外面包了一层适配层（Isaac↔rl_sar 关节重排、
@@ -841,3 +843,4 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **v1.7-go2w-vx10** | （本次） | Go2W 速度上限 vx **1.5 → 1.0 m/s**（`policy_scaling[0]`，`GO2W_MAX_SPEED` 可覆盖）：rl_sar 策略只在 `lin_vel_x ∈ [-1.0, 1.0]` 上训练过（robot_lab 基类默认；Go2W 的 ±1.5 覆盖被注释）。依据：第一版 v1.7 run 到 118 轮时 `in_goal_at_timeout` 与 DreamWaQ 基线相当（17.3 % vs 20.4 %）但成功率只有 0.003（基线 0.170）、`goal_dwell_progress` 为 0、in-goal 速度罚是基线的 1.8 倍——到得了门口停不下来。B2W 不变 |
 | **v1.7-depth-holes** | （本次） | 深度空洞回放按实机数据重标定：**`p_severe 0.5 → 0.0`**（147 帧 stairs 中位 14.8 %、仅 4/147 ≥30 %；旧采样让 50.9 % 的回合 ≥30 %，1–5 m 障碍带空洞率 21 %→44 %）；**door 组按世界仰角从旧挂载 0° 重投影到当前 16°**（`scripts/build_depth_hole_masks.py::row_remap`，行 10–31 → 0–12；npz 增 `recorded_pitch_deg`）；**`advance_every_steps = 5`**（录像 1 fps、策略 5 Hz，旧实现快 5–15×）。改后有效空洞 12.5 %（实机 16.3 %）、障碍带 19.1 %（21.2 %）、脚下 6.2 %（10.2 %）。新增 `test_frames_advance_once_per_second_of_sim_time`，68 条通过。相机仍 16°±5°、±0.1 m 随机化，平视 0° 不在分布内 |
 | **v1.8-dwell-curriculum** | （本次） | 训练期**驻留课程**：`required_steps_at_goal` 由 8 步固定值改为 3 → 5 → 8 分档（`mdp/curriculums.py:dwell_steps_curriculum`，只在 `Go2WNavigationEnvCfg_PathAwareV1p6` 注册，`_PLAY` 关闭）；升档判据是"当前门槛下最近约 2000 局（`DWELL_EMA_WINDOW_EPISODES`）里有 60 % 触到门槛"（`dwell_run_ema`，按门槛归一化所以跨档可比），不降档、不超 8。新增训练指标 `Metrics/robot_goal/dwell_run_max`（被门槛截断）与 `Curriculum/dwell_steps_curriculum/*`。依据（2026-12-04 实测）：rl_sar 低层从 1.0 m/s 指令刹停仅需 0.12 m、低速跟随近似线性（0.4 → 0.33），而 DreamWaQ 有死区（0.4 → 0.014）——"到点几乎不动"原本靠死区偶然拿到，换成 rl_sar 后必须真学，同等配置下 `goal_dwell_progress` 从第 25 轮起低 2–3 倍、完成率在 0.018 停了 200 轮。低层本身无罪：同一 checkpoint `model_4000` 换 rl_sar 低层 SR 0.805–0.840，换回 DreamWaQ 0.725。`eval_policy.py` 新增 `--goal_dwell_steps`（评测固定打最终 8 步）、`--no_dwell_termination`（读门槛之上的余量）、`--low_level` / `--policy_scale_vx`（单变量换低层）、`--terrain_seed`（同时播种全局 RNG；实测只设 `TerrainGeneratorCfg.seed` 不够，补播后两次同参数仍派发到不同 tile，跨组横比仍要按分档看）。最终成功判据**一个字没改**。单测 70 条通过 |
+| **v1.8-go2w-vx15** | （本次） | Go2W 速度上限 **1.0 → 1.5 m/s** 回滚（`policy_scaling[0]`，`GO2W_MAX_SPEED` 可覆盖）。v1.7-go2w-vx10 的推理（rl_sar 只见过 ±1.0，多给 50% 会超速刹不住）被实测否定：同一 checkpoint 在 1.0 / 1.5 下完成率塌陷完全相同，而限速唯一确凿改变的是**停车位置**——"任意时刻进过 0.5 m 圈"0.650（1.5）→ 0.170（1.0），整体成功率 1.0 下也没有更好（0.805 vs 0.840）。部署要贴点停车，故回滚。单测 70 条通过 |
