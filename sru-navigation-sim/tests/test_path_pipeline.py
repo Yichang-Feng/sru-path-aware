@@ -488,6 +488,38 @@ def test_v13_dwell_potential_pays_partial_credit_and_never_repays():
     assert float(goal_dwell_progress(env)) * 0.2 == pytest.approx(3.125)
 
 
+def test_v18_dwell_credit_keeps_its_marginal_price_across_the_bar():
+    """v1.8 rev 3 - `shape_steps` fixes the price of the early dwell steps against a longer bar.
+
+    Without it the credit is `bonus / required_steps`, so raising the bar from 3 to 8 cut what the
+    policy earned for the *first* dwell steps from 8.33 to 3.125 and both raises collapsed training.
+    """
+    from isaaclab_nav_task.navigation.mdp.rewards import goal_dwell_progress
+
+    goal = FakeGoalCommand(required_steps=8)
+    set_distance(goal, 0.4)
+    env = dwell_env(0.4, goal)
+    env.episode_length_buf = torch.tensor([10], dtype=torch.long)  # mid-episode, not the anchor step
+
+    paid = []
+    for k in range(8):
+        goal.steps_at_goal = torch.tensor([float(k + 1)])
+        paid.append(float(goal_dwell_progress(env, shape_steps=3)) * 0.2)
+
+    assert paid[:3] == pytest.approx([25.0 / 3] * 3, rel=1e-6), paid
+    assert paid[3:] == pytest.approx([25.0 / 8] * 5, rel=1e-6), paid
+    assert sum(paid) == pytest.approx(25.0 + 5 * 25.0 / 8), "bounded at 40.625, not unbounded"
+
+    # Unset keeps the v1.3 price exactly (3-step bar: 8.33/step; 8-step bar: 3.125/step).
+    for bar, expected in ((8, 25.0 / 8), (3, 25.0 / 3)):
+        g = FakeGoalCommand(required_steps=bar)
+        set_distance(g, 0.4)
+        e = dwell_env(0.4, g)
+        e.episode_length_buf = torch.tensor([10], dtype=torch.long)
+        g.steps_at_goal = torch.tensor([1.0])
+        assert float(goal_dwell_progress(e)) * 0.2 == pytest.approx(expected), bar
+
+
 # ---------------------------------------------------------------------------
 # Stage D4: reward economics
 # ---------------------------------------------------------------------------
@@ -1774,6 +1806,12 @@ def test_v18_dwell_curriculum_is_off_in_training_and_eval():
     assert int(round(GOAL_DWELL_TIME_S / (train.decimation * train.sim.dt))) == 8, (
         "the default dwell bar must stay the spec's 8 steps (1.5 s at 0.2 s/step)"
     )
+    # rev 3: the dwell potential keeps the per-step price the policy learned at a 3-step bar.
+    assert train.rewards.goal_dwell_progress.params["shape_steps"] == 3, (
+        "without shape_steps the credit for the first dwell steps falls to bonus/8, which is what "
+        "collapsed both the 5-step and the 8-step runs"
+    )
+    assert train.rewards.goal_dwell_progress.params["bonus"] == pytest.approx(25.0)
 
 
 

@@ -621,25 +621,34 @@ class Go2WNavigationEnvCfg_PathAwareV1p6(Go2WNavigationEnvCfg_Paper):
         gen.sub_terrains["pits"].proportion = 0.15
         self.scene.terrain.terrain_generator = gen
 
-        # v1.8, rev 2: the dwell curriculum is OFF again. It was added because the rl_sar low-level
+        # v1.8 rev 3: keep the dwell potential's *marginal* price at the level the policy learned
+        # it at. `goal_dwell_progress` pays `bonus / required_steps_at_goal` per new dwell step, so
+        # raising the bar 3 -> 5 -> 8 quietly cut the credit for the first three steps from 8.33 to
+        # 5.0 to 3.125, and both raises collapsed the run (success 0.43 -> 0.07; and 0.005 within 15
+        # iterations when starting straight at 8). With `shape_steps=3` the first three steps are
+        # worth 25/3 each and the rest 25/8, so a 3-step stop still pays 25 and a full 8-step dwell
+        # pays 40.625. Measured: the same checkpoint scores SR 0.530 at the 8-step bar under the
+        # training config (deterministic), so 8 steps is reachable - what was missing was a usable
+        # credit signal while exploring.
+        self.rewards.goal_dwell_progress.params["shape_steps"] = 3
+
+        # v1.8 rev 2: the dwell curriculum stays OFF. It was added because the rl_sar low-level
         # tracks a low speed command linearly (0.4 m/s -> 0.33 m/s) instead of DreamWaQ's deadband
         # (0.4 -> 0.014), so "arrive and nearly stand still" stopped happening by accident and the
-        # v1.7 run sat at 0.018 completions for 200+ iterations. Measurement says the curriculum is
-        # not the fix and is actively harmful:
+        # v1.7 run sat at 0.018 completions for 200+ iterations. The curriculum did not help and is
+        # harmful:
         #
-        #  * `model_1000`, trained with the bar at 3 steps, scores **SR 0.755 at the real 8-step
-        #    bar** (`docs/evals/go2w_v1p8_1000_dwell8_90s.md`, 200 episodes). The premise that the
-        #    final bar is out of reach was wrong - the training metric is depressed by the stairs
-        #    share of the training mix (0.25) and by the corruption/pushes that Play turns off.
         #  * raising the bar is a cliff, not a step. Promotion 3 -> 5 at iteration 1100 dropped
         #    `goal_dwell_progress` income by 40 % (per step `bonus/bar`), successes fell 0.43 ->
         #    0.27 within 24 iterations and to 0.07 by 1336, and 800 iterations later the run was
         #    still in the give-up equilibrium (time_out 0.48, base_contact 0.39, mean reward -44).
+        #  * the same cliff is what breaks the fixed 8-step bar: starting straight at 8 cut the
+        #    credit to 3.125/step and the training loop's success fell to 0.005 inside 15 iterations.
         #
-        # Training now runs at the deployment criterion from the start, which also makes
-        # `Metrics/robot_goal/success_rate` directly comparable with the evaluation. The curriculum
-        # term stays in `mdp/curriculums.py` (unit-tested) for a future run that promotes one step
-        # at a time, where the income drop per promotion is 25 % instead of 40 %.
+        # Rev 3 fixes the cause (the piecewise price above) rather than the bar, so training runs at
+        # the deployment criterion from the first iteration and `Metrics/robot_goal/success_rate` is
+        # directly comparable with the evaluation. The curriculum term stays in `mdp/curriculums.py`
+        # (unit-tested) in case a future run wants it back.
         self.curriculum.dwell_steps_curriculum = None
 
 
