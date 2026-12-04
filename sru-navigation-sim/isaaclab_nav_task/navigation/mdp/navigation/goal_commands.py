@@ -1113,14 +1113,22 @@ class RobotNavigationGoalCommand(CommandTerm):
         # Reset command state
         if env_ids is None:
             env_ids = slice(None)
-        self.command_counter[env_ids] = 0
-        self._resample(env_ids)
 
-        # v1.8: fold this episode's dwell streak into the curriculum EMA (consumed by
-        # `mdp/curriculums.py:dwell_steps_curriculum`). Must run before the loop below, which zeroes
-        # every metric. The EMA is a mean over roughly `DWELL_EMA_WINDOW_EPISODES` finished episodes,
-        # so it does not depend on how many environments happen to reset on the same step.
+        # v1.8: the episode's final dwell streak, folded into the curriculum EMA (consumed by
+        # `mdp/curriculums.py:dwell_steps_curriculum`). Two things matter here:
+        #  * it must run BEFORE `_resample`, which zeroes `steps_at_goal`; and
+        #  * it takes the max with the live `steps_at_goal` instead of trusting the metric alone.
+        #    `at_goal_navigation` has already advanced the counter on this step (terminations run
+        #    before `command_manager.compute`, which is where `Metrics/robot_goal/dwell_run_max` is
+        #    refreshed), so the metric is one step short. Trusting it recorded a completing episode as
+        #    `bar - 1`, capping the promotion fraction at `(bar-1)/bar`: measured 0.37 at a 3-step bar
+        #    while `early_termination` reported 48 % of episodes completing, so the curriculum could
+        #    never promote.
+        self.metrics["dwell_run_max"] = torch.maximum(self.metrics["dwell_run_max"], self.steps_at_goal)
         run = self.metrics["dwell_run_max"][env_ids]
+        # The startup `env.reset()` reaches here with `episode_length_buf == 0` for every env; those
+        # are not finished episodes and must not count toward `min_episodes`.
+        run = run[self.env.episode_length_buf[env_ids] > 0]
         if run.numel() > 0:
             bar = max(int(self.required_steps_at_goal), 1)
             batch = float((run / float(bar)).mean())
@@ -1128,6 +1136,9 @@ class RobotNavigationGoalCommand(CommandTerm):
             self.dwell_run_ema = (1.0 - alpha) * self.dwell_run_ema + alpha * batch
             self.dwell_run_episodes += int(run.numel())
             self.dwell_stage_episodes += int(run.numel())
+
+        self.command_counter[env_ids] = 0
+        self._resample(env_ids)
 
         # Return mean metrics
         extras = {}

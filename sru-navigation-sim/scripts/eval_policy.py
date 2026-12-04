@@ -806,8 +806,13 @@ def _apply_low_level_contract(env_cfg, which: str) -> None:
             act.damping = kd
 
 
-def _no_termination(env, **kwargs):
-    """A termination term that never fires - used only by `--no_dwell_termination`."""
+def _no_termination(env):
+    """A termination term that never fires - used only by `--no_dwell_termination`.
+
+    Takes `env` and nothing else: `TerminationManager` introspects the signature and rejects a term
+    whose parameters do not match its cfg (`**kwargs` in the signature is read as a mandatory
+    `kwargs` argument, which is why this one has no catch-all).
+    """
     return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
 
 

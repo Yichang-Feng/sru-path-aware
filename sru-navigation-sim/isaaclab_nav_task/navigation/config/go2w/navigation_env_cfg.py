@@ -637,7 +637,7 @@ class Go2WNavigationEnvCfg_PathAwareV1p6(Go2WNavigationEnvCfg_Paper):
             params={
                 "command_name": "robot_goal",
                 "stages": (3, 5, 8),
-                "promote_frac": 0.60,
+                "promote_frac": 0.50,
                 "min_episodes": 2000,
             },
         )

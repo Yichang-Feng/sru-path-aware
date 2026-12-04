@@ -1756,10 +1756,36 @@ def test_v18_dwell_curriculum_is_training_only():
     term = train.curriculum.dwell_steps_curriculum
     assert term is not None, "the Go2W v1.8 training task must register the curriculum"
     assert tuple(term.params["stages"]) == (3, 5, 8)
-    assert term.params["promote_frac"] == pytest.approx(0.60)
+    assert term.params["promote_frac"] == pytest.approx(0.50)
     assert term.params["command_name"] == "robot_goal"
 
     assert play.curriculum.dwell_steps_curriculum is None, (
         "evaluation judges the FINAL bar; enabling the curriculum there would score half-trained "
         "stages against a lowered criterion"
+    )
+
+
+def test_v18_dwell_streak_includes_the_step_that_completes_it():
+    """The streak must count the terminating step, or the promotion fraction caps at (bar-1)/bar.
+
+    `at_goal_navigation` runs before `command_manager.compute` in `ManagerBasedRLEnv.step` (and
+    `_reset_idx` runs between them), so at reset time `Metrics/robot_goal/dwell_run_max` is one step
+    behind the live `steps_at_goal`. Reading the metric alone recorded every completing episode as
+    `bar - 1`: measured on the v1.8 run at iteration 1000, the curriculum EMA read 0.37 at a 3-step
+    bar while `early_termination` reported 48 % of episodes completing, so `promote_frac` was
+    effectively 90 % and stage 1 never advanced.
+    """
+    import inspect
+
+    from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import RobotNavigationGoalCommand
+
+    src = inspect.getsource(RobotNavigationGoalCommand.reset)
+    assert 'torch.maximum(self.metrics["dwell_run_max"], self.steps_at_goal)' in src, (
+        "the episode's streak must take the max with the live counter"
+    )
+    assert src.index("self.steps_at_goal") < src.index("_resample(env_ids)"), (
+        "the streak must be captured before `_resample` zeroes `steps_at_goal`"
+    )
+    assert "episode_length_buf[env_ids] > 0" in src, (
+        "the startup `env.reset()` has not run a step and must not count toward `min_episodes`"
     )

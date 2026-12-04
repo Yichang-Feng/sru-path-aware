@@ -223,7 +223,7 @@ def dwell_steps_curriculum(
     env_ids: Sequence[int],
     command_name: str = "robot_goal",
     stages: Sequence[int] = (3, 5, 8),
-    promote_frac: float = 0.60,
+    promote_frac: float = 0.50,
     min_episodes: int = 2000,
 ) -> dict[str, float]:
     """Grow the goal dwell requirement in stages (v1.8).
