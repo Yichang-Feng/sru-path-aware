@@ -835,12 +835,55 @@ def test_go2w_v1p6_view_task_columns_and_descent():
     assert cfg.scene.num_envs == 3
     stairs = gen.sub_terrains["stairs"]
     assert stairs.stair_num_steps == 10
-    # 2026-12-04: capped at 0.18 m after the low-level probe (0.15 m climbable only near 1.0 m/s,
-    # 0.24 m not climbable at any speed).
+    # 2026-12-04: 0.15-0.20 m. Manual teleop with the rl_sar low-level climbs 0.15 and 0.20 m and
+    # only struggles at 0.25 m (it was briefly capped at 0.18 m under DreamWaQ).
     assert stairs.stair_step_height_min == pytest.approx(0.15)
-    assert stairs.stair_step_height_max == pytest.approx(0.18)
+    assert stairs.stair_step_height_max == pytest.approx(0.20)
     assert gen.sub_terrains["doors"].doors is True
     assert cfg.commands.robot_goal.descent_goal_prob == pytest.approx(0.4)
+
+
+def test_go2w_low_level_is_rlsar():
+    """v1.7: the Go2W low-level is rl_sar's robot_lab policy, adapter and gains included.
+
+    The cfg cannot be instantiated here (its `__post_init__` initialises the CUDA depth encoder), so
+    the wiring is checked statically and the checkpoint is checked by actually running it.
+    """
+    import inspect
+    import os
+
+    from isaaclab_nav_task.navigation.assets import ISAACLAB_NAV_TASKS_ASSETS_DIR
+    from isaaclab_nav_task.navigation.config.go2w import navigation_env_cfg as go2w_cfg
+
+    # `@configclass` wraps `__post_init__` in a `_combined` closure, so inspect the class body.
+    source = inspect.getsource(go2w_cfg.Go2WNavigationEnvCfg_Paper)
+    assert "policy_go2w_rlsar.pt" in source
+    assert "policy_go2w_dreamwaq_adapted.pt" not in source
+    # rl_sar trains at Kp 20 / Kd 0.5 with the 0.5 / 0.8 / -1.5 stance at 0.38 m; 50 / 1.0 makes the
+    # same weights brace instead of stepping (peak climb 0.234 m -> 0.128 m on identical stairs).
+    assert "stiffness = 20.0" in source and "damping = 0.5" in source
+    assert "(0.0, 0.0, 0.38)" in source
+    assert '"F.*thigh_joint": 0.5' in source and '"R.*thigh_joint": 0.8' in source
+    # rl_sar was trained on lin_vel_x in [-1.0, 1.0]; asking for 1.5 m/s put the policy outside its
+    # envelope (it reached the goal as often as the DreamWaQ baseline but never settled there).
+    assert "policy_scaling = [_vx, 1.0, 1.0]" in source
+    assert 'or 1.0)' in source
+
+    path = os.path.join(
+        ISAACLAB_NAV_TASKS_ASSETS_DIR, "Policies", "locomotion", "go2w", "policy_go2w_rlsar.pt"
+    )
+    policy = torch.jit.load(path, map_location="cpu")
+    # The adapter, not the bare weights: rl_sar's per-joint action scale and its 57-dim actor.
+    assert torch.allclose(
+        policy.action_scale,
+        torch.tensor([0.125, 0.25, 0.25] * 4 + [5.0] * 4),
+    )
+    first = dict(policy.named_parameters())["inner_policy.actor.0.weight"]
+    assert tuple(first.shape) == (512, 57)  # 57-dim rl_sar observation, no base_lin_vel
+    with torch.no_grad():
+        out = policy(torch.zeros(2, 57))
+    assert out.shape == (2, 16)
+    assert torch.isfinite(out).all()
 
 
 def test_position_sampler_descent_sides():

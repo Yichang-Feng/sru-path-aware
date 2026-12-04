@@ -286,25 +286,48 @@ class Go2WNavigationEnvCfg_Paper(B2WNavigationEnvCfg):
         self.actions.velocity_command.low_level_velocity_action = mdp.JointVelocityActionCfg(
             asset_name="robot", joint_names=[".*foot_joint"], scale=1.0, use_default_offset=True
         )
+        # v1.7: the low-level locomotion is rl_sar's robot_lab policy, not DreamWaQ.
+        #
+        # `policy_go2w_rlsar.pt` is `~/rl_sar/policy/go2w/robot_lab/policy.pt` wrapped in the
+        # joint-order / observation-scale / action-scale adapter (identical bytes to the old
+        # `policy_go2w_adapted.pt.bak_rl_sar`). Manual teleop on the v1.6 staircase settled the
+        # question the open-loop probe could not: the adapter climbs 10 x 0.15-0.20 m at 0.8 m/s
+        # and only struggles at 0.25 m, while DreamWaQ stalls at the foot of the same staircase.
+        # The probe under-reported rl_sar because a constant command cannot correct the heading
+        # drift the stairs induce - see docs/reports/go2w_v1p6_stairs_climb_capability_2026-12-04.md.
         self.actions.velocity_command.low_level_policy_file = os.path.join(
-            ISAACLAB_NAV_TASKS_ASSETS_DIR, "Policies", "locomotion", "go2w", "policy_go2w_dreamwaq_adapted.pt"
+            ISAACLAB_NAV_TASKS_ASSETS_DIR, "Policies", "locomotion", "go2w", "policy_go2w_rlsar.pt"
         )
 
+        # v1.7: rl_sar's Go2W policy was trained with `lin_vel_x` in [-1.0, 1.0] (robot_lab's base
+        # default; the Go2W rough_env_cfg's (-1.5, 1.5) override is commented out). Commanding up to
+        # 1.5 m/s asked for 50 % more than it had ever seen: in the first 118 iterations the run
+        # reached the goal as often as the DreamWaQ baseline (in_goal_at_timeout 17 % vs 20 %) but
+        # settled inside it far less, so the dwell never completed and the timeouts piled up.
+        # `GO2W_MAX_SPEED` stays as an env override for A/B runs; vy and omega already match.
+        _vx = float(os.environ.get("GO2W_MAX_SPEED", "").strip() or 1.0)
+        self.actions.velocity_command.policy_scaling = [_vx, 1.0, 1.0]
+
+        # rl_sar's native gains (Kp 20 / Kd 0.5 on the legs, 0.5 on the wheels). At DreamWaQ's
+        # 50 / 1.0 the same weights only brace the legs and never step up - measured as a 0.234 m ->
+        # 0.128 m drop in peak climb height on identical stairs.
         if "legs" in self.scene.robot.actuators:
-            self.scene.robot.actuators["legs"].stiffness = 50.0
-            self.scene.robot.actuators["legs"].damping = 1.0
+            self.scene.robot.actuators["legs"].stiffness = 20.0
+            self.scene.robot.actuators["legs"].damping = 0.5
         if "legs_calf" in self.scene.robot.actuators:
-            self.scene.robot.actuators["legs_calf"].stiffness = 50.0
-            self.scene.robot.actuators["legs_calf"].damping = 1.0
+            self.scene.robot.actuators["legs_calf"].stiffness = 20.0
+            self.scene.robot.actuators["legs_calf"].damping = 0.5
         if "wheels" in self.scene.robot.actuators:
             self.scene.robot.actuators["wheels"].stiffness = 0.0
             self.scene.robot.actuators["wheels"].damping = 0.5
 
-        self.scene.robot.init_state.pos = (0.0, 0.0, 0.40)
+        # rl_sar's trained stance: 0.5 m front thigh / 0.8 m rear thigh / -1.5 m calf at 0.38 m.
+        self.scene.robot.init_state.pos = (0.0, 0.0, 0.38)
         self.scene.robot.init_state.joint_pos = {
             ".*hip_joint": 0.0,
-            ".*thigh_joint": 0.67,
-            ".*calf_joint": -1.30,
+            "F.*thigh_joint": 0.5,
+            "R.*thigh_joint": 0.8,
+            ".*calf_joint": -1.5,
             ".*foot_joint": 0.0,
         }
 
@@ -549,10 +572,10 @@ class Go2WNavigationEnvCfg_PathAwareV1p6(Go2WNavigationEnvCfg_Paper):
         # tread, and has walls on both sides. The historical terrain is 5 x 0.2 m over a 2 m cell.
         # Widen the dedicated stairs sub-terrain to 10 steps x 0.3 m tread (3.0 m run), add the two
         # side walls and shrink the centre spawn patch so the staircase fits away from it.
-        # 2026-12-04: the step height is capped at **0.18 m** (15-18 cm). The Go2W low-level probe
-        # showed the DreamWaQ controller climbs a 0.15 m staircase only near vx = 1.0 m/s and cannot
-        # climb a 0.24 m one at any speed, so 0.20-0.25 m samples only teach the navigation policy
-        # "do not attempt". Every other task keeps the 5-step default.
+        # 2026-12-04: the step height is **0.15-0.20 m**. Manual teleop with the rl_sar low-level
+        # climbs 0.15 and 0.20 m cleanly and only struggles at 0.25 m, so the band is widened back
+        # to the top of what the controller can actually do (it was briefly capped at 0.18 m while
+        # the DreamWaQ low-level could not climb a 0.20 m step at any speed).
         import copy
 
         gen = copy.deepcopy(self.scene.terrain.terrain_generator)
@@ -561,7 +584,7 @@ class Go2WNavigationEnvCfg_PathAwareV1p6(Go2WNavigationEnvCfg_Paper):
             stairs_cfg.stair_num_steps = 10
             stairs_cfg.stair_cell_pixels = 30
             stairs_cfg.stair_step_height_min = 0.15
-            stairs_cfg.stair_step_height_max = 0.18
+            stairs_cfg.stair_step_height_max = 0.20
             stairs_cfg.stair_side_walls = True
             stairs_cfg.stair_width_m = 1.35
             stairs_cfg.center_clear_half_cells = 0

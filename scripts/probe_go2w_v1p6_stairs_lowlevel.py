@@ -31,6 +31,12 @@ parser.add_argument("--task", type=str, default="Isaac-Nav-MDPO-Go2W-PathAware-V
 parser.add_argument("--num_envs", type=int, default=4)
 parser.add_argument("--terrain_rows", type=int, default=4)
 parser.add_argument("--terrain_cols", type=int, default=12)
+parser.add_argument(
+    "--terrain_seed",
+    type=int,
+    default=None,
+    help="Pin the terrain generator seed so every policy is probed on the SAME staircases.",
+)
 parser.add_argument("--steps", type=int, default=75)  # 15 s at 5 Hz
 parser.add_argument("--speeds", type=float, nargs="+", default=[0.6, 0.8, 1.0, 1.2])
 parser.add_argument("--staircases", type=int, default=2)
@@ -51,6 +57,16 @@ parser.add_argument(
     action="store_true",
     default=False,
     help="Override the stairs sub-terrain with the old 5 x 0.20 m / 2 m-cell geometry (0.4 m tread, no walls).",
+)
+parser.add_argument(
+    "--rlsar_native",
+    action="store_true",
+    default=False,
+    help=(
+        "Restore rl_sar's native contract before running an rl_sar-family checkpoint: Kp 20 / Kd 0.5 on the "
+        "legs and the 0.5/0.8/-1.5 stance at 0.38 m, instead of the DreamWaQ 50/1.0 + 0.67/-1.30 + 0.40 m "
+        "override the env cfg applies."
+    ),
 )
 parser.add_argument(
     "--out",
@@ -93,9 +109,28 @@ def make_env():
     cfg.scene.num_envs = args_cli.num_envs
     tg = cfg.scene.terrain.terrain_generator
     tg.num_rows, tg.num_cols = args_cli.terrain_rows, args_cli.terrain_cols
+    if args_cli.terrain_seed is not None:
+        tg.seed = args_cli.terrain_seed
+        print(f"[stairs-probe] terrain seed -> {args_cli.terrain_seed}", flush=True)
     if args_cli.low_level_policy:
         cfg.actions.velocity_command.low_level_policy_file = args_cli.low_level_policy
         print(f"[stairs-probe] low-level policy -> {args_cli.low_level_policy}", flush=True)
+    if args_cli.rlsar_native:
+        # The Go2W asset's own defaults ARE rl_sar's contract; the env cfg overrides them for DreamWaQ.
+        cfg.scene.robot.init_state.pos = (0.0, 0.0, 0.38)
+        cfg.scene.robot.init_state.joint_pos = {
+            ".*hip_joint": 0.0,
+            "F.*thigh_joint": 0.5,
+            "R.*thigh_joint": 0.8,
+            ".*calf_joint": -1.5,
+            ".*foot_joint": 0.0,
+        }
+        for name, kp in (("legs", 20.0), ("legs_calf", 20.0), ("wheels", 0.0)):
+            act = cfg.scene.robot.actuators.get(name)
+            if act is not None:
+                act.stiffness = kp
+                act.damping = 0.5
+        print("[stairs-probe] rl_sar native contract: Kp 20 / Kd 0.5, stance 0.5/0.8/-1.5 @ 0.38 m", flush=True)
     if any(
         v is not None
         for v in (

@@ -141,12 +141,13 @@ step():
 stair_step_height_min/max / stair_side_walls / stair_width_m / center_clear_half_cells / doors /
 door_width_m / door_wall_thickness_m`，默认 5 / 20 / 0.2 / 0.2 / false / 0 / 1 / false 保持旧行为。
 `Go2WNavigationEnvCfg_PathAwareV1p6` 对地形生成器 deepcopy 后：
-- `stairs` 子地形 = **10 级、30 px（0.30 m 踏面、3.0 m 长）**，步高 **0.15–0.18 m（2026-12-04 起
-  上限 0.18 m；此前是 80% 0.15–0.20 / 20% 0.20–0.25）**，平台 1.5–1.8 m，**两侧墙**，净宽
-  **1.35 m**（30 px 中左右各 8 px 墙），中心只清 1 格出生区。步高上限下调的依据：低层探针
-  （`scripts/probe_go2w_v1p6_stairs_lowlevel.py`）显示 DreamWaQ Go2W 只能在 **vx≈1.0 m/s** 爬完
-  0.15 m 级楼梯，0.24 m 级在 0.6–1.2 m/s 全部爬不上；`_sample_stair_step_height` 在
-  `max ≤ 0.20` 时改为在 `[min, max]` 均匀采样（避免空的陡峭区间）；
+- `stairs` 子地形 = **10 级、30 px（0.30 m 踏面、3.0 m 长）**，步高 **0.15–0.20 m（2026-12-04 起；
+  Go2W 低层换成 rl_sar 后放开，此前 0.18 m）**，平台 1.5–2.0 m，**两侧墙**，净宽
+  **1.35 m**（30 px 中左右各 8 px 墙），中心只清 1 格出生区。步高范围的依据是**手动遥操实测**
+  （`scripts/teleop.sh --low_level rlsar`）：rl_sar 低层在 0.15 m 和 0.20 m 上都能爬完 10 级，
+  0.25 m 较困难；旧的开环探针（`scripts/probe_go2w_v1p6_stairs_lowlevel.py`，恒定 vx、不修正
+  朝向）会把"上台阶时机身偏航、几级后斜着蹭侧墙"误判成"只能上第一步"，因此低估了能力。
+  `_sample_stair_step_height` 在 `max ≤ 0.20` 时改为在 `[min, max]` 均匀采样（避免空的陡峭区间）；
 - 新增 `doors` 子地形（proportion 0.10）：整面墙 + **1.1 m 门洞**；生成器把门中心线两个节点写进
   `height_field_door_points`，PRM 强制配对——纯随机采样无法穿 1.0–1.2 m 的门（v1.5 方案 §0.5）；
 - 比例调整为 maze .30 / non_maze .20 / stairs .25 / pits .15 / doors .10。
@@ -154,7 +155,8 @@ door_width_m / door_wall_thickness_m`，默认 5 / 20 / 0.2 / 0.2 / false / 0 / 
   1.35、doors 1.1、比例同上），B2W 训练/评测/Play 与 Go2W v1.6 使用完全一致的地形。依据：
   B2W v1.6 `model_4000`（旧 5×0.4 踏面训练）在新几何上直接评测，陡坡 SR 0.15 m → 0.607、
   0.18 m → 0.475、0.20 m → 0.189，freeze 0.02–0.03，说明 0.15–0.18 m 在 B2W 已学到的能力范围内。
-  Go2W v1.6 的类仍重复应用同样的覆盖值（幂等）。
+  **B2W 仍保持 0.15–0.18 m**（它的低层 `policy_b2w_new_2.pt` 没换）；Go2W 在换成 rl_sar 后单独
+  放开到 0.15–0.20 m，两边地形从此不再逐字相同。
 - 只观察这三类地形时用 `Isaac-Nav-MDPO-Go2W-PathAware-V1p6-Play-View-v0`：同一 Play 协议（无噪声、
   无空洞回放、无推力），但子地形只保留 maze / stairs / doors 且比例各 1/3；地形网格缩到
   **1 行 × 3 列**并强制 `curriculum=True`（统一 Go2W env 默认关闭课程，会按 tile 随机抽子地形），
@@ -408,8 +410,30 @@ v1.1 曾讨论加 2 维（1.5 m 处路径的 cos/sin），**被否决**：
 原始动作 a (3)  →  tanh(a)  →  + |v_base|·policy_bias(=0)  →  × [1.5, 1.0, 1.0]
                 →  一阶低通 v ← α·v_prev + (1−α)·cmd,  α ~ U(0.1,0.6) 每 env 每维
                 →  (vx, vy, ω) 速度指令
-                →  低层策略（50 Hz，盲走）→ 关节位置（腿，scale 0.5）+ 关节速度（轮，scale 5.0）
+                →  低层策略（50 Hz，盲走）→ 关节位置（腿）+ 关节速度（轮）
 ```
+
+动作缩放按机器人分开：
+
+| | 腿 | 轮 | 说明 |
+|---|---|---|---|
+| Go2W（v1.7） | 适配层内置 ×0.125 / 0.25 | ×5.0 | 动作项 `scale=1.0`，rl_sar 的尺度写进 checkpoint 里 |
+| B2W | 动作项 ×0.5 | ×5.0 | `policy_b2w_new_2.pt` 自带 |
+
+**速度上限**：Go2W v1.7 是 `policy_scaling = [1.0, 1.0, 1.0]`（vx 从 1.5 降到 **1.0**，`GO2W_MAX_SPEED`
+可覆盖）。原因是 rl_sar 的 Go2W 策略只在 `lin_vel_x ∈ [-1.0, 1.0]` 上训练（robot_lab 基类默认值；
+Go2W `rough_env_cfg.py` 里放宽到 ±1.5 的那行是注释掉的），允许多命令 50% 会让它在门口超速、
+刹不住。B2W 仍是 `[1.5, 1.0, 1.0]`。
+
+**Go2W 低层（v1.7 起是 rl_sar，不再是 DreamWaQ）**：`policy_go2w_rlsar.pt` =
+`~/rl_sar/policy/go2w/robot_lab/policy.pt` 外面包了一层适配层（Isaac↔rl_sar 关节重排、
+`ang_vel×0.25`、`dof_vel×0.05`、车轮 `dof_pos` 置零、输出乘上面的动作尺度），内部是
+57 维 MLP 512-256-128。配套契约必须一起换，否则同一份权重只会"撑住腿"：
+执行器 **Kp 20 / Kd 0.5**（DreamWaQ 是 50 / 1.0）、站姿 **前 0.5 / 后 0.8 / −1.5**、base 高度
+**0.38 m**（DreamWaQ 是 0.67 / −1.30、0.40 m）。低层观测组 `low_level_policy` 仍是 57 维
+（ang_vel / gravity / cmd / 关节相对位置 / 关节速度 / 上一步动作，`base_lin_vel=None`、无噪声），
+两侧适配层各自做缩放。依据：手动遥操 `scripts/teleop.sh --low_level rlsar` 能爬完 10 级
+0.15–0.20 m 楼梯，DreamWaQ 在楼梯前纹丝不动。
 
 `use_raw_actions = True`：跳过 `scale * a + offset` 的仿射变换，直接 tanh。
 `policy_distr_type = "gaussian"`：所以动作是**高斯采样再 squash**，不是 Beta。
@@ -419,7 +443,8 @@ v1.1 曾讨论加 2 维（1.5 m 处路径的 cos/sin），**被否决**：
 1. 低通是**每维独立**、α 每回合重采样，等效时间常数 0.33–2 s。它把大半个动作噪声平均掉了，
    但也意味着**指令本身有滞后**——想要"停住"，必须先一步给零，这在 §9.4 的终端设计里很关键。
 2. 低层策略是**冻结**的，不属于本仓库的训练目标。它能爬 §3.1 的楼梯、能原地转身
-   （实测 0.98 rad/s，P0 D1），所以策略层不该出现"转不动"这种行为——出现就是奖励的问题。
+   （实测 0.98 rad/s 是 DreamWaQ 的数字，换成 rl_sar 后**尚未复测**），所以策略层不该出现
+   "转不动"这种行为——出现就是奖励的问题。
 
 ---
 
@@ -687,8 +712,9 @@ Go2W v1.6 : runner 与 B2W 完全相同（seed 60, 6000 it）| env 与 B2W 完�
             仅 robot/low-level/camera 不同）| 相机实测 0.498 m、16° 下俯、+3.5° 横滚，
             D435 848×480 K 缩到 64×40（fx 32.25 / fy 35.61）、0.15–10 m
 深度空洞  : real-mask replay（actor-only，VAE 前；p_active .7，stairs .6，severe .5；5374 帧）
-楼梯      : Go2W v1.6 stairs 10×0.30 m 踏面、步高 0.15–0.18 m、平台 1.5–1.8 m、净宽 1.35 m、
-            两侧墙；doors 1.1 m 门洞（PRM 门节点）
+楼梯      : Go2W v1.6 stairs 10×0.30 m 踏面、步高 0.15–0.20 m、平台 1.5–2.0 m、净宽 1.35 m、
+            两侧墙（B2W 仍为 0.15–0.18 m）；doors 1.1 m 门洞（PRM 门节点）
+低层      : Go2W = rl_sar robot_lab（Kp 20 / Kd 0.5，0.5/0.8/−1.5 @0.38 m）| B2W = policy_b2w_new_2.pt
 算法      : MDPO ×2, distill 0.02 | PPO clip .2 / value clip 5.0 | γ .999 / λ .95
             LR 1e-3→1e-4 (cosine) | entropy .001→0 (hold 400, span 2600)
             σ 上界 −0.4（保持到 300）→ −0.6 @2200 → −1.0 @3600 → −1.386 @5500（续训尾段）
@@ -775,3 +801,6 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **v1.6-stairs-018** | （本次） | Go2W v1.6 长楼梯步高上限 **0.25 → 0.18 m**（15–18 cm）：低层探针显示 DreamWaQ Go2W 仅在 vx≈1.0 m/s 能爬完 0.15 m 级楼梯、0.24 m 级任何速度都不行（`docs/reports/go2w_v1p6_stairs_climb_capability_2026-12-04.md`）；`_sample_stair_step_height` 在 `max ≤ 0.20` 时改为 `[min, max]` 均匀采样，避免空的陡峭区间。单测更新 Go2W v1.6 步高断言 |
 | **v1.6-b2w-terrain** | （本次） | `B2WNavigationEnvCfg` 采用与 Go2W v1.6 相同的长楼梯/窄门地形（10×0.30 m 踏面、步高 0.15–0.18 m、两侧墙、1.35 m 净宽；doors 1.1 m；比例 .30/.20/.25/.15/.10），B2W 从头训练使用该地形；Play 测试的每类子地形最小瓦片数断言按 5 类比例放宽到 ≥4.5。依据：B2W v1.6 在新几何上陡坡 SR 0.607/0.475/0.189（0.15/0.18/0.20 m） |
 | **v1.6-b2w-camera** | （本次） | B2W 的深度相机从 `b2w`（ZED-X 模型、offset (0.387,0,0.28)、离地 ~1.03 m）换成与 Go2W v1.6 相同的 `realsense_d435_deploy`；相机离地高度对齐 **0.498 m**（B2W base_link 0.75 m → offset z −0.252），rot 16° 下俯 + 3.5° 横滚、实测内参 64×40。raycast 只打 `/World/ground`，机体内挂点不遮挡。单测 66 条通过 |
+| **v1.7-go2w-rlsar** | （本次） | Go2W 低层 locomotion **DreamWaQ → rl_sar robot_lab**：新增 `Policies/locomotion/go2w/policy_go2w_rlsar.pt`（= `~/rl_sar/policy/go2w/robot_lab/policy.pt` + Isaac↔rl_sar 适配层，与旧 `policy_go2w_adapted.pt.bak_rl_sar` 同字节），`Go2WNavigationEnvCfg_Paper` 同步换成 rl_sar 的执行器契约：**Kp 20 / Kd 0.5**、站姿 **0.5 / 0.8 / −1.5**、base **0.38 m**。依据：手动遥操（`scripts/teleop.sh --low_level rlsar`）能爬完 10 级 0.15–0.20 m 楼梯，DreamWaQ 同一座楼梯前不动；开环探针低估能力是因为恒定指令无法修正上台阶引起的偏航。新增单测 `test_go2w_low_level_is_rlsar`（检查适配层动作尺度、57 维 actor 与前向），67 条通过 |
+| **v1.7-stairs-020** | （本次） | Go2W v1.6 楼梯步高 **0.15–0.18 → 0.15–0.20 m**（平台 1.5–2.0 m）：rl_sar 低层在 0.20 m 上经手动实测可爬完，0.25 m 较困难。**B2W 保持 0.15–0.18 m**（其低层未变），两边地形不再逐字相同。`_sample_stair_step_height` 在 `max ≤ 0.20` 时已是 `[min, max]` 均匀采样，无需改代码；单测更新 Go2W 步高断言 |
+| **v1.7-go2w-vx10** | （本次） | Go2W 速度上限 vx **1.5 → 1.0 m/s**（`policy_scaling[0]`，`GO2W_MAX_SPEED` 可覆盖）：rl_sar 策略只在 `lin_vel_x ∈ [-1.0, 1.0]` 上训练过（robot_lab 基类默认；Go2W 的 ±1.5 覆盖被注释）。依据：第一版 v1.7 run 到 118 轮时 `in_goal_at_timeout` 与 DreamWaQ 基线相当（17.3 % vs 20.4 %）但成功率只有 0.003（基线 0.170）、`goal_dwell_progress` 为 0、in-goal 速度罚是基线的 1.8 倍——到得了门口停不下来。B2W 不变 |
