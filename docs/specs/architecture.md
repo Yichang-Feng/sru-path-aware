@@ -368,13 +368,28 @@ v1.6 的局部路径同时承担两个职责：PathEncoder 的输入（5 个 tok
 near query（每个点一个 query token）。距离用 raw `log(1+d)`，与 `target_position` 的距离槽位同语义；
 `include_start=False` 避开机器人在零距离处的退化方向。全局 path 点数与 `target_path` 不变。
 
-**v1.6 深度空洞回放（2026-12-03）**：policy 的 `depth_image` 在立体噪声之后、VAE 编码之前叠加**实机
+**v1.6 深度空洞回放（2026-12-03，v1.7 修订）**：policy 的 `depth_image` 在立体噪声之后、VAE 编码之前叠加**实机
 录到的零值 mask**（`assets/data/depth_masks/hole_masks_64x40.npz`，5374 帧：2026-12-03 stairs
 session 147 帧 + 旧 door session 5227 帧）。每回合按 **0.7** 概率激活；来源 stairs **0.6** / door
-**0.4**，组内 **0.5** 概率抽 `zero_frac ≥ 0.3` 的严重帧；mask 在录制的同一 session 内按 1–3 帧/步
-推进（保留时序相关），每回合随机水平翻转 + ±2 px 平移。critic 仍用 `depth_image_prefect`，不注入。
-实现：`mdp/depth_utils/hole_augment.py` + `DepthNoiseEncoder.forward(hole_mask=...)`；Play 环境关闭。
-这是对实机楼梯口 63–74% 零值、平地 5–8% 零值的直接覆盖。
+**0.4**；组内默认不再抽严重帧（`p_severe = 0`，v1.7 之前是 0.5）；mask 每 **5 个策略步**（= 1 s，
+录像本身是 1 Hz）在同一 session 内推进 1–3 帧，每回合随机水平翻转 + ±2 px 平移。critic 仍用
+`depth_image_prefect`，不注入。实现：`mdp/depth_utils/hole_augment.py` +
+`DepthNoiseEncoder.forward(hole_mask=...)`；Play 环境关闭。
+
+v1.7 用实机数据重标定了三个量（当前安装 = 0.498 m、16° 下俯、+3.5° 横滚）：
+
+1. **严重度**：147 帧 stairs 的中位数只有 14.8%、均值 16.3%，只有 4/147 帧 ≥30%（都是楼梯沿口那
+   2 秒整幅塌陷）。旧采样 `p_severe 0.5` 让 50.9% 的回合 ≥30%、23.2% ≥50%，把 1–5 m 障碍带
+   （图像 2–16 行）的空洞率从实测 21.2% 抬到 44.3%。现改为按录制分布出现（≥30% 占 1.6%）。
+2. **行位置**：door session 是旧挂载（`base_link + (0.34, 0, 0.25)`、无俯角），直接把它的 mask
+   贴到 16° 下俯的相机上，长廊尽头那条空洞会落到 1–10 m 的地面（正好是 2–5 m 低障碍物的像位）。
+   建库时按世界仰角重投影（`row_remap(0° → 16°)`，行 10–31 → 行 0–12），npz 里同时记录
+   `recorded_pitch_deg` 供以后按每回合相机姿态重投影。
+3. **时间**：录像 1 fps、策略 5 Hz，旧的"每步推进 1–3 帧"等于把序列播放快 5–15 倍，时序相关性
+   名存实亡；`advance_every_steps = 5` 恢复成 1 帧/秒。
+
+改完后有效空洞率 12.5%（实机 stairs 16.3%）、2–16 行 19.1%（21.2%）、22–38 行 6.2%（10.2%）。
+相机姿态仍是基准 16°±5°、±0.1 m 的每回合随机化；**平视（0°）目前不在训练分布内**。
 
 ### 5.1 布局契约（最容易踩的坑）
 
@@ -665,6 +680,19 @@ action_rate/lateral   ~-2
 （`at_goal_navigation(speed_threshold=...)`，Go2W 用默认 0.0 关闭该门）。超时那一步即使人在圈内**也不算成功**
 （`strict_success=True`），只记在 `metrics/in_goal_at_timeout`。
 
+**v1.8 训练期驻留课程（判据本身不变）**：训练时 `required_steps_at_goal` 从 **3 步（0.6 s）**起步，
+达标后依次升到 5、8（`mdp/curriculums.py:dwell_steps_curriculum`，只在
+`Go2WNavigationEnvCfg_PathAwareV1p6` 注册；`_PLAY` 显式关闭）。升档条件是"当前门槛下最近约 2000 局
+（`DWELL_EMA_WINDOW_EPISODES`）里有 60 % 触到门槛"（`dwell_run_ema ≥ 0.60`），所以它与
+`num_steps_per_env` 无关；不降档、不超过 8。**评测永远按最终 8 步打分**
+（`eval_policy.py --goal_dwell_steps`，默认就是训练值 8），历史数字因此保持可比。
+
+为什么需要：DreamWaQ 低层在低速段有**死区**（开环实测：指令 0.4 m/s 只走 0.014 m/s），"到点后几乎
+不动"在动作空间里占很宽的一片，随机策略早期就能碰巧凑满 8 步并被强化；rl_sar 低层近似线性
+（0.4 → 0.33），把这个"白拿"的窗口关掉了。同等权重、同一份环境配置下，`goal_dwell_progress`
+从第 25 轮起就低 2–3 倍，v1.7 的完成率在 0.018 上停了 200 轮，而 DreamWaQ 那一版同期到 0.21。
+课程只改变**发现速度**：不动被控对象、不动奖励、最终判据一步不退。
+
 ### 10.3 训练日志里的 success_rate 不能直接用
 
 `Metrics/robot_goal/success_rate` 是**每个 env 最近 10 局的滚动平均**，只在回合结束时写入。
@@ -674,6 +702,12 @@ action_rate/lateral   ~-2
 - `Episode_Termination/early_termination`（= 完成率）
 - `Episode_Reward/goal_dwell_progress × 90 / 25`（= 完成/局）
 - `Episode_Termination/base_contact`、`/time_out`
+- `Metrics/robot_goal/dwell_run_max`（本局最长连续驻留步数）。**它被当前门槛截断**：凑满门槛的那一步
+  回合就结束了，所以训练侧看到的上限恒等于当前档位。门槛之上的余量只能在评测侧看
+  （`eval_policy.py --no_dwell_termination`，此时 `max_dwell_run` 不封顶）。
+- `Curriculum/dwell_steps_curriculum/*`（v1.8 课程）：`stage` 档位、`dwell_required_steps` 当前步数、
+  `dwell_run_frac_ema` 达标比例、`dwell_stage_episodes` 本档已跑局数、`dwell_promoted` 是否刚升档。
+  判断"该不该升档"看 EMA；判断"策略到底行不行"看固定 8 步的评测。
 
 ### 10.4 干净评测
 
@@ -711,7 +745,8 @@ action_rate/lateral   ~-2
 Go2W v1.6 : runner 与 B2W 完全相同（seed 60, 6000 it）| env 与 B2W 完全统一（地形/奖励/事件/90 s，
             仅 robot/low-level/camera 不同）| 相机实测 0.498 m、16° 下俯、+3.5° 横滚，
             D435 848×480 K 缩到 64×40（fx 32.25 / fy 35.61）、0.15–10 m
-深度空洞  : real-mask replay（actor-only，VAE 前；p_active .7，stairs .6，severe .5；5374 帧）
+深度空洞  : real-mask replay（actor-only，VAE 前；p_active .7，stairs .6，severe 0；5374 帧，
+            door 组按 0°→16° 重投影；1 帧/秒 = advance_every_steps 5）
 楼梯      : Go2W v1.6 stairs 10×0.30 m 踏面、步高 0.15–0.20 m、平台 1.5–2.0 m、净宽 1.35 m、
             两侧墙（B2W 仍为 0.15–0.18 m）；doors 1.1 m 门洞（PRM 门节点）
 低层      : Go2W = rl_sar robot_lab（Kp 20 / Kd 0.5，0.5/0.8/−1.5 @0.38 m）| B2W = policy_b2w_new_2.pt
@@ -804,3 +839,5 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **v1.7-go2w-rlsar** | （本次） | Go2W 低层 locomotion **DreamWaQ → rl_sar robot_lab**：新增 `Policies/locomotion/go2w/policy_go2w_rlsar.pt`（= `~/rl_sar/policy/go2w/robot_lab/policy.pt` + Isaac↔rl_sar 适配层，与旧 `policy_go2w_adapted.pt.bak_rl_sar` 同字节），`Go2WNavigationEnvCfg_Paper` 同步换成 rl_sar 的执行器契约：**Kp 20 / Kd 0.5**、站姿 **0.5 / 0.8 / −1.5**、base **0.38 m**。依据：手动遥操（`scripts/teleop.sh --low_level rlsar`）能爬完 10 级 0.15–0.20 m 楼梯，DreamWaQ 同一座楼梯前不动；开环探针低估能力是因为恒定指令无法修正上台阶引起的偏航。新增单测 `test_go2w_low_level_is_rlsar`（检查适配层动作尺度、57 维 actor 与前向），67 条通过 |
 | **v1.7-stairs-020** | （本次） | Go2W v1.6 楼梯步高 **0.15–0.18 → 0.15–0.20 m**（平台 1.5–2.0 m）：rl_sar 低层在 0.20 m 上经手动实测可爬完，0.25 m 较困难。**B2W 保持 0.15–0.18 m**（其低层未变），两边地形不再逐字相同。`_sample_stair_step_height` 在 `max ≤ 0.20` 时已是 `[min, max]` 均匀采样，无需改代码；单测更新 Go2W 步高断言 |
 | **v1.7-go2w-vx10** | （本次） | Go2W 速度上限 vx **1.5 → 1.0 m/s**（`policy_scaling[0]`，`GO2W_MAX_SPEED` 可覆盖）：rl_sar 策略只在 `lin_vel_x ∈ [-1.0, 1.0]` 上训练过（robot_lab 基类默认；Go2W 的 ±1.5 覆盖被注释）。依据：第一版 v1.7 run 到 118 轮时 `in_goal_at_timeout` 与 DreamWaQ 基线相当（17.3 % vs 20.4 %）但成功率只有 0.003（基线 0.170）、`goal_dwell_progress` 为 0、in-goal 速度罚是基线的 1.8 倍——到得了门口停不下来。B2W 不变 |
+| **v1.7-depth-holes** | （本次） | 深度空洞回放按实机数据重标定：**`p_severe 0.5 → 0.0`**（147 帧 stairs 中位 14.8 %、仅 4/147 ≥30 %；旧采样让 50.9 % 的回合 ≥30 %，1–5 m 障碍带空洞率 21 %→44 %）；**door 组按世界仰角从旧挂载 0° 重投影到当前 16°**（`scripts/build_depth_hole_masks.py::row_remap`，行 10–31 → 0–12；npz 增 `recorded_pitch_deg`）；**`advance_every_steps = 5`**（录像 1 fps、策略 5 Hz，旧实现快 5–15×）。改后有效空洞 12.5 %（实机 16.3 %）、障碍带 19.1 %（21.2 %）、脚下 6.2 %（10.2 %）。新增 `test_frames_advance_once_per_second_of_sim_time`，68 条通过。相机仍 16°±5°、±0.1 m 随机化，平视 0° 不在分布内 |
+| **v1.8-dwell-curriculum** | （本次） | 训练期**驻留课程**：`required_steps_at_goal` 由 8 步固定值改为 3 → 5 → 8 分档（`mdp/curriculums.py:dwell_steps_curriculum`，只在 `Go2WNavigationEnvCfg_PathAwareV1p6` 注册，`_PLAY` 关闭）；升档判据是"当前门槛下最近约 2000 局（`DWELL_EMA_WINDOW_EPISODES`）里有 60 % 触到门槛"（`dwell_run_ema`，按门槛归一化所以跨档可比），不降档、不超 8。新增训练指标 `Metrics/robot_goal/dwell_run_max`（被门槛截断）与 `Curriculum/dwell_steps_curriculum/*`。依据（2026-12-04 实测）：rl_sar 低层从 1.0 m/s 指令刹停仅需 0.12 m、低速跟随近似线性（0.4 → 0.33），而 DreamWaQ 有死区（0.4 → 0.014）——"到点几乎不动"原本靠死区偶然拿到，换成 rl_sar 后必须真学，同等配置下 `goal_dwell_progress` 从第 25 轮起低 2–3 倍、完成率在 0.018 停了 200 轮。低层本身无罪：同一 checkpoint `model_4000` 换 rl_sar 低层 SR 0.805–0.840，换回 DreamWaQ 0.725。`eval_policy.py` 新增 `--goal_dwell_steps`（评测固定打最终 8 步）、`--no_dwell_termination`（读门槛之上的余量）、`--low_level` / `--policy_scale_vx`（单变量换低层）、`--terrain_seed`（同时播种全局 RNG；实测只设 `TerrainGeneratorCfg.seed` 不够，补播后两次同参数仍派发到不同 tile，跨组横比仍要按分档看）。最终成功判据**一个字没改**。单测 70 条通过 |

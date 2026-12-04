@@ -216,3 +216,83 @@ def b2w_heading_curriculum_phase(
               f"early_termination thresholds=(dist:{0.3 if current_phase==3.0 else 0.4}m, heading:{0.15 if current_phase==3.0 else (0.35 if current_phase==2.0 else 3.14)}rad, dwell:{dwell_s}s)\n")
 
     return torch.tensor(float(current_phase), device=env.device)
+
+
+def dwell_steps_curriculum(
+    env: ManagerBasedRLEnv,
+    env_ids: Sequence[int],
+    command_name: str = "robot_goal",
+    stages: Sequence[int] = (3, 5, 8),
+    promote_frac: float = 0.60,
+    min_episodes: int = 2000,
+) -> dict[str, float]:
+    """Grow the goal dwell requirement in stages (v1.8).
+
+    Why this exists
+    ---------------
+    The success test is "inside the goal radius, body speed below ``GOAL_STOP_SPEED_MPS``, for
+    ``required_steps_at_goal`` consecutive steps, counter reset on exit". On the DreamWaQ low-level a
+    random policy satisfied the speed half of that test by accident: that controller has a low-command
+    deadband (measured: 0.4 m/s commanded -> 0.014 m/s realised), so "nearly standing still" covered a
+    wide slice of the action space and the 8-step streak happened often enough to be reinforced early.
+    The rl_sar low-level tracks the command linearly (0.4 -> 0.33), which removes the deadband - and
+    with it the accidental success. Measured on identical weights, the 8-step completion rate is ~2-3x
+    lower from iteration 25 onward, and v1.7 sat at 0.018 completions for 200 iterations while the
+    DreamWaQ run reached 0.21 at the same iteration.
+
+    This term re-opens that discovery path *without* touching the plant or the final criterion: the
+    bar starts low (3 steps = 0.6 s), and is raised to 5 and then 8 only once the policy already meets
+    the current one. A policy that cannot hold 8 steps never sees a lowered bar at evaluation time:
+    every reported success rate is still measured at ``stages[-1]`` (see ``eval_policy.py
+    --goal_dwell_steps``).
+
+    Promotion is driven by *episodes*, not iterations, so it does not depend on ``num_steps_per_env``.
+    The command term folds each finished episode's ``dwell_run_max / required_steps_at_goal`` into an
+    EMA (``goal_commands.RobotNavigationGoalCommand.reset``); this term promotes when the EMA has been
+    above ``promote_frac`` for at least ``min_episodes`` finished episodes at the current stage.
+
+    Returns:
+        Per-stage diagnostics for the logger: the stage index, the bar in steps, and the EMA.
+    """
+    term = env.command_manager.get_term(command_name)
+    stages = tuple(int(s) for s in stages)
+    if len(stages) == 0:
+        raise ValueError("dwell_steps_curriculum needs at least one stage")
+
+    if getattr(term, "dwell_stage_idx", None) is None:
+        term.dwell_stage_idx = 0
+        term.dwell_stage_episodes = 0
+        term.required_steps_at_goal = stages[0]
+        print(
+            f"[Dwell Curriculum] >>> stage 1/{len(stages)}: {stages[0]} steps "
+            f"({stages[0] * env.step_dt:.1f} s) <<<",
+            flush=True,
+        )
+
+    promoted = False
+    if (
+        term.dwell_stage_idx < len(stages) - 1
+        and term.dwell_stage_episodes >= min_episodes
+        and term.dwell_run_ema >= promote_frac
+    ):
+        term.dwell_stage_idx += 1
+        term.dwell_stage_episodes = 0
+        term.required_steps_at_goal = stages[term.dwell_stage_idx]
+        promoted = True
+        print(
+            f"[Dwell Curriculum] >>> stage {term.dwell_stage_idx + 1}/{len(stages)}: "
+            f"{term.required_steps_at_goal} steps "
+            f"({term.required_steps_at_goal * env.step_dt:.1f} s), "
+            f"ema={term.dwell_run_ema:.2f} over the last stage <<<",
+            flush=True,
+        )
+
+    # A held stage must not spin: once the EMA is high but `min_episodes` has not elapsed yet the
+    # stage simply waits, and the diagnostics below show why.
+    return {
+        "dwell_stage": float(term.dwell_stage_idx + 1),
+        "dwell_required_steps": float(term.required_steps_at_goal),
+        "dwell_run_frac_ema": float(term.dwell_run_ema),
+        "dwell_stage_episodes": float(term.dwell_stage_episodes),
+        "dwell_promoted": 1.0 if promoted else 0.0,
+    }

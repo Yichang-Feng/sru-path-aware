@@ -68,6 +68,7 @@ def test_temporal_advance_stays_inside_session():
         p_stairs=1.0,
         p_severe=0.0,
         max_advance=1,
+        advance_every_steps=1,
         flip_prob=0.0,
         shift_px=0,
     )
@@ -77,9 +78,38 @@ def test_temporal_advance_stays_inside_session():
     depth = torch.ones(b, 1, 40, 64)
     aug.mask_for(depth, env)
     first = aug.cursor.clone()
+    # Leave the reset state: `episode_length_buf <= 1` would resample the mask on every call.
+    env.episode_length_buf = torch.full((b,), 10, dtype=torch.long)
     for _ in range(3):
         mask = aug.mask_for(depth, env)
         assert mask is not None
         assert bool((aug.cursor >= aug.env_sess_start).all())
         assert bool((aug.cursor < aug.env_sess_end).all())
     assert bool((aug.cursor != first).any())
+
+
+@pytest.mark.skipif(not os.path.isfile(LIBRARY), reason="hole mask library not built")
+def test_frames_advance_once_per_second_of_sim_time():
+    """The recordings are 1 Hz and the policy steps at 5 Hz: one frame per 5 steps."""
+    cfg = DepthHoleAugmentCfg(
+        library_path=LIBRARY,
+        p_active=1.0,
+        p_stairs=1.0,
+        p_severe=0.0,
+        max_advance=1,
+        advance_every_steps=5,
+        flip_prob=0.0,
+        shift_px=0,
+    )
+    aug = DepthHoleAugment(cfg, torch.device("cpu"))
+    b = 2
+    env = SimpleNamespace(episode_length_buf=torch.ones(b, dtype=torch.long))
+    depth = torch.ones(b, 1, 40, 64)
+    aug.mask_for(depth, env)  # reset; tick 1
+    start = aug.cursor.clone()
+    env.episode_length_buf = torch.full((b,), 10, dtype=torch.long)
+    for _ in range(3):  # ticks 2, 3, 4 - still on the same recorded frame
+        aug.mask_for(depth, env)
+    assert torch.equal(aug.cursor, start)
+    aug.mask_for(depth, env)  # tick 5 - advance
+    assert bool((aug.cursor != start).any())

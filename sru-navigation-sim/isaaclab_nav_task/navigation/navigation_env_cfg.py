@@ -405,6 +405,10 @@ class CurriculumCfg:
         func=mdp.disable_backward_penalty_after_steps,
         params={"disable_after_steps": 500, "action_term": "velocity_command"},
     )
+    # v1.8: staged goal-dwell requirement. Declared here so subclasses can enable it by assignment;
+    # left unset by default so every existing task keeps the fixed 1.5 s (8 step) rule. The Go2W
+    # v1.8 training config is the only task that turns it on.
+    dwell_steps_curriculum = None
 
 ##
 # Environment configuration

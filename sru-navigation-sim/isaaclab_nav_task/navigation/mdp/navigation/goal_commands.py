@@ -55,6 +55,13 @@ robot left, so brushing past the goal at speed counted as success after 4 s. Suc
 staying inside the radius for this long, with the counter reset on exit.
 """
 
+DWELL_EMA_WINDOW_EPISODES: float = 2000.0
+"""Approximate number of finished episodes the dwell-curriculum EMA averages over (v1.8).
+
+Only affects how fast `RobotNavigationGoalCommand.dwell_run_ema` follows the data, i.e. how quickly
+`mdp/curriculums.py:dwell_steps_curriculum` can react to the policy becoming able to hold the goal.
+"""
+
 
 # =============================================================================
 # Position Sampler (Simplified)
@@ -483,6 +490,17 @@ class RobotNavigationGoalCommand(CommandTerm):
         self.steps_at_goal = torch.zeros(self.num_envs, device=self.device)
         self.time_at_goal = torch.zeros(self.num_envs, device=self.device)
         self.required_steps_at_goal = int(round(GOAL_DWELL_TIME_S / self.env.step_dt))
+        # v1.8 dwell curriculum state (`mdp/curriculums.py:dwell_steps_curriculum`). `None` means the
+        # curriculum is off and `required_steps_at_goal` keeps its fixed value above - which is what
+        # every Play/eval task and the B2W task need. Only the Go2W v1.8 training config registers the
+        # term that takes this over.
+        self.dwell_stage_idx: Optional[int] = None
+        self.dwell_stage_episodes = 0
+        self.dwell_run_episodes = 0
+        # Exponential mean of `dwell_run_max / required_steps_at_goal` over finished episodes: the
+        # fraction of the current bar an episode actually reached. This is the curriculum's promotion
+        # signal, and it is comparable across stages because it is normalised by the bar.
+        self.dwell_run_ema = 0.0
         # Single-step pulse on the step the dwell requirement is met. `goal_dwell_progress` reads
         # `steps_at_goal` instead (it pays partial credit); this pulse is kept for statistics only.
         self.goal_dwell_completed = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
@@ -530,6 +548,11 @@ class RobotNavigationGoalCommand(CommandTerm):
         self.metrics["standstill_frac"] = torch.zeros(self.num_envs, device=self.device)
         self.metrics["standstill_disp_m"] = torch.zeros(self.num_envs, device=self.device)
         self.metrics["standstill_dyaw_rad"] = torch.zeros(self.num_envs, device=self.device)
+        # v1.8: longest dwell-eligible streak this episode. Saturates at `required_steps_at_goal`
+        # because the success termination ends the episode the moment the streak reaches it; the
+        # headroom *above* the bar is only measurable on the evaluation side, with
+        # `eval_policy.py --no_dwell_termination`.
+        self.metrics["dwell_run_max"] = torch.zeros(self.num_envs, device=self.device)
 
     # =========================================================================
     # Command Interface
@@ -1055,6 +1078,9 @@ class RobotNavigationGoalCommand(CommandTerm):
         )
         self.metrics["standstill_disp_m"] = self._standstill_disp
         self.metrics["standstill_dyaw_rad"] = self._standstill_dyaw
+        # v1.8: running maximum of the consecutive dwell streak (written by
+        # `terminations.at_goal_navigation` through `steps_at_goal`). Reported per episode at reset.
+        self.metrics["dwell_run_max"] = torch.maximum(self.metrics["dwell_run_max"], self.steps_at_goal)
 
         # Path *quality* diagnostics, straight off the per-episode segment masks. `invalid_seg_frac`
         # is the assertion on path quality (dilation does not change it); `relax_frac` is the part of
@@ -1089,6 +1115,19 @@ class RobotNavigationGoalCommand(CommandTerm):
             env_ids = slice(None)
         self.command_counter[env_ids] = 0
         self._resample(env_ids)
+
+        # v1.8: fold this episode's dwell streak into the curriculum EMA (consumed by
+        # `mdp/curriculums.py:dwell_steps_curriculum`). Must run before the loop below, which zeroes
+        # every metric. The EMA is a mean over roughly `DWELL_EMA_WINDOW_EPISODES` finished episodes,
+        # so it does not depend on how many environments happen to reset on the same step.
+        run = self.metrics["dwell_run_max"][env_ids]
+        if run.numel() > 0:
+            bar = max(int(self.required_steps_at_goal), 1)
+            batch = float((run / float(bar)).mean())
+            alpha = min(0.5, run.numel() / DWELL_EMA_WINDOW_EPISODES)
+            self.dwell_run_ema = (1.0 - alpha) * self.dwell_run_ema + alpha * batch
+            self.dwell_run_episodes += int(run.numel())
+            self.dwell_stage_episodes += int(run.numel())
 
         # Return mean metrics
         extras = {}

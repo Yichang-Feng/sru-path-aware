@@ -1678,3 +1678,87 @@ def test_v15_focus_goals_are_drawn_from_the_focus_region_and_spawns_from_outside
     gx1, _, _ = sampler.sample(idx1, focus=torch.ones(50, dtype=torch.bool))
     assert float(gx1.min()) < -2.45, "no focus cells -> ordinary goal sampling"
 
+
+
+# ---------------------------------------------------------------------------
+# v1.8: staged goal-dwell requirement
+# ---------------------------------------------------------------------------
+
+
+def test_v18_dwell_curriculum_raises_the_bar_only_after_the_policy_meets_it():
+    """The bar starts at 3 steps, rises to 5 and 8, and never falls back or overshoots.
+
+    Motivation (measured 2026-12-04): the final rule - inside the goal radius, body speed below
+    0.25 m/s, 8 consecutive steps - was reachable by accident on the DreamWaQ low-level, whose
+    low-command deadband (0.4 m/s commanded -> 0.014 m/s realised) made "nearly standing still" a
+    wide slice of the action space. The rl_sar low-level tracks the command linearly, so the streak
+    has to be *learned*; the v1.7 run sat at 0.018 completions for 200 iterations. Starting the bar
+    low restores the discovery path without weakening what the policy is finally judged on.
+    """
+    from isaaclab_nav_task.navigation.mdp.curriculums import dwell_steps_curriculum
+
+    class FakeTerm:
+        required_steps_at_goal = 8
+        dwell_stage_idx = None
+        dwell_stage_episodes = 0
+        dwell_run_ema = 0.0
+
+    class FakeEnv:
+        step_dt = 0.2
+        device = "cpu"
+
+        def __init__(self, term):
+            self.command_manager = SimpleNamespace(get_term=lambda name: term)
+
+    term = FakeTerm()
+    env = FakeEnv(term)
+
+    state = dwell_steps_curriculum(env, None)
+    assert term.required_steps_at_goal == 3, "stage 1 must replace the fixed 8-step bar"
+    assert state["dwell_stage"] == 1.0
+    assert state["dwell_required_steps"] == 3.0
+
+    # A policy that cannot hold the current bar must never be promoted, however long it trains.
+    term.dwell_stage_episodes = 50_000
+    term.dwell_run_ema = 0.30
+    assert dwell_steps_curriculum(env, None)["dwell_stage"] == 1.0
+    assert term.required_steps_at_goal == 3
+
+    # Meeting the bar for long enough promotes exactly one stage and resets the episode budget.
+    term.dwell_run_ema = 0.75
+    state = dwell_steps_curriculum(env, None)
+    assert state["dwell_stage"] == 2.0 and term.required_steps_at_goal == 5
+    assert term.dwell_stage_episodes == 0
+    assert dwell_steps_curriculum(env, None)["dwell_stage"] == 2.0, "no double promotion"
+
+    term.dwell_stage_episodes = 50_000
+    term.dwell_run_ema = 0.90
+    state = dwell_steps_curriculum(env, None)
+    assert state["dwell_stage"] == 3.0 and term.required_steps_at_goal == 8
+
+    # The final bar is the historical rule and cannot be exceeded.
+    term.dwell_stage_episodes = 50_000
+    assert dwell_steps_curriculum(env, None)["dwell_stage"] == 3.0
+    assert term.required_steps_at_goal == 8
+
+
+def test_v18_dwell_curriculum_is_training_only():
+    """Playback/evaluation must keep the 8-step bar, or every reported success rate shifts."""
+    from isaaclab_nav_task.navigation.config.go2w.navigation_env_cfg import (
+        Go2WNavigationEnvCfg_PathAwareV1p6,
+        Go2WNavigationEnvCfg_PathAwareV1p6_PLAY,
+    )
+
+    train = Go2WNavigationEnvCfg_PathAwareV1p6()
+    play = Go2WNavigationEnvCfg_PathAwareV1p6_PLAY()
+
+    term = train.curriculum.dwell_steps_curriculum
+    assert term is not None, "the Go2W v1.8 training task must register the curriculum"
+    assert tuple(term.params["stages"]) == (3, 5, 8)
+    assert term.params["promote_frac"] == pytest.approx(0.60)
+    assert term.params["command_name"] == "robot_goal"
+
+    assert play.curriculum.dwell_steps_curriculum is None, (
+        "evaluation judges the FINAL bar; enabling the curriculum there would score half-trained "
+        "stages against a lowered criterion"
+    )

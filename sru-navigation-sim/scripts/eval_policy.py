@@ -46,6 +46,39 @@ parser.add_argument(
     default=None,
     help="Terrain cols. Default: whatever the task's Play config carries (12), i.e. the same grid playback shows.",
 )
+parser.add_argument(
+    "--terrain_seed",
+    type=int,
+    default=None,
+    help=(
+        "Pin the terrain generator seed. The Play config assigns sub-terrains to tiles randomly, so two "
+        "runs of this script otherwise land on different mixes of maze/stairs/doors and their headline "
+        "success rates are not comparable. Pin it whenever two runs are being compared."
+    ),
+)
+parser.add_argument(
+    "--goal_dwell_steps",
+    type=int,
+    default=None,
+    help=(
+        "Override the consecutive in-radius-and-slow steps the success termination requires (the "
+        "training value is `GOAL_DWELL_TIME_S / step_dt` = 8, i.e. 1.5 s). Evaluation only - the "
+        "training path is untouched. Use it to measure a curriculum checkpoint at the FINAL bar: a "
+        "policy trained with a lower requirement must still be judged at 8 so the number stays "
+        "comparable to every earlier run."
+    ),
+)
+parser.add_argument(
+    "--no_dwell_termination",
+    action="store_true",
+    default=False,
+    help=(
+        "Disable the success termination so `max_dwell_run` is not truncated by it. This is the only "
+        "readout of the dwell headroom: with the term active an episode ends the moment the streak "
+        "reaches the required count, so the reported longest run saturates at that count no matter "
+        "how long the robot could actually hold the goal. Success rates are meaningless in this mode."
+    ),
+)
 parser.add_argument("--out", type=str, default=None, help="Markdown report path.")
 parser.add_argument(
     "--no_debug_vis",
@@ -148,6 +181,28 @@ parser.add_argument("--stair_num_steps", type=int, default=None)
 parser.add_argument("--stair_cell_pixels", type=int, default=None)
 parser.add_argument("--stair_side_walls", action="store_true", default=False)
 parser.add_argument("--stair_width_m", type=float, default=None)
+parser.add_argument(
+    "--low_level",
+    choices=("env", "go2w_dreamwaq", "go2w_rlsar"),
+    default="env",
+    help=(
+        "Which Go2W locomotion controller to evaluate on. 'env' keeps whatever the task config loads "
+        "(rl_sar since v1.7). 'go2w_dreamwaq' restores the pre-v1.7 contract - the DreamWaQ "
+        "checkpoint at Kp 50 / Kd 1.0, 0.67/-1.30 stance, 0.40 m base - so a checkpoint can be "
+        "re-measured with the low-level it was trained with. 'go2w_rlsar' forces the rl_sar "
+        "checkpoint and its Kp 20 contract."
+    ),
+)
+parser.add_argument(
+    "--policy_scale_vx",
+    type=float,
+    default=None,
+    help=(
+        "Override the vx entry of `velocity_command.policy_scaling` (the action-to-command scale). Use "
+        "it to keep a checkpoint's original action scale when swapping the low-level, so that only "
+        "the low-level differs."
+    ),
+)
 parser.add_argument(
     "--ablate_path",
     choices=("none", "zero"),
@@ -711,6 +766,51 @@ class ActivationTracer:
         torch.save({"freeze": self.samples, "driving": self.driving}, path)
 
 
+GO2W_POLICY_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "isaaclab_nav_task", "navigation", "assets", "data", "Policies", "locomotion", "go2w",
+)
+
+
+def _apply_low_level_contract(env_cfg, which: str) -> None:
+    """Swap the Go2W low-level controller *including its actuator contract*.
+
+    The four items move together - checkpoint, leg stiffness, nominal stance and base height - because
+    a policy only works on the contract it was trained under (measured: rl_sar's weights at Kp 50
+    climb 0.128 m against 0.234 m at their own Kp 20).
+    """
+    assert which in ("go2w_dreamwaq", "go2w_rlsar")
+    vc = env_cfg.actions.velocity_command
+    if which == "go2w_dreamwaq":
+        vc.low_level_policy_file = os.path.join(GO2W_POLICY_DIR, "policy_go2w_dreamwaq_adapted.pt")
+        vc.policy_scaling = [1.5, 1.0, 1.0]
+        base_z, stance, kp, kd = 0.40, ("thigh_0.67", -1.30), 50.0, 1.0
+    else:
+        vc.low_level_policy_file = os.path.join(GO2W_POLICY_DIR, "policy_go2w_rlsar.pt")
+        vc.policy_scaling = [1.0, 1.0, 1.0]
+        base_z, stance, kp, kd = 0.38, ("thigh_0.5/0.8", -1.5), 20.0, 0.5
+    env_cfg.scene.robot.init_state.pos = (0.0, 0.0, base_z)
+    th = stance[0].split("_")[1]
+    front, rear = (0.67, 0.67) if "/" not in th else tuple(float(v) for v in th.split("/"))
+    env_cfg.scene.robot.init_state.joint_pos = {
+        ".*hip_joint": 0.0,
+        "F.*thigh_joint": front,
+        "R.*thigh_joint": rear,
+        ".*calf_joint": stance[1],
+        ".*foot_joint": 0.0,
+    }
+    for name in ("legs", "legs_calf", "wheels"):
+        act = env_cfg.scene.robot.actuators.get(name)
+        if act is not None:
+            act.stiffness = 0.0 if name == "wheels" else kp
+            act.damping = kd
+
+
+def _no_termination(env, **kwargs):
+    """A termination term that never fires - used only by `--no_dwell_termination`."""
+    return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+
+
 def main():
     spec = gym.spec(args_cli.task)
     env_cfg = spec.kwargs.get("env_cfg_entry_point")()
@@ -727,10 +827,45 @@ def main():
             env_cfg.scene.terrain.terrain_generator.num_rows = args_cli.terrain_rows
         if args_cli.terrain_cols is not None:
             env_cfg.scene.terrain.terrain_generator.num_cols = args_cli.terrain_cols
+        if args_cli.terrain_seed is not None:
+            env_cfg.scene.terrain.terrain_generator.seed = args_cli.terrain_seed
+            # `TerrainGeneratorCfg.seed` only seeds the per-sub-terrain noise; which sub-terrain lands
+            # on which tile is drawn from the global RNGs during `terrain_generator`, so a fixed cfg
+            # seed alone still produced a different maze/stairs/doors mix on every run (measured: four
+            # seed-7 runs, five different tile counts). Seed the global generators too.
+            np.random.seed(args_cli.terrain_seed)
+            torch.manual_seed(args_cli.terrain_seed)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(args_cli.terrain_seed)
+            print(f"[eval] terrain seed pinned to {args_cli.terrain_seed}", flush=True)
     if args_cli.no_debug_vis:
         for term_cfg in env_cfg.commands.__dict__.values():
             if getattr(term_cfg, "debug_vis", False):
                 term_cfg.debug_vis = False
+
+    if args_cli.low_level != "env":
+        # Same env, different locomotion contract: this is the single-variable test of what the
+        # v1.7 low-level swap did to a policy trained on the other one.
+        _apply_low_level_contract(env_cfg, args_cli.low_level)
+    if args_cli.policy_scale_vx is not None:
+        env_cfg.actions.velocity_command.policy_scaling[0] = float(args_cli.policy_scale_vx)
+    if args_cli.low_level != "env" or args_cli.policy_scale_vx is not None:
+        print(
+            f"[eval] low-level={args_cli.low_level} "
+            f"policy_scaling={list(env_cfg.actions.velocity_command.policy_scaling)} "
+            f"file={os.path.basename(env_cfg.actions.velocity_command.low_level_policy_file)}",
+            flush=True,
+        )
+
+    if args_cli.no_dwell_termination:
+        # Only the success term is switched off: falls and timeouts keep ending episodes, so the
+        # dwell streak can keep growing past the bar and `max_dwell_run` shows the real headroom.
+        _et = getattr(env_cfg.terminations, "early_termination", None)
+        if _et is None:
+            parser.error("--no_dwell_termination: this task has no early_termination term")
+        _et.func = _no_termination
+        _et.params = {}
+        print("[eval] success termination disabled: max_dwell_run uncapped, SR meaningless", flush=True)
 
     if args_cli.legacy_env and args_cli.v15_layout:
         parser.error("--legacy_env and --v15_layout are mutually exclusive")
@@ -802,6 +937,10 @@ def main():
                 flush=True,
             )
     env = gym.make(args_cli.task, cfg=env_cfg)
+    if args_cli.goal_dwell_steps is not None:
+        _goal = env.unwrapped.command_manager.get_term("robot_goal")
+        _goal.required_steps_at_goal = int(args_cli.goal_dwell_steps)
+        print(f"[eval] goal dwell bar -> {_goal.required_steps_at_goal} steps", flush=True)
     env = RslRlVecEnvWrapper(env)
     runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
     load_checkpoint(runner, args_cli.checkpoint)

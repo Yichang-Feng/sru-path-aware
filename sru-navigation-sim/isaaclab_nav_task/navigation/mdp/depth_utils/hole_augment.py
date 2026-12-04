@@ -14,10 +14,10 @@ This module replays recorded real masks (``hole_masks_64x40.npz``, built by
 robot. It is actor-only: the critic keeps its clean depth (`depth_image_prefect`).
 
 The masks are replayed as short sequences: a mask is picked at episode reset, then advanced 1-3
-frames per step inside the same recorded session, matching the temporal correlation of real holes
-(adjacent-frame IoU about 0.5). Each episode also gets a random horizontal flip and a small random
-translation, and only a fraction of episodes are masked at all so the policy keeps clean-depth
-competence.
+frames inside the same recorded session **once per second of sim time** (`advance_every_steps`,
+because the recordings are 1 Hz while the policy runs at 5 Hz), matching the temporal correlation
+of real holes. Each episode also gets a random horizontal flip and a small random translation, and
+only a fraction of episodes are masked at all so the policy keeps clean-depth competence.
 """
 
 from __future__ import annotations
@@ -40,14 +40,27 @@ class DepthHoleAugmentCfg:
     p_stairs: float = 0.6
     """Source-group probability for the current-mount stairs masks."""
 
-    p_severe: float = 0.5
-    """Within a group, probability of drawing from `zero_frac >= severe_threshold`."""
+    p_severe: float = 0.0
+    """Within a group, probability of drawing from `zero_frac >= severe_threshold`.
+
+    v1.7 default 0.0: the measured distributions are already what the recording shows (147-frame
+    stairs session: median 14.8 %, 2.7 % of frames >= 30 %). The old 0.5 drew half of every
+    stairs-masked episode from the four stair-edge frames, which raised the hole rate over the
+    1-5 m obstacle band from 21 % to 44 %."""
 
     severe_threshold: float = 0.3
     """A mask is 'severe' if its zero fraction is at least this value."""
 
     max_advance: int = 3
-    """Per-step frame advance inside the recorded session (1..max_advance)."""
+    """Frame advance inside the recorded session (1..max_advance) when an advance step happens."""
+
+    advance_every_steps: int = 5
+    """Policy steps per recorded frame.
+
+    The recordings are 1 Hz (the deploy recorder samples depth at 1 fps) while the policy runs at
+    5 Hz. Advancing on every step played the sequence 5-15x faster than reality and destroyed the
+    temporal correlation the replay exists to reproduce; 5 keeps one recorded frame per second of
+    sim time."""
 
     flip_prob: float = 0.5
     """Horizontal flip probability per episode."""
@@ -120,6 +133,7 @@ class DepthHoleAugment:
         self.flip = torch.zeros(n, dtype=torch.bool, device=self.device)
         self.dx = torch.zeros(n, dtype=torch.long, device=self.device)
         self.dy = torch.zeros(n, dtype=torch.long, device=self.device)
+        self.tick = torch.zeros(n, dtype=torch.long, device=self.device)
 
     def _sample(self, ids: torch.Tensor) -> None:
         n = ids.numel()
@@ -165,6 +179,7 @@ class DepthHoleAugment:
         s = max(0, int(cfg.shift_px))
         self.dx[ids] = torch.randint(-s, s + 1, (n,), device=self.device) if s else 0
         self.dy[ids] = torch.randint(-s, s + 1, (n,), device=self.device) if s else 0
+        self.tick[ids] = 0
 
     # ------------------------------------------------------------------
     # per-step mask
@@ -190,8 +205,14 @@ class DepthHoleAugment:
         if not self.active.any():
             return None
 
-        # Advance the recorded frame inside the episode's session (wrap at the end).
+        # Advance the recorded frame inside the episode's session (wrap at the end). The recording
+        # is 1 Hz while the policy steps at 5 Hz, so one frame lasts `advance_every_steps` steps;
+        # advancing on every step played the sequence 5-15x faster than reality.
+        every = max(1, int(self.cfg.advance_every_steps))
+        self.tick += 1
+        advance = (self.tick % every) == 0
         adv = torch.randint(1, self.cfg.max_advance + 1, (b,), device=self.device)
+        adv = torch.where(advance, adv, torch.zeros_like(adv))
         cursor = self.cursor + adv
         cursor = torch.where(cursor >= self.env_sess_end, self.env_sess_start, cursor)
         self.cursor = cursor

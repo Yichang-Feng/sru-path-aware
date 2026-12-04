@@ -10,6 +10,7 @@ import os
 from isaaclab.utils import configclass
 from isaaclab.sensors import patterns
 from isaaclab.managers import SceneEntityCfg
+from isaaclab.managers import CurriculumTermCfg as CurrTerm
 from isaaclab.managers import RewardTermCfg as RewTerm
 
 from isaaclab_nav_task.navigation.navigation_env_cfg import NavigationEnvCfg, RewardsCfg
@@ -555,16 +556,25 @@ class Go2WNavigationEnvCfg_PathAwareV1p6(Go2WNavigationEnvCfg_Paper):
         )
         # Real-mask hole replay on the actor's depth (critic keeps `depth_image_prefect`).
         # The library is built by `scripts/build_depth_hole_masks.py` from the 2026-12-03 stairs
-        # session (current mount) and the older door sessions (shape diversity).
+        # session (current mount) and the older door sessions (re-projected to the current mount).
+        #
+        # v1.7 (2026-12-04): `p_severe` 0.5 -> 0.0. The 147 current-mount stairs frames have a
+        # median 14.8 % invalid pixels, only 4/147 frames reach 30 %, and those 4 are the two
+        # seconds at the stair edge where the whole view collapses. Sampling the severe pool half
+        # the time turned that into "50.9 % of episodes have >=30 % holes, 23.2 % have >=50 %",
+        # and raised the hole rate over the 1-5 m obstacle band (rows 2-16) from the measured
+        # 21.2 % to 44.3 % - a policy that learns "the middle of the depth image is unreliable"
+        # and falls back to the path. At 0.0 the severity follows the recording (2.7 % >=30 %).
         self.observations.policy.depth_image.params["hole_augment"] = {
             "library_path": os.path.join(
                 ISAACLAB_NAV_TASKS_ASSETS_DIR, "depth_masks", "hole_masks_64x40.npz"
             ),
             "p_active": 0.7,
             "p_stairs": 0.6,
-            "p_severe": 0.5,
+            "p_severe": 0.0,
             "severe_threshold": 0.3,
             "max_advance": 3,
+            "advance_every_steps": 5,
             "flip_prob": 0.5,
             "shift_px": 2,
         }
@@ -609,6 +619,26 @@ class Go2WNavigationEnvCfg_PathAwareV1p6(Go2WNavigationEnvCfg_Paper):
         gen.sub_terrains["pits"].proportion = 0.15
         self.scene.terrain.terrain_generator = gen
 
+        # v1.8 dwell curriculum. The success test is unchanged (inside 0.8 m, body speed < 0.25 m/s,
+        # 8 consecutive steps = 1.5 s, counter reset on exit); only the *training* bar starts lower
+        # and is raised once the policy already meets it. Reason: the DreamWaQ low-level has a
+        # low-command deadband (0.4 m/s commanded -> 0.014 m/s realised) that made "arriving and
+        # nearly standing still" easy to hit by accident, so a random policy earned dwell credit
+        # early and reinforced it. The rl_sar low-level tracks the command linearly, which removed
+        # that accident: on identical weights the 8-step completion rate is ~2-3x lower from
+        # iteration 25 on, and the v1.7 run sat at 0.018 completions for 200+ iterations while the
+        # DreamWaQ run reached 0.21 at the same iteration. Evaluation always measures at the final
+        # bar (`eval_policy.py --goal_dwell_steps`), so the reported numbers stay comparable.
+        self.curriculum.dwell_steps_curriculum = CurrTerm(
+            func=mdp.dwell_steps_curriculum,
+            params={
+                "command_name": "robot_goal",
+                "stages": (3, 5, 8),
+                "promote_frac": 0.60,
+                "min_episodes": 2000,
+            },
+        )
+
 
 @configclass
 class Go2WNavigationEnvCfg_PathAwareV1p6_PLAY(Go2WNavigationEnvCfg_PathAwareV1p6):
@@ -633,6 +663,10 @@ class Go2WNavigationEnvCfg_PathAwareV1p6_PLAY(Go2WNavigationEnvCfg_PathAwareV1p6
         self.events.push_robot = None
         self.commands.robot_goal.debug_vis = True
         self.episode_length_s = 60.0
+        # v1.8: playback and evaluation always judge the FINAL dwell bar (8 steps). The curriculum
+        # exists only to make the behaviour discoverable during training; leaving it on here would
+        # let a half-trained stage silently lower the criterion every number is reported against.
+        self.curriculum.dwell_steps_curriculum = None
 
 
 @configclass
