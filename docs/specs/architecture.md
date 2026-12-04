@@ -679,21 +679,35 @@ action_rate/lateral   ~-2
 ### 10.2 成功判据
 
 连续 **8 步**（1.5 s）在目标 **0.8 m** 内，**且每一步都必须慢于 0.25 m/s**，离开或超速即计数归零
-（`at_goal_navigation(speed_threshold=...)`，Go2W 用默认 0.0 关闭该门）。超时那一步即使人在圈内**也不算成功**
+（`at_goal_navigation(reset_on_exit=True, speed_threshold=GOAL_STOP_SPEED_MPS)`，由
+`config/path_aware.py` 统一写入；legacy Go2W 任务才用默认 `speed_threshold=0.0` 关掉速度门）。超时那一步即使人在圈内**也不算成功**
 （`strict_success=True`），只记在 `metrics/in_goal_at_timeout`。
 
-**v1.8 训练期驻留课程（判据本身不变）**：训练时 `required_steps_at_goal` 从 **3 步（0.6 s）**起步，
-达标后依次升到 5、8（`mdp/curriculums.py:dwell_steps_curriculum`，只在
-`Go2WNavigationEnvCfg_PathAwareV1p6` 注册；`_PLAY` 显式关闭）。升档条件是"当前门槛下最近约 2000 局
-（`DWELL_EMA_WINDOW_EPISODES`）里有 50 % 触到门槛"（`dwell_run_ema ≥ 0.60`），所以它与
-`num_steps_per_env` 无关；不降档、不超过 8。**评测永远按最终 8 步打分**
-（`eval_policy.py --goal_dwell_steps`，默认就是训练值 8），历史数字因此保持可比。
+**v1.8 训练期驻留课程：已关闭（rev 2，2026-12-05 实测）**。课程本身（`mdp/curriculums.py:dwell_steps_curriculum`，
+3 → 5 → 8 分档、按"当前门槛下最近约 2000 局触到门槛的比例 ≥ 0.50"升档）保留并有单测，但
+`Go2WNavigationEnvCfg_PathAwareV1p6` 不再注册它（`curriculum.dwell_steps_curriculum = None`），
+训练从第 1 步就用部署判据 **8 步**。`_PLAY` 依旧显式关掉，评测永远按 8 步打分
+（`eval_policy.py --goal_dwell_steps`）。
 
-为什么需要：DreamWaQ 低层在低速段有**死区**（开环实测：指令 0.4 m/s 只走 0.014 m/s），"到点后几乎
-不动"在动作空间里占很宽的一片，随机策略早期就能碰巧凑满 8 步并被强化；rl_sar 低层近似线性
-（0.4 → 0.33），把这个"白拿"的窗口关掉了。同等权重、同一份环境配置下，`goal_dwell_progress`
-从第 25 轮起就低 2–3 倍，v1.7 的完成率在 0.018 上停了 200 轮，而 DreamWaQ 那一版同期到 0.21。
-课程只改变**发现速度**：不动被控对象、不动奖励、最终判据一步不退。
+关闭的两条依据：
+
+1. **前提被推翻**。用 3 步门槛训出来的 `model_1000`，在真正的 8 步判据下 SR = **0.755**
+   （200 局，`docs/evals/go2w_v1p8_1000_dwell8_90s.md`）。训练侧 `success_rate` 只有 0.47 是**口径差**：
+   训练地形里 stairs 占 0.25（评测抽到 13.5 %），且训练打开观测噪声与外推力、Play 全关。所以"8 步学不会"
+   从来不是事实。
+2. **升档是断崖，不是台阶**。`goal_dwell_progress` 每步付 `bonus / required_steps_at_goal`，3 → 5 直接把
+   驻留收入砍掉 40 %。实测第 1100 轮升档：`goal_dwell_progress` 0.16 → 0.08，成功率 24 步内从 0.43 掉到
+   0.27、到第 1336 轮 0.07，800 轮后仍停在"放弃"均衡（`time_out` 0.48、`base_contact` 0.39、
+   `mean_reward` −44）。升到 8 步会把收入砍到 37.5 %，只会更糟。
+
+为什么不换成"一次升 1 步"：那是同一条曲线上的更小断崖（每次收入 −25 %），仍然靠牺牲收入换难度，而且
+`model_1000` 已经证明 8 步可达。若日后重新启用，至少要做到：stages 逐级 3→4→…→8、升档判据不只看
+达标比例、并加降档回退。
+
+> 历史背景（保留）：DreamWaQ 低层在低速段有**死区**（开环实测：指令 0.4 m/s 只走 0.014 m/s），
+> "到点后几乎不动"在动作空间里占很宽的一片，随机策略早期就能碰巧凑满 8 步并被强化；rl_sar 低层近似
+> 线性（0.4 → 0.33），把这个"白拿"的窗口关掉了，于是同等权重下 `goal_dwell_progress` 从第 25 轮起低
+> 2–3 倍。这个"发现变难"是真的，但解法不是降门槛。
 
 ### 10.3 训练日志里的 success_rate 不能直接用
 
@@ -705,11 +719,11 @@ action_rate/lateral   ~-2
 - `Episode_Reward/goal_dwell_progress × 90 / 25`（= 完成/局）
 - `Episode_Termination/base_contact`、`/time_out`
 - `Metrics/robot_goal/dwell_run_max`（本局最长连续驻留步数）。**它被当前门槛截断**：凑满门槛的那一步
-  回合就结束了，所以训练侧看到的上限恒等于当前档位。门槛之上的余量只能在评测侧看
+  回合就结束了，所以训练侧看到的上限恒等于当前档位（现在就是 8）。门槛之上的余量只能在评测侧看
   （`eval_policy.py --no_dwell_termination`，此时 `max_dwell_run` 不封顶）。
-- `Curriculum/dwell_steps_curriculum/*`（v1.8 课程）：`stage` 档位、`dwell_required_steps` 当前步数、
+- `Curriculum/dwell_steps_curriculum/*`（v1.8 rev 1 才有）：`stage` 档位、`dwell_required_steps` 当前步数、
   `dwell_run_frac_ema` 达标比例、`dwell_stage_episodes` 本档已跑局数、`dwell_promoted` 是否刚升档。
-  判断"该不该升档"看 EMA；判断"策略到底行不行"看固定 8 步的评测。
+  rev 2 起训练不注册这个 term，所以日志里**看不到这组 tag**；再看到它们说明有人又把课程打开了。
 
 ### 10.4 干净评测
 
@@ -845,3 +859,4 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **v1.8-dwell-curriculum** | （本次） | 训练期**驻留课程**：`required_steps_at_goal` 由 8 步固定值改为 3 → 5 → 8 分档（`mdp/curriculums.py:dwell_steps_curriculum`，只在 `Go2WNavigationEnvCfg_PathAwareV1p6` 注册，`_PLAY` 关闭）；升档判据是"当前门槛下最近约 2000 局（`DWELL_EMA_WINDOW_EPISODES`）里有 50 % 触到门槛"（`dwell_run_ema`，按门槛归一化所以跨档可比），不降档、不超 8。新增训练指标 `Metrics/robot_goal/dwell_run_max`（被门槛截断）与 `Curriculum/dwell_steps_curriculum/*`。依据（2026-12-04 实测）：rl_sar 低层从 1.0 m/s 指令刹停仅需 0.12 m、低速跟随近似线性（0.4 → 0.33），而 DreamWaQ 有死区（0.4 → 0.014）——"到点几乎不动"原本靠死区偶然拿到，换成 rl_sar 后必须真学，同等配置下 `goal_dwell_progress` 从第 25 轮起低 2–3 倍、完成率在 0.018 停了 200 轮。低层本身无罪：同一 checkpoint `model_4000` 换 rl_sar 低层 SR 0.805–0.840，换回 DreamWaQ 0.725。`eval_policy.py` 新增 `--goal_dwell_steps`（评测固定打最终 8 步）、`--no_dwell_termination`（读门槛之上的余量）、`--low_level` / `--policy_scale_vx`（单变量换低层）、`--terrain_seed`（同时播种全局 RNG；实测只设 `TerrainGeneratorCfg.seed` 不够，补播后两次同参数仍派发到不同 tile，跨组横比仍要按分档看）。最终成功判据**一个字没改**。单测 70 条通过 |
 | **v1.8-go2w-vx15** | （本次） | Go2W 速度上限 **1.0 → 1.5 m/s** 回滚（`policy_scaling[0]`，`GO2W_MAX_SPEED` 可覆盖）。v1.7-go2w-vx10 的推理（rl_sar 只见过 ±1.0，多给 50% 会超速刹不住）被实测否定：同一 checkpoint 在 1.0 / 1.5 下完成率塌陷完全相同，而限速唯一确凿改变的是**停车位置**——"任意时刻进过 0.5 m 圈"0.650（1.5）→ 0.170（1.0），整体成功率 1.0 下也没有更好（0.805 vs 0.840）。部署要贴点停车，故回滚。单测 70 条通过 |
 | **v1.8-curriculum-fix** | （本次） | 修驻留课程的两个缺陷（第 1000 轮判读触发）。① **步长差一**：`at_goal_navigation` 在 `command_manager.compute` 之前执行、`_reset_idx` 夹在中间，所以回合重置时 `Metrics/robot_goal/dwell_run_max` 比实时的 `steps_at_goal` 慢一步——凑满门槛那一步没被记录，`dwell_run_frac_ema` 的上限被压到 `(bar-1)/bar`。实测第 1000 轮 EMA 只有 0.37 而 `early_termination` 已报 48 %，等效于要求 90 % 达标，第 1 档永远升不上去。改为在 `reset()` 里先取 `max(metric, steps_at_goal)` 再 `_resample`（后者会清零）。② `promote_frac` **0.60 → 0.50**（修正后 EMA 才等于达标比例）；③ 启动时那次全量 `env.reset()` 不再计入 `min_episodes`（`episode_length_buf > 0` 才计）。单测 71 条通过 |
+| **v1.8-curriculum-off** | （本次） | **驻留课程关闭**（`Go2WNavigationEnvCfg_PathAwareV1p6` 不再注册 `dwell_steps_curriculum`，训练直接从部署判据 8 步起步；term 代码与单测保留）。依据：① `model_1000` 在 8 步判据下 SR **0.755**（200 局，`docs/evals/go2w_v1p8_1000_dwell8_90s.md`），训练侧 0.47 是口径差（stairs 占比 0.25 vs 评测 13.5 %、训练开噪声与外推力）；② 第 1100 轮 3 → 5 升档把 `goal_dwell_progress` 收入砍 40 %，成功率 24 步内 0.43 → 0.27、1336 轮 0.07，800 轮后仍在"放弃"均衡（time_out 0.48 / base_contact 0.39 / mean_reward −44），继续训练无望。训练与评测自此同一口径。单测 71 条通过 |

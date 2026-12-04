@@ -1743,26 +1743,38 @@ def test_v18_dwell_curriculum_raises_the_bar_only_after_the_policy_meets_it():
     assert term.required_steps_at_goal == 8
 
 
-def test_v18_dwell_curriculum_is_training_only():
-    """Playback/evaluation must keep the 8-step bar, or every reported success rate shifts."""
+def test_v18_dwell_curriculum_is_off_in_training_and_eval():
+    """Training runs at the deployment bar (8 steps); the curriculum is kept but unregistered.
+
+    Rev 1 of v1.8 raised the bar 3 -> 5 at iteration 1100 of the resumed run. `goal_dwell_progress`
+    pays `bonus / required_steps_at_goal` per new dwell step, so the promotion cut the dwell income
+    by 40 %; successes fell 0.43 -> 0.27 within 24 iterations and to 0.07 by 1336, and the run was
+    still in the give-up equilibrium 800 iterations later (time_out 0.48, base_contact 0.39, mean
+    reward -44). `model_1000`, trained under the 3-step bar, scores SR 0.755 at the real 8-step bar,
+    so the bar was never the obstacle. Training now matches the evaluation criterion exactly.
+    """
     from isaaclab_nav_task.navigation.config.go2w.navigation_env_cfg import (
         Go2WNavigationEnvCfg_PathAwareV1p6,
         Go2WNavigationEnvCfg_PathAwareV1p6_PLAY,
     )
+    from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import GOAL_DWELL_TIME_S
 
     train = Go2WNavigationEnvCfg_PathAwareV1p6()
     play = Go2WNavigationEnvCfg_PathAwareV1p6_PLAY()
 
-    term = train.curriculum.dwell_steps_curriculum
-    assert term is not None, "the Go2W v1.8 training task must register the curriculum"
-    assert tuple(term.params["stages"]) == (3, 5, 8)
-    assert term.params["promote_frac"] == pytest.approx(0.50)
-    assert term.params["command_name"] == "robot_goal"
-
+    assert train.curriculum.dwell_steps_curriculum is None, (
+        "the curriculum is disabled: promoting the bar was measured to collapse the run, and the "
+        "final bar is reachable (SR 0.755) without it"
+    )
     assert play.curriculum.dwell_steps_curriculum is None, (
         "evaluation judges the FINAL bar; enabling the curriculum there would score half-trained "
         "stages against a lowered criterion"
     )
+    # The bar both tasks fall back to when no curriculum runs.
+    assert int(round(GOAL_DWELL_TIME_S / (train.decimation * train.sim.dt))) == 8, (
+        "the default dwell bar must stay the spec's 8 steps (1.5 s at 0.2 s/step)"
+    )
+
 
 
 def test_v18_dwell_streak_includes_the_step_that_completes_it():

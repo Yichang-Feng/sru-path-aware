@@ -10,7 +10,6 @@ import os
 from isaaclab.utils import configclass
 from isaaclab.sensors import patterns
 from isaaclab.managers import SceneEntityCfg
-from isaaclab.managers import CurriculumTermCfg as CurrTerm
 from isaaclab.managers import RewardTermCfg as RewTerm
 
 from isaaclab_nav_task.navigation.navigation_env_cfg import NavigationEnvCfg, RewardsCfg
@@ -622,25 +621,26 @@ class Go2WNavigationEnvCfg_PathAwareV1p6(Go2WNavigationEnvCfg_Paper):
         gen.sub_terrains["pits"].proportion = 0.15
         self.scene.terrain.terrain_generator = gen
 
-        # v1.8 dwell curriculum. The success test is unchanged (inside 0.8 m, body speed < 0.25 m/s,
-        # 8 consecutive steps = 1.5 s, counter reset on exit); only the *training* bar starts lower
-        # and is raised once the policy already meets it. Reason: the DreamWaQ low-level has a
-        # low-command deadband (0.4 m/s commanded -> 0.014 m/s realised) that made "arriving and
-        # nearly standing still" easy to hit by accident, so a random policy earned dwell credit
-        # early and reinforced it. The rl_sar low-level tracks the command linearly, which removed
-        # that accident: on identical weights the 8-step completion rate is ~2-3x lower from
-        # iteration 25 on, and the v1.7 run sat at 0.018 completions for 200+ iterations while the
-        # DreamWaQ run reached 0.21 at the same iteration. Evaluation always measures at the final
-        # bar (`eval_policy.py --goal_dwell_steps`), so the reported numbers stay comparable.
-        self.curriculum.dwell_steps_curriculum = CurrTerm(
-            func=mdp.dwell_steps_curriculum,
-            params={
-                "command_name": "robot_goal",
-                "stages": (3, 5, 8),
-                "promote_frac": 0.50,
-                "min_episodes": 2000,
-            },
-        )
+        # v1.8, rev 2: the dwell curriculum is OFF again. It was added because the rl_sar low-level
+        # tracks a low speed command linearly (0.4 m/s -> 0.33 m/s) instead of DreamWaQ's deadband
+        # (0.4 -> 0.014), so "arrive and nearly stand still" stopped happening by accident and the
+        # v1.7 run sat at 0.018 completions for 200+ iterations. Measurement says the curriculum is
+        # not the fix and is actively harmful:
+        #
+        #  * `model_1000`, trained with the bar at 3 steps, scores **SR 0.755 at the real 8-step
+        #    bar** (`docs/evals/go2w_v1p8_1000_dwell8_90s.md`, 200 episodes). The premise that the
+        #    final bar is out of reach was wrong - the training metric is depressed by the stairs
+        #    share of the training mix (0.25) and by the corruption/pushes that Play turns off.
+        #  * raising the bar is a cliff, not a step. Promotion 3 -> 5 at iteration 1100 dropped
+        #    `goal_dwell_progress` income by 40 % (per step `bonus/bar`), successes fell 0.43 ->
+        #    0.27 within 24 iterations and to 0.07 by 1336, and 800 iterations later the run was
+        #    still in the give-up equilibrium (time_out 0.48, base_contact 0.39, mean reward -44).
+        #
+        # Training now runs at the deployment criterion from the start, which also makes
+        # `Metrics/robot_goal/success_rate` directly comparable with the evaluation. The curriculum
+        # term stays in `mdp/curriculums.py` (unit-tested) for a future run that promotes one step
+        # at a time, where the income drop per promotion is 25 % instead of 40 %.
+        self.curriculum.dwell_steps_curriculum = None
 
 
 @configclass
@@ -666,9 +666,9 @@ class Go2WNavigationEnvCfg_PathAwareV1p6_PLAY(Go2WNavigationEnvCfg_PathAwareV1p6
         self.events.push_robot = None
         self.commands.robot_goal.debug_vis = True
         self.episode_length_s = 60.0
-        # v1.8: playback and evaluation always judge the FINAL dwell bar (8 steps). The curriculum
-        # exists only to make the behaviour discoverable during training; leaving it on here would
-        # let a half-trained stage silently lower the criterion every number is reported against.
+        # Playback and evaluation always judge the FINAL dwell bar (8 steps). Training runs it too
+        # since v1.8 rev 2, but the assignment stays explicit: a future curriculum must not be able
+        # to lower the criterion every reported number is measured against.
         self.curriculum.dwell_steps_curriculum = None
 
 
