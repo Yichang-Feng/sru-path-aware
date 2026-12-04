@@ -193,21 +193,27 @@ def generate_maze(
     return maze
 
 
-def clear_center(maze: np.ndarray, terrain: TerrainData, cell_pixels: int):
-    """Clear the center area for spawning."""
-    cx, cy = maze.shape[0] // 2, maze.shape[1] // 2
+def clear_center(maze: np.ndarray, terrain: TerrainData, cell_pixels: int, half_cells: int = 1):
+    """Clear the center area for spawning.
 
-    for dx in [-1, 0, 1]:
-        for dy in [-1, 0, 1]:
-            if abs(dx) + abs(dy) <= 1:  # Plus shape
+    `half_cells=1` is the historical 3x3-cell (6x6 m) patch. Long staircases occupy most of the
+    15-cell grid, so the v1.6 task uses `half_cells=0` (one cell at the tile centre) and places
+    the staircase away from it.
+    """
+    cx, cy = maze.shape[0] // 2, maze.shape[1] // 2
+    half = max(0, int(half_cells))
+
+    for dx in range(-half, half + 1):
+        for dy in range(-half, half + 1):
+            if abs(dx) + abs(dy) <= half:  # plus shape
                 nx, ny = cx + dx, cy + dy
                 if 0 <= nx < maze.shape[0] and 0 <= ny < maze.shape[1]:
                     maze[nx, ny] = 0
 
-    x_start = (cx - 1) * cell_pixels
-    x_end = (cx + 2) * cell_pixels
-    y_start = (cy - 1) * cell_pixels
-    y_end = (cy + 2) * cell_pixels
+    x_start = (cx - half) * cell_pixels
+    x_end = (cx + half + 1) * cell_pixels
+    y_start = (cy - half) * cell_pixels
+    y_end = (cy + half + 1) * cell_pixels
     terrain.set_ground(x_start, x_end, y_start, y_end)
 
 
@@ -361,20 +367,47 @@ class StairGenerator:
          "stairs": [(0, 0, "n"), (2, 2, "s"), (0, 2, "s"), (2, 0, "n")]},
     ]
 
-    def __init__(self, wall_height: float, vertical_scale: float):
+    def __init__(
+        self,
+        wall_height: float,
+        vertical_scale: float,
+        num_steps: int = STAIRS.NUM_STEPS,
+        cell_pixels: int = STAIRS.SINGLE_CELL_PIXELS,
+        step_height: float = STAIRS.STEP_HEIGHT_METERS,
+        side_walls: bool = False,
+        stair_width_m: float = 0.0,
+        horizontal_scale: float = 0.1,
+    ):
         self.wall_height = wall_height
-        self.platform_height = int(wall_height - 0.5 / vertical_scale)
         self.vertical_scale = vertical_scale
+        self.horizontal_scale = float(horizontal_scale)
+        self.num_steps = int(num_steps)
+        self.cell_pixels = int(cell_pixels)
+        self.step_height = float(step_height)
+        self.side_walls = bool(side_walls)
+        self.stair_width_m = float(stair_width_m)
+        if self.num_steps <= 0 or self.cell_pixels % self.num_steps != 0:
+            raise ValueError(
+                f"stair_cell_pixels ({self.cell_pixels}) must be divisible by "
+                f"stair_num_steps ({self.num_steps})"
+            )
+        self.step_res = self.cell_pixels // self.num_steps
+        # Top of the staircase; the adjacent platform uses the same height. The old
+        # `wall_height - 0.5 / vertical_scale` was 1.0 m, which equals 5 x 0.2 m; deriving it from
+        # the step count keeps the platform aligned when the staircase is lengthened (v1.6).
+        self.platform_height = int(round(self.num_steps * self.step_height / self.vertical_scale))
         self._make_stair_templates()
+        if self.side_walls:
+            self._make_wall_templates()
 
     def _make_stair_templates(self):
         """Create stair templates for each direction."""
-        cell_px = STAIRS.SINGLE_CELL_PIXELS
-        step_res = cell_px // STAIRS.NUM_STEPS
+        cell_px = self.cell_pixels
+        step_res = self.step_res
 
         east = np.zeros((cell_px, cell_px), dtype=np.float32)
-        for i in range(STAIRS.NUM_STEPS):
-            h = STAIRS.STEP_HEIGHT_METERS * (i + 1) / self.vertical_scale
+        for i in range(self.num_steps):
+            h = self.step_height * (i + 1) / self.vertical_scale
             east[i * step_res:(i + 1) * step_res, :] = h
 
         self.templates = {
@@ -383,6 +416,27 @@ class StairGenerator:
             "w": rotate(east, 180),
             "s": rotate(east, 270),
         }
+
+    def _make_wall_templates(self):
+        """Two side walls along the run of each staircase (the deployment stairwell has them)."""
+        cell_px = self.cell_pixels
+        if self.stair_width_m > 0:
+            width_px = max(1, int(round(self.stair_width_m / self.horizontal_scale)))
+            self.wall_thickness = max(1, (cell_px - width_px) // 2)
+        else:
+            self.wall_thickness = max(1, cell_px // 15)
+        thickness = self.wall_thickness
+        east = np.zeros((cell_px, cell_px), dtype=bool)
+        east[:, :thickness] = True
+        east[:, -thickness:] = True
+        self.wall_templates = {
+            "e": east,
+            "n": rotate(east, 90),
+            "w": rotate(east, 180),
+            "s": rotate(east, 270),
+        }
+        # Keep the walls at least as tall as the platform top, so the staircase sits in a well.
+        self.wall_top = max(int(self.wall_height), int(self.platform_height))
 
     def generate(self, rng: np.random.Generator) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Generate a 3x3 stair/platform structure.
@@ -394,8 +448,8 @@ class StairGenerator:
             Tuple of (heights, valid_mask, platform_mask).
         """
         layout = self.LAYOUTS[rng.integers(len(self.LAYOUTS))]
-        size = STAIRS.STAIR_GRID_SIZE * STAIRS.SINGLE_CELL_PIXELS
-        cell_px = STAIRS.SINGLE_CELL_PIXELS
+        cell_px = self.cell_pixels
+        size = STAIRS.STAIR_GRID_SIZE * cell_px
 
         heights = np.zeros((size, size), dtype=np.float32)
         # v1.5: the stair **treads** are walkable, so they must not end up in the obstacle mask
@@ -417,6 +471,22 @@ class StairGenerator:
             ys, ye = gy * cell_px, (gy + 1) * cell_px
             heights[xs:xe, ys:ye] = self.templates[direction]
 
+        if self.side_walls:
+            # Two walls along the lateral edges of each staircase run (deployment stairwell).
+            for gx, gy, direction in layout["stairs"]:
+                xs, xe = gx * cell_px, (gx + 1) * cell_px
+                ys, ye = gy * cell_px, (gy + 1) * cell_px
+                walls = self.wall_templates[direction]
+                block = heights[xs:xe, ys:ye]
+                block[walls] = self.wall_top
+                valid = valid_mask[xs:xe, ys:ye]
+                valid[walls] = False
+                platform = platform_mask[xs:xe, ys:ye]
+                platform[walls] = False
+                heights[xs:xe, ys:ye] = block
+                valid_mask[xs:xe, ys:ye] = valid
+                platform_mask[xs:xe, ys:ye] = platform
+
         return heights, valid_mask, platform_mask
 
 
@@ -424,12 +494,66 @@ class StairGenerator:
 # Main Terrain Generation
 # =============================================================================
 
+
+def _sample_stair_step_height(rng: np.random.Generator, cfg) -> float:
+    """Per-tile stair step height: 80% in [min, 0.20] m, 20% in [0.20, max] m.
+
+    The deployment stairwell measured mostly 0.15-0.20 m steps with a 0.25 m maximum. The defaults
+    (`min == max == 0.2`) reproduce the historical fixed 0.2 m step. When the whole range sits at or
+    below 0.20 m (e.g. the Go2W v1.6 0.15-0.18 m setting) the split is skipped and the tile samples
+    uniformly from [min, max], because the "steep" band would otherwise be an empty interval.
+    """
+    lo = float(cfg.stair_step_height_min)
+    hi = float(cfg.stair_step_height_max)
+    if hi <= lo:
+        return lo
+    if hi <= 0.20 or rng.random() < 0.8:
+        return float(rng.uniform(lo, min(0.20, hi)))
+    return float(rng.uniform(0.20, hi))
+
 def _get_rng(cfg: "hf_terrains_maze_cfg.HfMazeTerrainCfg") -> np.random.Generator:
     """Get RNG from config or create a new one."""
     if cfg.rng is not None:
         return cfg.rng
     # Fallback: create unseeded RNG (non-reproducible)
     return np.random.default_rng()
+
+
+def _add_doors(
+    rng: np.random.Generator,
+    terrain: TerrainData,
+    cfg,
+    wall_height: int,
+    cell_pixels: int,
+) -> np.ndarray:
+    """One full-width wall with one narrow door opening through the tile centre.
+
+    Returns the two door-centerline node positions (x, y, 0, 0) in height-map cells; the PRM
+    inserts and pairs them so the opening is reachable.
+    """
+    rows, cols = terrain.heights.shape
+    h_scale = cfg.horizontal_scale
+    thickness = max(1, int(round(cfg.door_wall_thickness_m / h_scale)))
+    door_px = max(3, int(round(cfg.door_width_m / h_scale)))
+
+    x0 = rows // 2 - thickness // 2
+    x1 = x0 + thickness
+    y0 = cols // 2 - door_px // 2
+    y1 = y0 + door_px
+
+    # Wall across the full tile, then punch the opening back to ground.
+    terrain.heights[x0:x1, :] = wall_height
+    terrain.valid_mask[x0:x1, :] = False
+    terrain.heights[x0:x1, y0:y1] = HEIGHTS.GROUND
+    terrain.valid_mask[x0:x1, y0:y1] = True
+
+    # Centerline nodes 0.5 m clear of each wall face (outside the PRM's 0.4 m padding).
+    off = int(round(thickness / 2 + 0.5 / h_scale))
+    xc = (x0 + x1) // 2
+    yc = (y0 + y1) // 2
+    return np.array(
+        [[xc - off, yc, 0.0, 0.0], [xc + off, yc, 0.0, 0.0]], dtype=np.float32
+    )
 
 
 @height_field_to_mesh
@@ -452,32 +576,45 @@ def maze_terrain(difficulty: float, cfg: "hf_terrains_maze_cfg.HfMazeTerrainCfg"
     terrain_h = int(cfg.size[1] / cfg.horizontal_scale)
 
     terrain = TerrainData.create(terrain_w, terrain_h)
-    stair_gen = StairGenerator(wall_height, cfg.vertical_scale)
+    stair_gen = StairGenerator(
+        wall_height,
+        cfg.vertical_scale,
+        cfg.stair_num_steps,
+        cfg.stair_cell_pixels,
+        _sample_stair_step_height(rng, cfg),
+        cfg.stair_side_walls,
+        cfg.stair_width_m,
+        cfg.horizontal_scale,
+    )
 
-    # Generate base pattern
-    if cfg.non_maze_terrain:
-        maze = np.zeros(cfg.grid_size, dtype=np.uint8)
-        obstacle_prob = difficulty * OBSTACLES.NON_MAZE_DENSITY
-        maze[rng.random(cfg.grid_size) < obstacle_prob] = 1
+    door_points = None
+    if getattr(cfg, "doors", False):
+        door_points = _add_doors(rng, terrain, cfg, wall_height, cell_pixels)
     else:
-        maze = generate_maze(rng, cfg.grid_size[0], cfg.grid_size[1], 1 - difficulty)
+        # Generate base pattern
+        if cfg.non_maze_terrain:
+            maze = np.zeros(cfg.grid_size, dtype=np.uint8)
+            obstacle_prob = difficulty * OBSTACLES.NON_MAZE_DENSITY
+            maze[rng.random(cfg.grid_size) < obstacle_prob] = 1
+        else:
+            maze = generate_maze(rng, cfg.grid_size[0], cfg.grid_size[1], 1 - difficulty)
 
-    clear_center(maze, terrain, cell_pixels)
+        clear_center(maze, terrain, cell_pixels, cfg.center_clear_half_cells)
 
-    # Generate terrain features based on type
-    if cfg.dynamic_obstacles:
-        _add_pits(rng, terrain, cfg, difficulty, wall_height, cell_pixels)
-    elif cfg.stairs:
-        _add_stairs(rng, terrain, cfg, difficulty, wall_height, cell_pixels, stair_gen)
-    else:
-        _add_walls(rng, maze, terrain, cfg, wall_height, cell_pixels)
+        # Generate terrain features based on type
+        if cfg.dynamic_obstacles:
+            _add_pits(rng, terrain, cfg, difficulty, wall_height, cell_pixels)
+        elif cfg.stairs:
+            _add_stairs(rng, terrain, cfg, difficulty, wall_height, cell_pixels, stair_gen)
+        else:
+            _add_walls(rng, maze, terrain, cfg, wall_height, cell_pixels)
 
-    clear_center(maze, terrain, cell_pixels)
+        clear_center(maze, terrain, cell_pixels, cfg.center_clear_half_cells)
 
     # v1.5-F: goal regions that force a behaviour to reach. Today that is the stair platform (the
-    # path has to climb). A walled pocket with a 1 m doorway was designed and dropped: see
-    # `docs/specs/v1p5_obstacle_plan.md` section 0.5 - the PRM cannot thread an opening narrower
-    # than ~1.4 m, so those goals would be unreachable rather than hard.
+    # path has to climb). v1.6 adds the narrow-door tile; its goal/spawn are sampled on opposite
+    # sides by chance, and the PRM's stored door-centerline nodes make the 1.0-1.1 m opening
+    # reachable (pure random sampling cannot thread it: docs/specs/v1p5_obstacle_plan.md section 0.5).
     focus_mask = terrain.platform_mask.copy()
 
     # v1.5: snapshot the generator's own obstacle mask *before* any height-transition or safety
@@ -511,6 +648,11 @@ def maze_terrain(difficulty: float, cfg: "hf_terrains_maze_cfg.HfMazeTerrainCfg"
         cfg.height_field_spawn_mask = torch.from_numpy(spawn_mask.copy()).unsqueeze(0)
         cfg.height_field_obstacle_mask = torch.from_numpy(obstacle_mask).unsqueeze(0)
         cfg.height_field_focus_mask = torch.from_numpy(focus_mask).unsqueeze(0)
+        if door_points is None:
+            door_points = np.full((2, 4), -1.0, dtype=np.float32)
+        cfg.height_field_door_points = torch.from_numpy(
+            np.asarray(door_points, dtype=np.float32)
+        ).unsqueeze(0)
 
     return terrain.heights
 
@@ -560,20 +702,26 @@ def _add_stairs(
 ):
     """Add stair/platform structures to terrain."""
     grid_w, grid_h = cfg.grid_size
-    grid_middle = grid_w // 2
-    excluded = set(range(grid_middle - 1, grid_middle + 1))
+    half = max(0, int(cfg.center_clear_half_cells))
+    cx, cy = grid_w // 2, grid_h // 2
+    center_x = set(range(cx - half, cx + half + 1))
+    center_y = set(range(cy - half, cy + half + 1))
 
-    # Compute stair placement locations (avoid center and edges)
-    # Stairs are 3x3, so max position is grid_size - 4 to fit with margin
-    stair_margin = 1
-    max_x = grid_w - STAIRS.STAIR_GRID_SIZE - stair_margin
-    max_y = grid_h - STAIRS.STAIR_GRID_SIZE - stair_margin
-    num_locations = 6
-    x_locs = set(np.round(np.linspace(stair_margin, max_x, num_locations)).astype(int)) - excluded
-    y_locs = set(np.round(np.linspace(stair_margin, max_y, num_locations)).astype(int)) - excluded
+    # A staircase structure is `STAIR_GRID_SIZE` cells of `stair_gen.cell_pixels`; when that is
+    # longer than one maze cell it spans several maze cells. Only place it where it does not cover
+    # the flat spawn patch cleared at the tile centre.
+    stair_size = STAIRS.STAIR_GRID_SIZE * stair_gen.cell_pixels
+    span = int(np.ceil(stair_size / cell_pixels))
+    max_x = grid_w - span
+    max_y = grid_h - span
+    x_locs = {a for a in range(0, max_x + 1) if not (set(range(a, a + span)) & center_x)}
+    y_locs = {a for a in range(0, max_y + 1) if not (set(range(a, a + span)) & center_y)}
+    if not x_locs:
+        x_locs = {0}
+    if not y_locs:
+        y_locs = {0}
 
     processed = set()
-    stair_size = STAIRS.STAIR_GRID_SIZE * STAIRS.SINGLE_CELL_PIXELS
     stair_prob = difficulty * OBSTACLES.STAIRS_PLACEMENT_PROB
     obstacle_prob = difficulty * OBSTACLES.STAIRS_OBSTACLE_DENSITY
 
@@ -596,9 +744,9 @@ def _add_stairs(
                 terrain.valid_mask[xs:xe, ys:ye] = valid[:sx, :sy]
                 terrain.platform_mask[xs:xe, ys:ye] = platform[:sx, :sy]
 
-                # Mark 3x3 area as processed
-                for dx in range(3):
-                    for dy in range(3):
+                # Mark the whole structure area as processed (it may span several maze cells).
+                for dx in range(span):
+                    for dy in range(span):
                         processed.add((x + dx, y + dy))
 
             elif rng.random() < obstacle_prob:

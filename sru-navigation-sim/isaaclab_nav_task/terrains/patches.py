@@ -43,6 +43,7 @@ _height_field_storage = {
     "height_field_spawn_mask": None,
     "height_field_obstacle_mask": None,
     "height_field_focus_mask": None,
+    "height_field_door_points": None,
 }
 
 
@@ -255,6 +256,7 @@ def _patch_terrain_generator():
         "height_field_spawn_mask",
         "height_field_obstacle_mask",
         "height_field_focus_mask",
+        "height_field_door_points",
     ]
 
     def _patched_init(self, cfg, device: str = "cpu"):
@@ -414,6 +416,7 @@ def _patch_terrain_importer():
         "height_field_spawn_mask",
         "height_field_obstacle_mask",
         "height_field_focus_mask",
+        "height_field_door_points",
     ]
 
     def _patched_importer_init(self, cfg):

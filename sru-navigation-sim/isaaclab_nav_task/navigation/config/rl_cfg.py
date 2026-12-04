@@ -60,10 +60,22 @@ class RslRlPpoActorCriticCfg:
     """Flattened length of the path observation the network splits off, in floats.
 
     Must match `num_waypoints * 4` for the path terms actually configured (global path 15 * 4 = 60;
-    adding the local path term makes it 30 waypoints = 120). The network assumes the path block sits
-    immediately before the image block - adding path terms without bumping this silently moves them
-    into the proprioceptive block instead.
+    adding the local path term makes it 20 waypoints = 80 in the v1.6 2 m / 5 point layout). The
+    network assumes the path block sits immediately before the image block - adding path terms
+    without bumping this silently moves them into the proprioceptive block instead.
     """
+
+    near_far_attention: bool = False
+    """Use the v1.6 image cross-attention split: half the heads take the goal query, half take one
+    query per local path point. Requires `local_path_points > 0` and enough `path_length`."""
+
+    local_path_points: int = 0
+    """Number of trailing path waypoints that belong to the local path (and feed the near queries).
+    The v1.6 B2W layout is 5; Go2W / legacy keep 0 and the single-query attention."""
+
+    local_path_horizon_m: float = 2.0
+    """Lookahead of the local path term; used only for the fixed forward anchor that path dropout
+    substitutes when it removes the path. Must match `path_aware.LOCAL_PATH_HORIZON_M`."""
 
     # Action noise bounds, applied by ActorCriticSRU.update_distribution.
     # Left unbounded, log_std is pushed up by the entropy bonus with no restoring force: the B2W
@@ -103,6 +115,13 @@ class RslRlPpoAlgorithmCfg:
 
     value_clip_param: float = 0.2
     """The value clipping parameter. Default is 0.2."""
+
+    path_dropout_prob: float = 0.0
+    """Per-episode probability of masking the path observation (v1.6 pressure experiment).
+
+    Implemented by masking the stored policy observation before the actor sees it, so PPO's
+    recomputation uses the same input with no extra bookkeeping. 0 disables it; the v1.6 B2W run
+    uses 0.2 and the Go2W path-aware runners override it back to 0."""
 
     entropy_coef: float = MISSING
     """The coefficient for the entropy loss."""
@@ -146,6 +165,20 @@ class RslRlPpoAlgorithmCfg:
 
     log_std_max_final: float = -1.0
     """`log_std_max` from `log_std_anneal_end` on."""
+
+    log_std_tail_start: int = 0
+    """Iteration at which the optional second anneal starts (0 = no tail).
+
+    Used by the v1.6 4000→6000 resume: the main schedule holds `log_std_max_final` from
+    `log_std_anneal_end`, then this tail lowers the ceiling further so the policy spends the last
+    part of the run in a lower-noise regime without re-deriving the 0→3600 schedule.
+    """
+
+    log_std_tail_end: int = 0
+    """Iteration at which the tail reaches `log_std_tail_max` and stays there."""
+
+    log_std_tail_max: float = 0.0
+    """`log_std_max` at the end of the tail; e.g. `ln(0.25) = -1.3863` for sigma 0.25."""
 
     num_learning_epochs: int = MISSING
     """The number of learning epochs per update."""

@@ -494,22 +494,41 @@ class MultiPath:
         self._last_advance = advance
         return d_glob, progress
 
-    def get_path_local(self, horizon_m: float = LOCAL_HORIZON_M, num_points: Optional[int] = None) -> torch.Tensor:
+    def get_path_local(
+        self,
+        horizon_m: float = LOCAL_HORIZON_M,
+        num_points: Optional[int] = None,
+        include_start: bool = True,
+        raw_log_distance: bool = False,
+    ) -> torch.Tensor:
         """`(num_envs, num_points, 4)` body-frame path from the tracker forward `horizon_m` metres.
 
         Unlike the global 15-point path (which spans the whole route and therefore thins out to 2-3 m
         spacing on a 40 m path), this always covers the next few metres, so the policy sees the actual
-        geometry it is about to drive. Encoded exactly like the global path: unit direction (xyz) plus
-        log distance normalised by the largest distance in the row.
+        geometry it is about to drive. Encoded like the global path: unit direction (xyz) plus a log
+        distance.
+
+        `include_start=False` samples `(i+1) * horizon_m / num_points` instead of including the point
+        on the robot, whose direction is degenerate (`[-0.05, 0.03, 0.998]` on a straight path). The
+        last sample stays at `horizon_m` in both modes, which `heading_progress_to_path` relies on.
+
+        `raw_log_distance=True` returns `log(1 + d)` instead of dividing it by the largest log
+        distance in the row. The query token shares `info_proj` with the goal command, whose distance
+        slot is raw `log(1 + d)` (`goal_commands.py::_update_command`); the normalised value would be
+        a different scale in the same slot.
         """
         num_points = num_points or self.size_path
         if self._last_inv_pos is None:
             return torch.zeros((self.num_envs, num_points, 4), dtype=torch.float32, device=self.device)
 
         dense_b = transform_points(self.paths_dense_w, self._last_inv_pos, self._last_inv_rot)  # (B, M, 3)
-        targets = self.s_track.unsqueeze(1) + torch.linspace(
-            0.0, horizon_m, num_points, device=self.device
-        ).unsqueeze(0)
+        if include_start:
+            fraction = torch.linspace(0.0, 1.0, num_points, device=self.device)
+        else:
+            fraction = (
+                torch.arange(1, num_points + 1, device=self.device, dtype=torch.float32) / num_points
+            )
+        targets = self.s_track.unsqueeze(1) + (fraction * horizon_m).unsqueeze(0)
         idx = torch.searchsorted(self.cum_dense.contiguous(), targets.contiguous()).clamp(1, self.num_dense - 1)
         i1 = idx
         i0 = idx - 1
@@ -522,8 +541,12 @@ class MultiPath:
 
         distance = torch.norm(local_b, dim=-1, keepdim=True) + 1e-9
         log_distance = torch.log(distance + 1.0)
-        max_log = torch.clamp(log_distance.max(dim=1, keepdim=True)[0], min=1e-9)
-        return torch.cat([local_b / distance, log_distance / max_log], dim=-1)
+        if raw_log_distance:
+            distance_feature = log_distance
+        else:
+            max_log = torch.clamp(log_distance.max(dim=1, keepdim=True)[0], min=1e-9)
+            distance_feature = log_distance / max_log
+        return torch.cat([local_b / distance, distance_feature], dim=-1)
 
     def _legacy_path_metrics(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Original percent-of-path progress (kept verbatim for the Go2W task)."""

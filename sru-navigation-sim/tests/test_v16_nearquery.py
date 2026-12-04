@@ -1,0 +1,251 @@
+"""v1.6 near-query acceptance tests.
+
+Covers the parts that do not need an Isaac app:
+- the 2 m / 5 point local path sampling;
+- the observation layout contract (80-float path block, 2 m term, no start point, raw log);
+- the exact near/far surgery identity and the near-pool mean initialisation;
+- the actor forward, path-dropout masking and the legacy single-query path.
+"""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+
+from isaaclab_nav_task.navigation.mdp.navigation.path_generator import MultiPath
+
+
+# ---------------------------------------------------------------------------
+# Local path sampling
+# ---------------------------------------------------------------------------
+
+
+def make_straight_multi_path() -> MultiPath:
+    """A 10 m straight path along +x with the robot at the origin, in one env."""
+    mp = MultiPath.__new__(MultiPath)
+    mp.num_envs = 1
+    mp.device = torch.device("cpu")
+    mp.size_path = 15
+    mp.num_dense = 101
+    x = torch.linspace(0.0, 10.0, mp.num_dense)
+    zeros = torch.zeros_like(x)
+    mp.paths_dense_w = torch.stack([x, zeros, zeros], dim=-1).unsqueeze(0)
+    mp.cum_dense = x.unsqueeze(0)
+    mp.s_track = torch.zeros(1)
+    mp._last_inv_pos = torch.zeros(1, 3)
+    mp._last_inv_rot = torch.tensor([[1.0, 0.0, 0.0, 0.0]])  # w, x, y, z
+    return mp
+
+
+def test_v16_local_path_samples_0p4_to_2m_without_the_robot():
+    mp = make_straight_multi_path()
+    local = mp.get_path_local(horizon_m=2.0, num_points=5, include_start=False, raw_log_distance=True)
+
+    assert local.shape == (1, 5, 4)
+    distances = local[0, :, 3].exp() - 1.0
+    assert torch.allclose(distances, torch.tensor([0.4, 0.8, 1.2, 1.6, 2.0]), atol=1e-5)
+    # Straight ahead in the body frame, and the raw log distance is not row-normalised.
+    assert torch.allclose(local[0, :, 0], torch.ones(5))
+    assert torch.allclose(local[0, :, 1:3], torch.zeros(5, 2))
+    # The last sample stays at the horizon, which the heading reward relies on.
+    assert local[0, -1, 3].item() == pytest.approx(math.log(3.0), rel=1e-5)
+
+
+def test_v16_local_path_old_sampling_is_unchanged():
+    mp = make_straight_multi_path()
+    local = mp.get_path_local(horizon_m=2.0)  # old defaults: 15 points, includes the robot
+
+    assert local.shape == (1, 15, 4)
+    assert local[0, 0, 3].item() == pytest.approx(0.0, abs=1e-6)
+    assert local[0, -1, 3].item() == pytest.approx(1.0, rel=1e-5)  # normalised: max log is 1.0
+
+
+def test_v16_local_path_is_zero_without_a_robot_pose():
+    mp = make_straight_multi_path()
+    mp._last_inv_pos = None
+    local = mp.get_path_local(horizon_m=2.0, num_points=5, include_start=False, raw_log_distance=True)
+    assert local.shape == (1, 5, 4)
+    assert torch.count_nonzero(local) == 0
+
+
+# ---------------------------------------------------------------------------
+# Observation / config contract
+# ---------------------------------------------------------------------------
+
+
+def test_v16_b2w_observation_term_is_2m5_points():
+    from isaaclab_nav_task.navigation.config.b2w.agents.rsl_rl_cfg import B2WNavMDPORunnerCfg
+    from isaaclab_nav_task.navigation.config.b2w.navigation_env_cfg import B2WNavigationEnvCfg
+
+    env_cfg = B2WNavigationEnvCfg()
+    for group in (env_cfg.observations.policy, env_cfg.observations.critic):
+        names = list(group.__dict__)
+        assert names.index("distance_to_path") == names.index("target_path") - 1
+        assert names.index("target_path_local") == names.index("target_path") + 1
+        term = group.__dict__["target_path_local"]
+        assert term.params["horizon_m"] == pytest.approx(2.0)
+        assert term.params["num_points"] == 5
+        assert term.params["include_start"] is False
+        assert term.params["raw_log_distance"] is True
+        assert term.noise.translation == pytest.approx(0.15)
+
+    agent_cfg = B2WNavMDPORunnerCfg()
+    assert agent_cfg.policy.path_length == 80
+    assert agent_cfg.policy.near_far_attention is True
+    assert agent_cfg.policy.local_path_points == 5
+    assert agent_cfg.algorithm.path_dropout_prob == pytest.approx(0.2)
+
+
+# ---------------------------------------------------------------------------
+# Near/far attention surgery
+# ---------------------------------------------------------------------------
+
+
+def _split_into_far_near(old, new) -> None:
+    wq, wk, wv = old.cross_attn.in_proj_weight.chunk(3)
+    bq, bk, bv = old.cross_attn.in_proj_bias.chunk(3)
+    with torch.no_grad():
+        for group, sl in ((new.far_attn, slice(0, 32)), (new.near_attn, slice(32, 64))):
+            group.q_proj.weight.copy_(wq[sl])
+            group.q_proj.bias.copy_(bq[sl])
+            group.k_proj.weight.copy_(wk[sl])
+            group.k_proj.bias.copy_(bk[sl])
+            group.v_proj.weight.copy_(wv[sl])
+            group.v_proj.bias.copy_(bv[sl])
+        new.far_attn.out_proj.weight.copy_(old.cross_attn.out_proj.weight[:, :32])
+        new.far_attn.out_proj.bias.copy_(old.cross_attn.out_proj.bias)
+        new.near_attn.out_proj.weight.copy_(old.cross_attn.out_proj.weight[:, 32:])
+        new.near_attn.out_proj.bias.zero_()
+
+
+def test_v16_near_far_split_is_exact_when_both_queries_agree():
+    from rsl_rl.networks.sru_memory.attention import (
+        CrossAttentionFuseModule,
+        NearFarCrossAttentionFuseModule,
+    )
+
+    torch.manual_seed(0)
+    old = CrossAttentionFuseModule(64, 17, 4, (1, 5, 8)).eval()
+    new = NearFarCrossAttentionFuseModule(64, 17, 4, (1, 5, 8), near_num_tokens=5).eval()
+    new.load_state_dict(
+        {k: v for k, v in old.state_dict().items() if not k.startswith("cross_attn")}, strict=False
+    )
+    _split_into_far_near(old, new)
+
+    img = torch.randn(3, 64, 5, 8)
+    info = torch.randn(3, 17)
+    with torch.inference_mode():
+        expected = old(img, info)
+        actual = new(img, info, info.unsqueeze(1).expand(-1, 5, -1))
+    assert torch.allclose(actual, expected, atol=1e-6)
+
+
+def test_v16_near_pool_starts_as_a_mean():
+    from rsl_rl.networks.sru_memory.attention import NearFarCrossAttentionFuseModule
+
+    module = NearFarCrossAttentionFuseModule(64, 17, 4, (1, 5, 8), near_num_tokens=5)
+    weight = module.near_pool.weight.detach()
+    assert weight.shape == (32, 160)
+    for token in range(5):
+        block = weight[:, token * 32 : (token + 1) * 32]
+        assert torch.allclose(block, torch.eye(32) / 5)
+    assert torch.count_nonzero(module.near_pool.bias) == 0
+
+
+# ---------------------------------------------------------------------------
+# Actor, path dropout, legacy path
+# ---------------------------------------------------------------------------
+
+
+def make_actor(near_far: bool = True):
+    from rsl_rl.modules.actor_critic_sru import ActorCriticSRU
+
+    return ActorCriticSRU(
+        num_actor_obs=2657,
+        num_critic_obs=5794,
+        num_actions=3,
+        actor_hidden_dims=[64, 32],
+        critic_hidden_dims=[64, 32],
+        activation="elu",
+        dropout=0.2,
+        rnn_hidden_size=32,
+        rnn_num_layers=1,
+        image_input_dims=(64, 5, 8),
+        height_input_dims=(64, 7, 7),
+        path_length=80,
+        path_input_dim=4,
+        near_far_attention=near_far,
+        local_path_points=5 if near_far else 0,
+        log_std_min=-2.5,
+        log_std_max=0.1,
+    )
+
+
+def test_v16_actor_forward_and_batch_shapes():
+    actor = make_actor().eval()
+    obs = torch.randn(4, 2657)
+    critic_obs = torch.randn(4, 5794)
+    with torch.inference_mode():
+        assert actor.act_inference(obs).shape == (4, 3)
+        assert actor.evaluate(critic_obs).shape == (4, 1)
+
+    # Batch mode reshapes path observations to (-1, path_length); the near tokens must survive it.
+    actor.train()
+    seq_len, batch = 3, 2
+    batch_obs = torch.randn(seq_len, batch, 2657)
+    batch_critic_obs = torch.randn(seq_len, batch, 5794)
+    masks = torch.ones(seq_len, batch, dtype=torch.bool)
+    hidden = (torch.zeros(1, batch, 32), torch.zeros(1, batch, 32))
+    with torch.no_grad():
+        out = actor.process_actor_input(batch_obs, masks, hidden)
+    assert out.shape == (seq_len, batch, 32 + 32)  # RNN hidden + path embedding
+
+
+def test_v16_path_dropout_mask_semantics():
+    actor = make_actor().eval()
+    obs = torch.randn(4, 2657)
+    mask = torch.tensor([[1.0], [0.0], [1.0], [0.0]])
+    masked = actor.apply_path_dropout(obs, mask)
+
+    dropped = masked[[0, 2]]
+    kept = masked[[1, 3]]
+    # proprio [0:17], global path [17:77], local path [77:97], image [97:]
+    assert torch.count_nonzero(dropped[:, 17:77]) == 0
+    assert torch.allclose(kept[:, 17:97], obs[[1, 3], 17:97])
+    # The local block is the forward anchor, not zeros: direction (1,0,0) + log(1+d).
+    anchor = dropped[0, 77:97].reshape(5, 4)
+    assert torch.allclose(anchor[:, 0], torch.ones(5))
+    assert torch.allclose(anchor[:, 1:3], torch.zeros(5, 2))
+    assert torch.allclose(anchor[:, 3].exp() - 1.0, torch.tensor([0.4, 0.8, 1.2, 1.6, 2.0]), atol=1e-5)
+    # distance_to_path (12) is zeroed, the goal command (13:17) is kept.
+    assert torch.count_nonzero(dropped[:, 12]) == 0
+    assert torch.allclose(dropped[:, 13:17], obs[[0, 2], 13:17])
+
+
+def test_v16_ppo_sets_and_resamples_the_mask():
+    from rsl_rl.algorithms.ppo import PPO
+
+    actor = make_actor().eval()
+    algo = PPO(actor, path_dropout_prob=1.0, device="cpu")
+    obs = torch.randn(3, 2657)
+    masked = algo._apply_path_dropout(obs)
+    assert torch.count_nonzero(masked[:, 17:77]) == 0
+    assert (algo._path_dropout_mask == 1).all()
+
+    algo._path_dropout_mask = torch.zeros(3, 1)
+    algo._resample_path_dropout(torch.ones(3, 1))
+    assert (algo._path_dropout_mask == 1).all()
+
+    # p = 0 is a no-op (the Go2W / legacy path).
+    algo.zero = PPO(actor, path_dropout_prob=0.0, device="cpu")
+    assert torch.equal(algo.zero._apply_path_dropout(obs), obs)
+
+
+def test_v16_legacy_single_query_actor_still_runs_with_the_80_float_path():
+    actor = make_actor(near_far=False).eval()
+    obs = torch.randn(3, 2657)
+    with torch.inference_mode():
+        assert actor.act_inference(obs).shape == (3, 3)
+    assert not hasattr(actor.attn_image_net, "far_attn")

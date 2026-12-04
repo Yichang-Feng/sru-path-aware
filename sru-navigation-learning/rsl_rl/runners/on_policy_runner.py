@@ -428,17 +428,37 @@ class OnPolicyRunner:
             self.writer.save_model(path, self.current_learning_iteration)
 
     def load(self, path, load_optimizer=True):
-        """Load a model checkpoint."""
+        """Load a model checkpoint.
+
+        The model weights are loaded strictly: an architecture change requires a surgery script
+        (`scripts/surgery_v1p6.py`) that produces a matching state dict, and silently ignoring a
+        shape mismatch would train a half-random network. The optimizer state is different - a
+        surgery renames/splits attention parameters, so its Adam state is incompatible; that is
+        expected and we continue with a fresh optimizer instead of failing the run.
+        """
         loaded_dict = torch.load(path, weights_only=True)
+        optimizer_state = loaded_dict.get("optimizer_state_dict")
         if self.is_mdpo:
             self.alg.actor_critic_1.load_state_dict(loaded_dict["model_state_dict"], strict=True)
             self.alg.actor_critic_2.load_state_dict(loaded_dict["model_state_dict"], strict=True)
-            if load_optimizer:
-                self.alg.optimizer_1.load_state_dict(loaded_dict["optimizer_state_dict"])
+            if load_optimizer and optimizer_state is not None:
+                try:
+                    self.alg.optimizer_1.load_state_dict(optimizer_state)
+                except (ValueError, KeyError, RuntimeError) as exc:
+                    print(
+                        f"[OnPolicyRunner] Optimizer state is incompatible with the current parameter "
+                        f"layout ({exc}); continuing with a fresh optimizer."
+                    )
         else:
             self.alg.actor_critic.load_state_dict(loaded_dict["model_state_dict"], strict=True)
-            if load_optimizer:
-                self.alg.optimizer.load_state_dict(loaded_dict["optimizer_state_dict"])
+            if load_optimizer and optimizer_state is not None:
+                try:
+                    self.alg.optimizer.load_state_dict(optimizer_state)
+                except (ValueError, KeyError, RuntimeError) as exc:
+                    print(
+                        f"[OnPolicyRunner] Optimizer state is incompatible with the current parameter "
+                        f"layout ({exc}); continuing with a fresh optimizer."
+                    )
         if self.empirical_normalization:
             self.obs_normalizer.load_state_dict(loaded_dict["obs_norm_state_dict"])
             self.critic_obs_normalizer.load_state_dict(loaded_dict["critic_obs_norm_state_dict"])

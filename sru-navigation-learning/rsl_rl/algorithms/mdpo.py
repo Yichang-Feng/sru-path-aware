@@ -118,11 +118,20 @@ class MDPO:
         log_std_max_initial: float = 0.1,
         log_std_max_mid: float = -0.6,
         log_std_max_final: float = -1.0,
+        log_std_tail_start: int = 0,
+        log_std_tail_end: int = 0,
+        log_std_tail_max: float = 0.0,
+        path_dropout_prob: float = 0.0,
         device: str = "cpu",
         use_muon: bool = True,
         **kwargs,
     ):
         self.device = device
+
+        # v1.6 path dropout: one mask for the full environment batch, applied to the observation
+        # before it is split between the two policies, so both DML actors see the same masked input.
+        self.path_dropout_prob = path_dropout_prob
+        self._path_dropout_mask = None
 
         # Learning rate configuration
         self.schedule = schedule
@@ -192,6 +201,9 @@ class MDPO:
         self.log_std_max_initial = float(log_std_max_initial)
         self.log_std_max_mid = float(log_std_max_mid)
         self.log_std_max_final = float(log_std_max_final)
+        self.log_std_tail_start = int(log_std_tail_start)
+        self.log_std_tail_end = int(log_std_tail_end)
+        self.log_std_tail_max = float(log_std_tail_max)
         self.current_log_std_max = float(getattr(actor_critic_1, "log_std_max", log_std_max_initial))
 
     def _create_optimizer(
@@ -297,6 +309,7 @@ class MDPO:
         Splits observations between the two policies and combines their actions.
         """
         # Split observations
+        obs = self._apply_path_dropout(obs)
         obs_1, obs_2 = obs[self.indices_1], obs[self.indices_2]
         critic_obs_1, critic_obs_2 = critic_obs[self.indices_1], critic_obs[self.indices_2]
 
@@ -362,6 +375,27 @@ class MDPO:
         self.transition_2.clear()
         self.actor_critic_1.reset(dones_1)
         self.actor_critic_2.reset(dones_2)
+        self._resample_path_dropout(dones)
+
+    def _apply_path_dropout(self, obs: torch.Tensor) -> torch.Tensor:
+        """Mask the path block of the shared observation before splitting it between the policies."""
+        if self.path_dropout_prob <= 0.0:
+            return obs
+        if self._path_dropout_mask is None or self._path_dropout_mask.shape[0] != obs.shape[0]:
+            self._path_dropout_mask = (
+                torch.rand(obs.shape[0], 1, device=obs.device) < self.path_dropout_prob
+            ).to(obs.dtype)
+        return self.actor_critic_1.apply_path_dropout(obs, self._path_dropout_mask)
+
+    def _resample_path_dropout(self, dones: torch.Tensor) -> None:
+        """Resample the dropout mask for environments that just started a new episode."""
+        if self.path_dropout_prob <= 0.0 or self._path_dropout_mask is None:
+            return
+        done = dones.reshape(-1, 1) > 0
+        fresh = (torch.rand_like(self._path_dropout_mask) < self.path_dropout_prob).to(
+            self._path_dropout_mask.dtype
+        )
+        self._path_dropout_mask = torch.where(done, fresh, self._path_dropout_mask)
 
     def compute_returns(self, last_critic_obs: torch.Tensor):
         """Compute GAE-lambda returns for each storage."""
@@ -468,22 +502,39 @@ class MDPO:
         `log_std_max_mid` at `log_std_anneal_mid`, and on to `log_std_max_final` at
         `log_std_anneal_end`. Because the parameter is clamped rather than projected, lowering the
         ceiling forces the optimiser to keep pulling `log_std` down instead of parking it on a wall.
+
+        An optional tail (`log_std_tail_start`, disabled when 0) starts after the main schedule has
+        reached `log_std_max_final`, then cosine-ramps to `log_std_tail_max` at
+        `log_std_tail_end`. v1.6 uses it on the 4000→6000 resume to lower the ceiling to
+        `ln(0.25)` by iteration 5500 without re-deriving the 0→3600 schedule.
         """
         if self.log_std_schedule == "fixed":
             return
 
         start, mid, end = self.log_std_anneal_start, self.log_std_anneal_mid, self.log_std_anneal_end
         v0, v1, v2 = self.log_std_max_initial, self.log_std_max_mid, self.log_std_max_final
-        if iteration <= start:
-            value = v0
-        elif iteration <= mid:
-            p = (iteration - start) / max(mid - start, 1)
-            value = v0 + (v1 - v0) * 0.5 * (1.0 - math.cos(math.pi * p))
-        elif iteration <= end:
-            p = (iteration - mid) / max(end - mid, 1)
-            value = v1 + (v2 - v1) * 0.5 * (1.0 - math.cos(math.pi * p))
-        else:
-            value = v2
+
+        def main_value(it: int) -> float:
+            if it <= start:
+                return v0
+            if it <= mid:
+                p = (it - start) / max(mid - start, 1)
+                return v0 + (v1 - v0) * 0.5 * (1.0 - math.cos(math.pi * p))
+            if it <= end:
+                p = (it - mid) / max(end - mid, 1)
+                return v1 + (v2 - v1) * 0.5 * (1.0 - math.cos(math.pi * p))
+            return v2
+
+        value = main_value(iteration)
+        tail_start = int(getattr(self, "log_std_tail_start", 0) or 0)
+        if tail_start > 0 and iteration > tail_start:
+            tail_end = max(int(getattr(self, "log_std_tail_end", 0) or 0), tail_start + 1)
+            base = main_value(tail_start)
+            if iteration >= tail_end:
+                value = self.log_std_tail_max
+            else:
+                p = (iteration - tail_start) / (tail_end - tail_start)
+                value = base + (self.log_std_tail_max - base) * 0.5 * (1.0 - math.cos(math.pi * p))
 
         self.current_log_std_max = value
         for actor_critic in (self.actor_critic_1, self.actor_critic_2):

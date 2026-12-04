@@ -13,7 +13,11 @@ from isaaclab.managers import SceneEntityCfg
 from isaaclab.managers import RewardTermCfg as RewTerm
 
 from isaaclab_nav_task.navigation.navigation_env_cfg import NavigationEnvCfg, RewardsCfg
-from isaaclab_nav_task.navigation.config.path_aware import apply_path_aware_v2
+from isaaclab_nav_task.navigation.config.path_aware import (
+    EVAL_TERRAIN_COLS,
+    EVAL_TERRAIN_ROWS,
+    apply_path_aware_v2,
+)
 from isaaclab_nav_task.navigation.config.b2w.navigation_env_cfg import (  # isort: skip
     B2WNavigationEnvCfg,
     B2WRewardsCfg,
@@ -27,6 +31,7 @@ from isaaclab_nav_task.terrains import (
     GO2W_PHASE3_TERRAIN_CFG,
     GO2W_PHASE4_TERRAIN_CFG,
     GO2W_PHASE5_TERRAIN_CFG,
+    HfMazeTerrainCfg,
     apply_go2w_terrain_env_overrides,
 )
 
@@ -125,6 +130,10 @@ class Go2WRewardsCfg(RewardsCfg):
 @configclass
 class Go2WNavigationEnvCfg(NavigationEnvCfg):
     rewards: Go2WRewardsCfg = Go2WRewardsCfg()
+    # Depth-noise camera model key into `ROBOT_CAMERA_CONFIGS`. The historical Go2W tasks use the
+    # ZED-X noise model; the v1.6 RealSense deployment task overrides this to
+    # "realsense_d435_deploy".
+    camera_noise_config: str = "go2w"
 
     def __post_init__(self):
         super().__post_init__()
@@ -132,9 +141,10 @@ class Go2WNavigationEnvCfg(NavigationEnvCfg):
         from isaaclab_nav_task.navigation.mdp.observations import initialize_depth_noise_generator
         from isaaclab_nav_task.navigation.mdp.depth_utils.camera_config import get_camera_config
 
-        initialize_depth_noise_generator(robot_name="go2w", use_jit_precompiled=False)
+        camera_noise = getattr(self, "camera_noise_config", "go2w") or "go2w"
+        initialize_depth_noise_generator(robot_name=camera_noise, use_jit_precompiled=False)
 
-        camera_config = get_camera_config("go2w")
+        camera_config = get_camera_config(camera_noise)
         CAMERA_RESOLUTION = camera_config.resolution
 
         self.scene.robot = GO2W_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
@@ -251,12 +261,12 @@ class Go2WNavigationEnvCfg_Paper(B2WNavigationEnvCfg):
     are inherited unchanged from :class:`B2WNavigationEnvCfg`.
     """
 
+    # The Go2W paper task uses the ZED-X depth-noise model; the unified v1.6 class below overrides
+    # this with the deployment RealSense D435 model.
+    camera_noise_config: str = "go2w"
+
     def __post_init__(self):
         super().__post_init__()
-
-        from isaaclab_nav_task.navigation.mdp.observations import initialize_depth_noise_generator
-
-        initialize_depth_noise_generator(robot_name="go2w", use_jit_precompiled=False)
 
         self.scene.robot = GO2W_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
         self.scene.raycast_camera.prim_path = "{ENV_REGEX_NS}/Robot/base"
@@ -473,6 +483,172 @@ class Go2WNavigationEnvCfg_PathAwareV2_PLAY(Go2WNavigationEnvCfg_PathAwareV2):
 
         # Playback keeps the 60 s protocol so results stay comparable with earlier runs.
         self.episode_length_s = 60.0
+
+
+# Measured on the real Go2W RealSense in `~/nav_logs/session_20261203_103342_stairs_down`;
+# the geometry is derived in `sru-pathaware-deploy/analysis/stairs_20261203_run2/report.md`
+# (evidence 4): camera 0.498 m above the ground, 16.0 deg down, +3.5 deg roll, 848x480 K.
+# The sim ray-cast pattern is the 64x40 resize of that K. `x` is the existing mount assumption
+# (the log does not measure the forward offset); `z = 0.498 - 0.400` uses the Go2W spawn base height.
+GO2W_V1P6_CAMERA_POS = (0.285, 0.0, 0.098)
+# Rz(0) * Ry(16 deg) * Rx(3.5 deg), quaternion (w, x, y, z).
+GO2W_V1P6_CAMERA_ROT = (0.9898061986, 0.0302413145, 0.1391081894, -0.0042501396)
+GO2W_V1P6_CAMERA_FX = 32.25380951503538
+GO2W_V1P6_CAMERA_FY = 35.61358133951823
+GO2W_V1P6_CAMERA_CX = 31.826275519604952
+GO2W_V1P6_CAMERA_CY = 20.370235443115234
+
+
+@configclass
+class Go2WNavigationEnvCfg_PathAwareV1p6(Go2WNavigationEnvCfg_Paper):
+    """Go2W path-aware v1.6: the B2W navigation environment, fully unified.
+
+    This is :class:`Go2WNavigationEnvCfg_Paper` with the deployment RealSense D435 depth model:
+    terrain, rewards, events, observation corruption, action filtering, the path-aware v2 layer and
+    the 90 s horizon all come from :class:`B2WNavigationEnvCfg` unchanged. Only the robot asset, the
+    low-level locomotion controller, the contact body names and the camera differ, because those
+    are hardware.
+
+    The camera pose and intrinsics are the **measured** Go2W deployment values, not the older
+    nominal: 0.498 m above the ground (position z = 0.098 over the 0.40 m base), 16.0 deg down and
+    +3.5 deg roll, with the 848x480 RealSense K resized to 64x40 (fx 32.25 / fy 35.61). The depth
+    noise model is ``realsense_d435_deploy`` (0.15-10 m, matching the deployment launch file).
+    """
+
+    camera_noise_config: str = "realsense_d435_deploy"
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.scene.raycast_camera.offset.pos = GO2W_V1P6_CAMERA_POS
+        self.scene.raycast_camera.offset.rot = GO2W_V1P6_CAMERA_ROT
+        self.scene.raycast_camera.pattern_cfg = patterns.PinholeCameraPatternCfg.from_ros_camera_info(
+            fx=GO2W_V1P6_CAMERA_FX,
+            fy=GO2W_V1P6_CAMERA_FY,
+            cx=GO2W_V1P6_CAMERA_CX,
+            cy=GO2W_V1P6_CAMERA_CY,
+            width=64,
+            height=40,
+            downsample_factor=1,
+        )
+        # Real-mask hole replay on the actor's depth (critic keeps `depth_image_prefect`).
+        # The library is built by `scripts/build_depth_hole_masks.py` from the 2026-12-03 stairs
+        # session (current mount) and the older door sessions (shape diversity).
+        self.observations.policy.depth_image.params["hole_augment"] = {
+            "library_path": os.path.join(
+                ISAACLAB_NAV_TASKS_ASSETS_DIR, "depth_masks", "hole_masks_64x40.npz"
+            ),
+            "p_active": 0.7,
+            "p_stairs": 0.6,
+            "p_severe": 0.5,
+            "severe_threshold": 0.3,
+            "max_advance": 3,
+            "flip_prob": 0.5,
+            "shift_px": 2,
+        }
+        # v1.6 long stairs: the deployment stairwell measures mostly 0.15-0.20 m steps, a ~0.30 m
+        # tread, and has walls on both sides. The historical terrain is 5 x 0.2 m over a 2 m cell.
+        # Widen the dedicated stairs sub-terrain to 10 steps x 0.3 m tread (3.0 m run), add the two
+        # side walls and shrink the centre spawn patch so the staircase fits away from it.
+        # 2026-12-04: the step height is capped at **0.18 m** (15-18 cm). The Go2W low-level probe
+        # showed the DreamWaQ controller climbs a 0.15 m staircase only near vx = 1.0 m/s and cannot
+        # climb a 0.24 m one at any speed, so 0.20-0.25 m samples only teach the navigation policy
+        # "do not attempt". Every other task keeps the 5-step default.
+        import copy
+
+        gen = copy.deepcopy(self.scene.terrain.terrain_generator)
+        stairs_cfg = gen.sub_terrains.get("stairs")
+        if stairs_cfg is not None:
+            stairs_cfg.stair_num_steps = 10
+            stairs_cfg.stair_cell_pixels = 30
+            stairs_cfg.stair_step_height_min = 0.15
+            stairs_cfg.stair_step_height_max = 0.18
+            stairs_cfg.stair_side_walls = True
+            stairs_cfg.stair_width_m = 1.35
+            stairs_cfg.center_clear_half_cells = 0
+        # v1.6 narrow-door tile: one full-width wall with a ~1.1 m opening. The terrain stores the
+        # door-centerline nodes and the PRM pairs them (it cannot thread 1.0-1.2 m by random
+        # sampling alone). Rebalance proportions to stay at 1.0.
+        gen.sub_terrains["doors"] = HfMazeTerrainCfg(
+            proportion=0.1,
+            open_probability=0.9,
+            grid_size=(15, 15),
+            cell_size=2.0,
+            add_noise_to_flat=False,
+            add_goal=True,
+            randomize_wall=False,
+            random_wall_ratio=1.0,
+            non_maze_terrain=False,
+            doors=True,
+            door_width_m=1.1,
+            door_wall_thickness_m=0.2,
+        )
+        gen.sub_terrains["stairs"].proportion = 0.25
+        gen.sub_terrains["pits"].proportion = 0.15
+        self.scene.terrain.terrain_generator = gen
+
+
+@configclass
+class Go2WNavigationEnvCfg_PathAwareV1p6_PLAY(Go2WNavigationEnvCfg_PathAwareV1p6):
+    """Playback counterpart of the v1.6 RealSense task.
+
+    Uses the same 4x12 terrain grid as the B2W evaluation (so stairs/maze/pits are all present),
+    20 environments, the 60 s protocol and no observation corruption or external pushes.
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.scene.num_envs = 20
+        self.scene.env_spacing = 2.5
+        self.scene.terrain.max_init_terrain_level = None
+        if self.scene.terrain.terrain_generator is not None:
+            self.scene.terrain.terrain_generator.num_rows = EVAL_TERRAIN_ROWS
+            self.scene.terrain.terrain_generator.num_cols = EVAL_TERRAIN_COLS
+
+        self.observations.policy.enable_corruption = False
+        self.observations.policy.depth_image.params.pop("hole_augment", None)
+        self.events.base_external_force_torque = None
+        self.events.push_robot = None
+        self.commands.robot_goal.debug_vis = True
+        self.episode_length_s = 60.0
+
+
+@configclass
+class Go2WNavigationEnvCfg_PathAwareV1p6_VIEW(Go2WNavigationEnvCfg_PathAwareV1p6_PLAY):
+    """Playback restricted to the three terrains under inspection: maze, long stairs, doors.
+
+    Same clean Play protocol (no observation corruption, no real-mask hole replay, no pushes,
+    60 s episodes), but the terrain generator keeps only ``maze`` / ``stairs`` / ``doors`` with
+    equal proportions. The grid is deliberately tiny (1 row x 3 columns = 3 tiles) so terrain
+    generation is fast and the three tiles are easy to find: column 0 is maze, column 1 is
+    stairs, column 2 is doors, and the three environments each sit on one of them. The viewport
+    camera is left to the user, exactly as in the normal Play task. ``descent_goal_prob=0.4`` adds
+    episodes that start on the stair platform and drive down, so descending behaviour (absent from
+    the ascent-only training distribution) can be inspected.
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        gen = self.scene.terrain.terrain_generator
+        keep = {"maze", "stairs", "doors"}
+        missing = keep - set(gen.sub_terrains)
+        if missing:
+            raise ValueError(f"view terrain is missing sub-terrains: {sorted(missing)}")
+        gen.sub_terrains = {k: v for k, v in gen.sub_terrains.items() if k in keep}
+        for sub in gen.sub_terrains.values():
+            sub.proportion = 1.0 / len(gen.sub_terrains)
+        # The unified Go2W env runs the curriculum off (`Go2WNavigationEnvCfg_Paper`), which draws a
+        # random sub-terrain *per tile*; then a 3-tile view can come up as two stairs and no door.
+        # Turn it on here so the column -> type mapping is deterministic: 0 maze, 1 stairs, 2 doors.
+        gen.curriculum = True
+        # 1 row x 3 columns: one tile per sub-terrain, difficulty sampled inside the usual range.
+        # `terrain_types = arange(num_envs) // (num_envs / num_cols)` gives env i column i.
+        gen.num_rows = 1
+        gen.num_cols = len(gen.sub_terrains)
+        self.scene.num_envs = gen.num_cols
+        # Viewing: a share of episodes starts on the stair platform and drives down, so descending
+        # behaviour can be inspected (training itself stays ascent-only, `descent_goal_prob=0`).
+        self.commands.robot_goal.descent_goal_prob = 0.4
+
 
 
 # =============================================================================

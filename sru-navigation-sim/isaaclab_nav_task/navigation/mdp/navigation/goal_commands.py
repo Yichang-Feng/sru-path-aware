@@ -231,6 +231,11 @@ class PositionSampler:
         self.spawn_outside_focus_positions, self.spawn_outside_focus_count = self._table_from_mask(
             self.spawn_mask & ~self.focus_mask
         )
+        # Descent episodes (`descent_goal_prob`) start *on* the focus region. Use the wider spawn
+        # padding, not the goal padding, so the robot does not spawn on a platform edge and fall.
+        self.spawn_on_focus_positions, self.spawn_on_focus_count = self._table_from_mask(
+            self.spawn_mask & self.focus_mask
+        )
 
     @staticmethod
     def _table_from_mask(mask: torch.Tensor):
@@ -294,6 +299,30 @@ class PositionSampler:
         alt = self._sample_from_table(terrain_indices, table, counts)
         usable = focus.bool() & (counts[terrain_indices] > 0)
         return tuple(torch.where(usable, a, b) for a, b in zip(alt, base))
+
+    def sample_outside_focus(self, terrain_indices: torch.Tensor, mask: torch.Tensor):
+        """GOAL drawn outside the focus region (the descent episodes' goal side)."""
+        base = self._sample_from_table(terrain_indices, self.positions, self.count_per_terrain)
+        return self._maybe_focus(
+            base,
+            terrain_indices,
+            mask,
+            self.spawn_outside_focus_positions,
+            self.spawn_outside_focus_count,
+        )
+
+    def sample_on_focus(self, terrain_indices: torch.Tensor, mask: torch.Tensor):
+        """SPAWN drawn on the focus region (the descent episodes' start on the platform)."""
+        base = self._sample_from_table(
+            terrain_indices, self.spawn_positions, self.spawn_count_per_terrain
+        )
+        return self._maybe_focus(
+            base,
+            terrain_indices,
+            mask,
+            self.spawn_on_focus_positions,
+            self.spawn_on_focus_count,
+        )
 
     def _sample_from_table(
         self,
@@ -417,6 +446,7 @@ class RobotNavigationGoalCommand(CommandTerm):
         self.num_terrain_rows = terrain_cfg.num_rows
         self.num_terrain_cols = terrain_cfg.num_cols
         self.terrain_size = terrain_cfg.size[0]
+        self.terrain_size_y = terrain_cfg.size[1]
 
         # Initialize buffers
         self._init_command_buffers()
@@ -562,13 +592,19 @@ class RobotNavigationGoalCommand(CommandTerm):
         else:
             self._cached_path_dist, self._cached_path_progress = pm.get_all_path_metrics()
 
-    def get_path_local(self, horizon_m: float = 6.0) -> torch.Tensor:
-        """Local body-frame path from the tracker forward `horizon_m` metres, `(num_envs, 15, 4)`."""
+    def get_path_local(
+        self,
+        horizon_m: float = 6.0,
+        num_points: int | None = None,
+        include_start: bool = True,
+        raw_log_distance: bool = False,
+    ) -> torch.Tensor:
+        """Local body-frame path from the tracker forward `horizon_m` metres, `(num_envs, N, 4)`."""
         pm = self._require_paths_manager()
         if pm is None:
-            num_pts = getattr(self.cfg.path_cfg, "num_smooth_points", 15)
+            num_pts = num_points or getattr(self.cfg.path_cfg, "num_smooth_points", 15)
             return torch.zeros((self.num_envs, num_pts, 4), dtype=torch.float32, device=self.device)
-        return pm.get_path_local(horizon_m)
+        return pm.get_path_local(horizon_m, num_points, include_start, raw_log_distance)
 
     def get_relax_at_nearest(self) -> torch.Tensor:
         """Whether each env's nearest path segment is relaxed (post-obstacle) - see `MultiPath`."""
@@ -647,6 +683,30 @@ class RobotNavigationGoalCommand(CommandTerm):
 
         self._sampling_initialized = True
 
+        # v1.6-D: narrow-door tiles. `_height_field_door_points` holds, for every tile, the two
+        # centerline nodes of its door in height-map cells (-1 rows where the tile has no door).
+        # Store each door's centre in local tile metres, the frame `_resample_command` places
+        # points in (the same frame the mask tables use).
+        door_raw = getattr(terrain, "_height_field_door_points", None)
+        num_terrains = int(heights.shape[0])
+        self._door_centers = torch.zeros(num_terrains, 2, device=self.device)
+        self._door_has = torch.zeros(num_terrains, dtype=torch.bool, device=self.device)
+        if door_raw is not None and int(door_raw.shape[0]) == num_terrains:
+            door = door_raw.to(self.device).float()
+            center_cells = 0.5 * (door[:, 0, :2] + door[:, 1, :2])  # (num_terrains, 2)
+            # The mesh adds at least one border vertex, so raw cell i sits at mesh vertex
+            # i + border_pixels - the same offset `PositionSampler` applies to its mask indices.
+            # Using the raw cell -> metre formula here instead put every door one cell (0.1 m) off
+            # the opening (measured: on-axis endpoints read y = -0.10 relative to the door centre).
+            border = float(getattr(self._position_sampler, "border_pixels", 0))
+            self._door_centers[:, 0] = (
+                (center_cells[:, 0] + border) * horizontal_scale - self.terrain_size / 2.0
+            )
+            self._door_centers[:, 1] = (
+                (center_cells[:, 1] + border) * horizontal_scale - self.terrain_size_y / 2.0
+            )
+            self._door_has = (door[:, 0, 0] >= 0) & (door[:, 1, 0] >= 0)
+
         # Lazily build the PRM roadmap - one per terrain tile, shared by every env on that tile.
         # Guarded so a second RobotNavigationGoalCommand instance (there should only ever be one)
         # doesn't rebuild it.
@@ -680,6 +740,51 @@ class RobotNavigationGoalCommand(CommandTerm):
     # Command Sampling and Update
     # =========================================================================
 
+    def sample_door_crossing(self, terrain_indices: torch.Tensor):
+        """GOAL and SPAWN on opposite sides of a door tile's wall, one of four scenarios (v1.6-D).
+
+        The wall runs along y at the tile centre with a single opening at `_door_centers`; both
+        endpoints sit `door_cross_axial_m` from the wall plane on opposite sides, so the only way
+        across is the opening. One of four layouts is drawn uniformly per row:
+
+            0 straight      spawn (near, on axis)      -> goal (far, on axis)
+            1 turn before    spawn (near, off axis)     -> goal (far, on axis)
+            2 turn after     spawn (near, on axis)      -> goal (far, off axis)
+            3 Z              spawn (near, +lateral)     -> goal (far, -lateral)
+
+        Crossing direction and turn side are each drawn per row, so left and right turns and both
+        approaches occur. The door tile is flat ground apart from the wall, so z is 0 everywhere;
+        `_resample_command` adds the usual goal height and spawn clearance on top.
+
+        Returns:
+            ``(goal_x, goal_y, goal_z, spawn_x, spawn_y, spawn_z)`` in local tile metres.
+        """
+        n = terrain_indices.shape[0]
+        centers = self._door_centers[terrain_indices]  # (n, 2), metres
+
+        lo_a, hi_a = self.cfg.door_cross_axial_m
+        lo_l, hi_l = self.cfg.door_cross_lateral_m
+        axial = torch.empty(n, device=self.device).uniform_(lo_a, hi_a)
+        lateral = torch.empty(n, device=self.device).uniform_(lo_l, hi_l)
+
+        # Which side the spawn starts on (+1 / -1), and which side an off-axis endpoint takes.
+        side = torch.where(torch.rand(n, device=self.device) < 0.5, -1.0, 1.0)
+        turn = torch.where(torch.rand(n, device=self.device) < 0.5, -1.0, 1.0)
+        scenario = torch.randint(0, 4, (n,), device=self.device)
+
+        spawn_x = centers[:, 0] - side * axial
+        goal_x = centers[:, 0] + side * axial
+        spawn_y = centers[:, 1].clone()
+        goal_y = centers[:, 1].clone()
+
+        # Scenario 1 and 3 turn before the opening; 2 and 3 carry a lateral offset.
+        spawn_y = torch.where((scenario == 1) | (scenario == 3), centers[:, 1] + turn * lateral, spawn_y)
+        goal_y = torch.where(scenario == 2, centers[:, 1] + turn * lateral, goal_y)
+        goal_y = torch.where(scenario == 3, centers[:, 1] - turn * lateral, goal_y)
+
+        zeros = torch.zeros(n, device=self.device)
+        return goal_x, goal_y, zeros, spawn_x, spawn_y, zeros
+
     def _resample_command(self, env_ids: Sequence[int]):
         """Sample new goal and spawn positions.
 
@@ -708,10 +813,48 @@ class RobotNavigationGoalCommand(CommandTerm):
         else:
             focus = None
 
+        # Diagnostics/viewing: the mirror episodes start on the stair platform and drive *down*.
+        # Default 0.0; the training distribution stays ascent-only.
+        descent_prob = float(getattr(self.cfg, "descent_goal_prob", 0.0))
+        if descent_prob > 0.0:
+            descent = torch.rand(len(env_ids_tensor), device=self.device) < descent_prob
+            if focus is not None:
+                focus = focus & ~descent
+        else:
+            descent = None
+
         # Sample goal positions (from valid_mask with smaller padding)
         goal_x, goal_y, goal_z = self._position_sampler.sample(terrain_indices, focus)
         # Sample spawn positions (from spawn_mask with larger padding for robot body)
         spawn_x, spawn_y, spawn_z = self._position_sampler.sample_spawn(terrain_indices, focus)
+        if descent is not None and bool(descent.any()):
+            # Reverse the two sides: goal outside the platform, spawn on it.
+            goal_x, goal_y, goal_z = self._position_sampler.sample_outside_focus(
+                terrain_indices, descent
+            )
+            spawn_x, spawn_y, spawn_z = self._position_sampler.sample_on_focus(
+                terrain_indices, descent
+            )
+
+        # v1.6-D: narrow-door episodes. Random sampling put the endpoints on opposite sides of the
+        # wall only ~half the time (17/30 measured), so in the rest the door was scenery and the
+        # episode a straight line. These episodes place them there by construction, with a mix of
+        # straight and right-angle approaches (see `sample_door_crossing`).
+        door_prob = float(getattr(self.cfg, "door_cross_prob", 0.0))
+        if door_prob > 0.0:
+            door_env = (torch.rand(len(env_ids_tensor), device=self.device) < door_prob) & (
+                self._door_has[terrain_indices]
+            )
+            if bool(door_env.any()):
+                d_goal_x, d_goal_y, d_goal_z, d_spawn_x, d_spawn_y, d_spawn_z = (
+                    self.sample_door_crossing(terrain_indices)
+                )
+                goal_x = torch.where(door_env, d_goal_x, goal_x)
+                goal_y = torch.where(door_env, d_goal_y, goal_y)
+                goal_z = torch.where(door_env, d_goal_z, goal_z)
+                spawn_x = torch.where(door_env, d_spawn_x, spawn_x)
+                spawn_y = torch.where(door_env, d_spawn_y, spawn_y)
+                spawn_z = torch.where(door_env, d_spawn_z, spawn_z)
 
         # Convert to world coordinates
         terrain = self.env.scene.terrain

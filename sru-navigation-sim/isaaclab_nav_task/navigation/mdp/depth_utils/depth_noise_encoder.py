@@ -350,9 +350,14 @@ class DepthNoiseEncoder(torch.nn.Module):
             print('\033[91m' + f'Failed to load pre-trained weights: {e}' + '\033[0m')
 
     def forward(
-        self, depth: torch.Tensor, add_noise: bool = True
+        self, depth: torch.Tensor, add_noise: bool = True, hole_mask: torch.Tensor | None = None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         noisy_depth = self.depth_noise(depth, add_noise)
+        if hole_mask is not None:
+            # Real-mask hole replay (v1.6): invalid pixels must reach the VAE as zeros, exactly as
+            # the robot's depth pipeline produces them. Applied after the stereo noise so the 3x3
+            # disparity fill cannot close the recorded holes again.
+            noisy_depth = noisy_depth.masked_fill(hole_mask.to(dtype=torch.bool), 0.0)
         encoded_depth = self.encoder(noisy_depth)  # (B, 1, H, W) -> (B, C, H//8, W//8)
         return encoded_depth, noisy_depth
 

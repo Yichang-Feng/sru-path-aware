@@ -9,6 +9,7 @@ import os
 
 from isaaclab.utils import configclass
 from isaaclab.managers import RewardTermCfg as RewTerm, SceneEntityCfg
+from isaaclab.sensors import patterns
 
 from isaaclab_nav_task.navigation.navigation_env_cfg import NavigationEnvCfg, RewardsCfg
 from isaaclab_nav_task.navigation.config.path_aware import (  # noqa: F401
@@ -25,6 +26,20 @@ from isaaclab_nav_task.navigation.assets import B2W_CFG, ISAACLAB_NAV_TASKS_ASSE
 
 LEG_JOINT_NAMES = [".*hip_joint", ".*thigh_joint", ".*calf_joint"]
 WHEEL_JOINT_NAMES = [".*foot_joint"]
+
+# Deployment RealSense D435 depth model, shared with the Go2W v1.6 task (2026-12-04).
+# The intrinsics are the measured 848x480 K resized to 64x40; the pose is 16 deg down + 3.5 deg
+# roll. The *height above the ground* is matched to Go2W's measured 0.498 m: B2W's base_link sits
+# at 0.75 m, so the offset is negative (the mount is at leg level, which is what "same camera
+# height as Go2W" means for this taller robot).
+DEPLOY_CAMERA_HEIGHT_M = 0.498
+B2W_BASE_HEIGHT_M = 0.75
+DEPLOY_CAMERA_POS = (0.285, 0.0, DEPLOY_CAMERA_HEIGHT_M - B2W_BASE_HEIGHT_M)
+DEPLOY_CAMERA_ROT = (0.9898061986, 0.0302413145, 0.1391081894, -0.0042501396)
+DEPLOY_CAMERA_FX = 32.25380951503538
+DEPLOY_CAMERA_FY = 35.61358133951823
+DEPLOY_CAMERA_CX = 31.826275519604952
+DEPLOY_CAMERA_CY = 20.370235443115234
 
 
 
@@ -192,6 +207,9 @@ class B2WNavigationEnvCfg(NavigationEnvCfg):
     # Go2W's deployment config (`Go2WRewardsCfg`) inherits the base `RewardsCfg` and is untouched.
     # `Go2WNavigationEnvCfg_Paper` deliberately inherits this class, so it gets this reward set too.
     rewards: B2WRewardsCfg = B2WRewardsCfg()
+    # Depth-noise camera model key into `ROBOT_CAMERA_CONFIGS`. Subclasses that need a different
+    # camera (the unified Go2W v1.6 RealSense task) override this; the default keeps B2W's ZED-X.
+    camera_noise_config: str = "realsense_d435_deploy"
 
     def __post_init__(self):
         super().__post_init__()
@@ -199,15 +217,28 @@ class B2WNavigationEnvCfg(NavigationEnvCfg):
         from isaaclab_nav_task.navigation.mdp.observations import initialize_depth_noise_generator
         from isaaclab_nav_task.navigation.mdp.depth_utils.camera_config import get_camera_config
 
-        initialize_depth_noise_generator(robot_name="b2w", use_jit_precompiled=False)
+        camera_noise = getattr(self, "camera_noise_config", "b2w") or "b2w"
+        initialize_depth_noise_generator(robot_name=camera_noise, use_jit_precompiled=False)
 
-        camera_config = get_camera_config("b2w")
+        camera_config = get_camera_config(camera_noise)
         CAMERA_RESOLUTION = camera_config.resolution
 
         self.scene.robot = B2W_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
 
         self.scene.raycast_camera.prim_path = "{ENV_REGEX_NS}/Robot/base_link"
-        self.scene.raycast_camera.offset.pos = (0.387, 0.0, 0.28)
+        # Same RealSense model and same height above ground as the Go2W v1.6 task (see the module
+        # constants): 0.498 m above the ground, 16 deg down, +3.5 deg roll, measured intrinsics.
+        self.scene.raycast_camera.offset.pos = DEPLOY_CAMERA_POS
+        self.scene.raycast_camera.offset.rot = DEPLOY_CAMERA_ROT
+        self.scene.raycast_camera.pattern_cfg = patterns.PinholeCameraPatternCfg.from_ros_camera_info(
+            fx=DEPLOY_CAMERA_FX,
+            fy=DEPLOY_CAMERA_FY,
+            cx=DEPLOY_CAMERA_CX,
+            cy=DEPLOY_CAMERA_CY,
+            width=64,
+            height=40,
+            downsample_factor=1,
+        )
         self.scene.height_scanner_critic.prim_path = "{ENV_REGEX_NS}/Robot/base_link"
 
         self.terminations.base_contact.params = {"sensor_cfg": SceneEntityCfg("contact_forces", body_names=["base_link", ".*hip", ".*thigh"]), "threshold": 1.0}
@@ -233,6 +264,44 @@ class B2WNavigationEnvCfg(NavigationEnvCfg):
         # Path pipeline, path categories, seg padding, termination rule, 90 s horizon and the two
         # extra observation terms all live in the shared layer so B2W and Go2W cannot drift apart.
         apply_path_aware_v2(self)
+
+        # --- v1.6 terrain: long stairs + narrow door (2026-12-04) ---------------------------------
+        # Same deployment geometry as the Go2W v1.6 task, so a B2W navigation policy is trained on
+        # what the robot will meet. Step height is capped at 0.18 m: the B2W v1.6 policy transfers to
+        # this geometry (steep-episode SR 0.61 / 0.48 / 0.19 at 15 / 18 / 20 cm, freeze 0.03 on all
+        # three), while 0.20+ already costs most of the climb success.
+        import copy
+
+        from isaaclab_nav_task.terrains.hf_terrains_maze_cfg import HfMazeTerrainCfg
+
+        gen = copy.deepcopy(self.scene.terrain.terrain_generator)
+        stairs_cfg = gen.sub_terrains.get("stairs")
+        if stairs_cfg is not None:
+            stairs_cfg.stair_num_steps = 10
+            stairs_cfg.stair_cell_pixels = 30
+            stairs_cfg.stair_step_height_min = 0.15
+            stairs_cfg.stair_step_height_max = 0.18
+            stairs_cfg.stair_side_walls = True
+            stairs_cfg.stair_width_m = 1.35
+            stairs_cfg.center_clear_half_cells = 0
+            stairs_cfg.proportion = 0.25
+        gen.sub_terrains["doors"] = HfMazeTerrainCfg(
+            proportion=0.1,
+            open_probability=0.9,
+            grid_size=(15, 15),
+            cell_size=2.0,
+            add_noise_to_flat=False,
+            add_goal=True,
+            randomize_wall=False,
+            random_wall_ratio=1.0,
+            non_maze_terrain=False,
+            doors=True,
+            door_width_m=1.1,
+            door_wall_thickness_m=0.2,
+        )
+        if "pits" in gen.sub_terrains:
+            gen.sub_terrains["pits"].proportion = 0.15
+        self.scene.terrain.terrain_generator = gen
 
         self.scene.terrain.max_init_terrain_level = 10
         self.scene.terrain.terrain_generator.difficulty_range = [0.5, 1.0]

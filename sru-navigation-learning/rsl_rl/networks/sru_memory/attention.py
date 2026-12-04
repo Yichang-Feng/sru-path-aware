@@ -57,35 +57,23 @@ def _compute_positional_encoding_3d(
     return enc
 
 
-class CrossAttentionFuseModule(nn.Module):
-    """Cross-Attention Module for combining volumetric features with external embeddings.
+class _CrossAttentionFuseBase(nn.Module):
+    """Common image-token pipeline shared by the single-query and near/far fuse modules.
 
-    Combines self-attention over volumetric features with cross-attention using
-    an external info embedding (proprioceptive information).
-
-    Supports a list of 2D feature maps of varying spatial sizes, which are
-    zero-padded, stacked along a new depth dimension, and processed with a 3D
-    positional encoding. Padding positions are masked out during attention.
-
-    Args:
-        image_dim: Number of channels in the given features.
-        info_dim: Dimension of the info embedding.
-        num_heads: Number of attention heads.
-        spatial_dims: Tuple (D, H, W) for positional encoding dimensions.
+    Holds everything up to (and including) the self-attention + FFN over the image tokens:
+    positional encoding, `info_proj`, `norm1`/`self_attn`, `norm2`/`ffn`. Keeping these attribute
+    names identical to the original `CrossAttentionFuseModule` is what lets a trained checkpoint be
+    transplanted into the near/far variant without renaming a single weight.
     """
 
-    def __init__(
-        self,
-        image_dim: int,
-        info_dim: int,
-        num_heads: int,
-        spatial_dims: tuple,
-    ) -> None:
+    def __init__(self, image_dim: int, info_dim: int, num_heads: int, spatial_dims: tuple) -> None:
         super().__init__()
         assert image_dim % num_heads == 0, "image_dim must be divisible by num_heads"
 
         expand_dim = image_dim * 2
         self.image_dim = image_dim
+        self.num_heads = num_heads
+        self.head_dim = image_dim // num_heads
 
         # Info projection: 2-layer MLP with ELU
         self.info_proj = nn.Sequential(
@@ -117,26 +105,11 @@ class CrossAttentionFuseModule(nn.Module):
             nn.ELU(inplace=True),
         )
 
-        # Cross-attention sub-layer
-        self.cross_attn = nn.MultiheadAttention(
-            embed_dim=image_dim,
-            num_heads=num_heads,
-            batch_first=True,
-        )
-
-    def forward(
-        self,
-        img: Union[torch.Tensor, List[torch.Tensor]],
-        info: torch.Tensor,
-    ) -> torch.Tensor:
-        """Process image features with proprioceptive info.
-
-        Args:
-            img: Tensor of shape (B, C, H, W) or (B, C, D, H, W), or list of Tensors [(B, C, H_i, W_i), ...]
-            info: Tensor of shape (B, info_dim)
+    def _encode_tokens(self, img: Union[torch.Tensor, List[torch.Tensor]]):
+        """Pad/stack, add the 3D positional encoding and run self-attention + FFN.
 
         Returns:
-            Tensor of shape (B, image_dim)
+            `(x, key_mask)` with `x` of shape `(B, D*H*W, C)`.
         """
         # 1. pad & stack if list, or handle 5D tensor directly
         mask: torch.Tensor | None = None
@@ -179,9 +152,171 @@ class CrossAttentionFuseModule(nn.Module):
 
         # 6. feed-forward (pre-norm + residual)
         x = x + self.ffn(self.norm2(x))
+        return x, key_mask
+
+
+class CrossAttentionFuseModule(_CrossAttentionFuseBase):
+    """Cross-Attention Module for combining volumetric features with external embeddings.
+
+    Combines self-attention over volumetric features with cross-attention using
+    an external info embedding (proprioceptive information).
+
+    Supports a list of 2D feature maps of varying spatial sizes, which are
+    zero-padded, stacked along a new depth dimension, and processed with a 3D
+    positional encoding. Padding positions are masked out during attention.
+
+    Args:
+        image_dim: Number of channels in the given features.
+        info_dim: Dimension of the info embedding.
+        num_heads: Number of attention heads.
+        spatial_dims: Tuple (D, H, W) for positional encoding dimensions.
+    """
+
+    def __init__(
+        self,
+        image_dim: int,
+        info_dim: int,
+        num_heads: int,
+        spatial_dims: tuple,
+    ) -> None:
+        super().__init__(image_dim, info_dim, num_heads, spatial_dims)
+
+        # Cross-attention sub-layer
+        self.cross_attn = nn.MultiheadAttention(
+            embed_dim=image_dim,
+            num_heads=num_heads,
+            batch_first=True,
+        )
+
+    def forward(
+        self,
+        img: Union[torch.Tensor, List[torch.Tensor]],
+        info: torch.Tensor,
+    ) -> torch.Tensor:
+        """Process image features with proprioceptive info.
+
+        Args:
+            img: Tensor of shape (B, C, H, W) or (B, C, D, H, W), or list of Tensors [(B, C, H_i, W_i), ...]
+            info: Tensor of shape (B, info_dim)
+
+        Returns:
+            Tensor of shape (B, image_dim)
+        """
+        x, key_mask = self._encode_tokens(img)
 
         # 7. cross-attention with info query
         q = self.info_proj(info).unsqueeze(1)  # (B,1,C)
         ca, _ = self.cross_attn(q, x, x, key_padding_mask=key_mask, need_weights=False)
 
         return ca.squeeze(1)  # (B, C)
+
+
+class HeadGroupCrossAttention(nn.Module):
+    """A slice of the old 4-head cross-attention: `num_heads` heads of `head_dim` each.
+
+    The parameter layout matches a contiguous row/column slice of `nn.MultiheadAttention`
+    (`in_proj_weight` rows and `out_proj` columns), so a trained 4-head layer can be split into two
+    of these without changing the function when both groups receive the same query.
+    """
+
+    def __init__(self, embed_dim: int = 64, num_heads: int = 2, head_dim: int = 16) -> None:
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = head_dim
+        inner = num_heads * head_dim
+        self.q_proj = nn.Linear(embed_dim, inner)
+        self.k_proj = nn.Linear(embed_dim, inner)
+        self.v_proj = nn.Linear(embed_dim, inner)
+        self.out_proj = nn.Linear(inner, embed_dim)
+
+    def attend(
+        self,
+        q: torch.Tensor,
+        x: torch.Tensor,
+        key_padding_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`q: (B,T,C)`, `x: (B,N,C)` -> heads `(B,T,heads*head_dim)` and weights `(B,heads,T,N)`."""
+        B, T, _ = q.shape
+        N = x.shape[1]
+        q = self.q_proj(q).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(x).view(B, N, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x).view(B, N, self.num_heads, self.head_dim).transpose(1, 2)
+        logits = q @ k.transpose(-1, -2) / math.sqrt(self.head_dim)
+        if key_padding_mask is not None:
+            logits = logits.masked_fill(key_padding_mask[:, None, None, :], float("-inf"))
+        weights = logits.softmax(-1)
+        heads = (weights @ v).transpose(1, 2).reshape(B, T, -1)
+        return heads, weights
+
+
+class NearFarCrossAttentionFuseModule(_CrossAttentionFuseBase):
+    """Image fusion with two query groups: the old goal query and a set of near-path tokens.
+
+    The two groups are contiguous halves of the original 4-head cross-attention (heads 0-1 for the
+    goal, heads 2-3 for the near points), so the parameter surgery is exact: with every near query
+    equal to the goal query and a mean pool, `far_out + near_out` reproduces the old layer bit for
+    bit. The actual initialisation is *not* the old function - the near queries carry the local path
+    instead of the goal, which is the point of the change.
+
+    Args:
+        image_dim, info_dim, num_heads, spatial_dims: as in `CrossAttentionFuseModule`.
+        near_num_tokens: Number of near query tokens (one per local path point).
+    """
+
+    def __init__(
+        self,
+        image_dim: int,
+        info_dim: int,
+        num_heads: int,
+        spatial_dims: tuple,
+        near_num_tokens: int = 5,
+    ) -> None:
+        super().__init__(image_dim, info_dim, num_heads, spatial_dims)
+        assert num_heads % 2 == 0, "the near/far split needs an even number of heads"
+        self.near_num_tokens = near_num_tokens
+        group_heads = num_heads // 2
+        self.far_attn = HeadGroupCrossAttention(image_dim, group_heads, self.head_dim)
+        self.near_attn = HeadGroupCrossAttention(image_dim, group_heads, self.head_dim)
+
+        inner = group_heads * self.head_dim
+        self.near_pool = nn.Linear(near_num_tokens * inner, inner)
+        # Mean pool at initialisation: every token contributes 1/K of the pooled representation.
+        with torch.no_grad():
+            self.near_pool.weight.zero_()
+            eye = torch.eye(inner)
+            for token in range(near_num_tokens):
+                self.near_pool.weight[:, token * inner : (token + 1) * inner] = eye / near_num_tokens
+            self.near_pool.bias.zero_()
+
+    def forward(
+        self,
+        img: Union[torch.Tensor, List[torch.Tensor]],
+        info: torch.Tensor,
+        near_info: torch.Tensor,
+    ) -> torch.Tensor:
+        """Process image features with the goal query and the near-path queries.
+
+        Args:
+            img: image features, as in `CrossAttentionFuseModule`.
+            info: `(B, info_dim)` goal-conditioned proprioceptive vector.
+            near_info: `(B, K, info_dim)` one query per local path point.
+
+        Returns:
+            Tensor of shape `(B, image_dim)` = far + near.
+        """
+        x, key_mask = self._encode_tokens(img)
+        B = x.shape[0]
+
+        # Far group: one goal query, exactly the old query content.
+        q_far = self.info_proj(info).unsqueeze(1)
+        far_heads, _ = self.far_attn.attend(q_far, x, key_mask)
+        far_out = self.far_attn.out_proj(far_heads).squeeze(1)
+
+        # Near group: one query per local path point, pooled with the learned (mean-initialised) map.
+        K = near_info.shape[1]
+        q_near = self.info_proj(near_info.reshape(B * K, -1)).view(B, K, -1)
+        near_heads, _ = self.near_attn.attend(q_near, x, key_mask)
+        pooled = self.near_pool(near_heads.reshape(B, -1))
+        near_out = self.near_attn.out_proj(pooled)
+
+        return far_out + near_out

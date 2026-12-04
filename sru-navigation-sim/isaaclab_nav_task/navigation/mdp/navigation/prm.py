@@ -145,6 +145,11 @@ class Prm:
         # low obstacle (measured: 3/200 v1p4 episodes, SR 0.33).
         obstacle = getattr(env.scene.terrain, "_height_field_obstacle_mask", None)
         self.obstacle_mask = None if obstacle is None else obstacle[tile_id]
+        # v1.6 narrow doors: two centerline nodes stored by the terrain generator. The PRM adds
+        # them so a 1.0-1.1 m opening is reachable; pure random sampling cannot thread it at the
+        # default node density (docs/specs/v1p5_obstacle_plan.md section 0.5).
+        door = getattr(env.scene.terrain, "_height_field_door_points", None)
+        self.door_points = None if door is None else door[tile_id]
 
         self.compute_free_mask()
         self.compute_padding_mask()
@@ -396,12 +401,32 @@ class Prm:
             return random.random() < self.cfg.fpr  # simulate false positive
 
     def build_prm(self):
-        """Sample `PrmConfig.N` free points and connect each to its k-nearest traversable neighbors."""
+        """Sample `PrmConfig.N` free points and connect each to its k-nearest traversable neighbors.
+
+        v1.6: if the tile is a narrow-door tile, its stored door-centerline nodes are appended and
+        paired explicitly. Without that pair a 1.0-1.1 m opening is almost never threaded at the
+        default node density.
+        """
         nodes = []
         free_nodes_mask = []
         for _ in range(self.cfg.N):
             nodes.append(self.sample_free_point())
             free_nodes_mask.append(bool(self._free_np[nodes[-1][0], nodes[-1][1]]))
+
+        door_node_idx = []
+        if self.door_points is not None:
+            rows, cols = self._height_np.shape
+            for p in self.door_points:
+                x = int(round(float(p[0])))
+                y = int(round(float(p[1])))
+                if x < 0 or y < 0:
+                    continue
+                x = min(max(x, 0), rows - 1)
+                y = min(max(y, 0), cols - 1)
+                nodes.append((x, y, int(self._height_np[x, y])))
+                free_nodes_mask.append(bool(self._free_np[x, y]))
+                door_node_idx.append(len(nodes) - 1)
+
         nodes = np.array(nodes)
 
         self.free_nodes = [i for i in range(len(nodes)) if free_nodes_mask[i]]
@@ -414,6 +439,14 @@ class Prm:
                     if j not in roadmap[i]:
                         roadmap[i].append(j)
                         roadmap[j].append(i)
+
+        # Force-connect the two centerline nodes of each door. They are 1.2 m apart and may not be
+        # inside each other's k-nearest set once the random nodes are present.
+        for a, b in zip(door_node_idx[0::2], door_node_idx[1::2]):
+            if self.is_traversable(nodes[a], nodes[b], check_padding=True, rev=True):
+                if b not in roadmap[a]:
+                    roadmap[a].append(b)
+                    roadmap[b].append(a)
 
         self.nodes = nodes
         self.roadmap = roadmap

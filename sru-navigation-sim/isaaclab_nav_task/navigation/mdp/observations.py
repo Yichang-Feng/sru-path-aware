@@ -412,16 +412,21 @@ def depth_image_prefect(env, sensor_cfg):
 
 @torch.no_grad()
 def depth_image_noisy_delayed(
-    env, sensor_cfg, visualize: bool = False
+    env, sensor_cfg, visualize: bool = False, hole_augment=None
 ):
     """Return the noisy and delayed encoded depth image from the camera.
 
     Requires env.delay_manager to exist. Each environment has a random delay
     sampled from [0, max_delay] at episode reset.
 
+    `hole_augment`, when given (cfg dict or :class:`DepthHoleAugmentCfg`), replays recorded real
+    RealSense invalid-depth masks on the depth image *after* the stereo noise and *before* the VAE
+    encoder. It is actor-only: the critic uses `depth_image_prefect` and stays clean.
+
     Args:
         env: The environment object (must have delay_manager attribute).
         sensor_cfg: The sensor configuration.
+        hole_augment: Optional real-mask hole replay configuration.
         visualize: Whether to visualize the depth image.
 
     Returns:
@@ -445,14 +450,31 @@ def depth_image_noisy_delayed(
     assert JIT_DEPTH_NOISE_GENERATOR is not None, (
         "Depth encoder JIT model is not initialized. Call initialize_depth_noise_generator first."
     )
+    hole_mask = None
+    if hole_augment is not None:
+        from isaaclab_nav_task.navigation.mdp.depth_utils.hole_augment import DepthHoleAugment
+
+        augmenter = getattr(env, "_depth_hole_augment", None)
+        if augmenter is None:
+            augmenter = DepthHoleAugment(hole_augment, env.device)
+            env._depth_hole_augment = augmenter
+        hole_mask = augmenter.mask_for(depth_tensor, env)
     model = cast(torch.jit.ScriptModule, JIT_DEPTH_NOISE_GENERATOR)
     if use_jit:
         depth_tensor[depth_tensor > max_depth] = 0.0  # depth larger than depth max is invalid
         depth_tensor[depth_tensor < min_depth] = 0.0  # depth smaller than depth min is invalid
+        if hole_mask is not None:
+            # The JIT path applies the mask before the fused noise+encoder; the 3x3 disparity fill
+            # can erode a one-pixel rim. The B2W/Go2W runners use `use_jit_precompiled=False`, so
+            # the training path goes through `DepthNoiseEncoder.forward(hole_mask=...)` instead.
+            depth_tensor = depth_tensor.masked_fill(hole_mask, 0.0)
         encoded_depth_tensor = model(depth_tensor)
         noisy_depth_tensor = depth_tensor
     else:
-        encoded_depth_tensor, noisy_depth_tensor = model(depth_tensor)
+        if hole_mask is not None:
+            encoded_depth_tensor, noisy_depth_tensor = model(depth_tensor, hole_mask=hole_mask)
+        else:
+            encoded_depth_tensor, noisy_depth_tensor = model(depth_tensor)
 
     # Continuous visualization (single-env) with persistent windows
     if visualize and env.num_envs == 1 and not use_jit:
@@ -512,26 +534,35 @@ def generated_path_reshaped(
 
 
 def generated_path_local_reshaped(
-    env: ManagerBasedRLEnv, command_name: str = "robot_goal", flatten: bool = True, horizon_m: float = 6.0
+    env: ManagerBasedRLEnv,
+    command_name: str = "robot_goal",
+    flatten: bool = True,
+    horizon_m: float = 6.0,
+    num_points: int | None = None,
+    include_start: bool = True,
+    raw_log_distance: bool = False,
 ) -> torch.Tensor:
     """The *local* path ahead of the robot, in body frame, encoded like `generated_path_reshaped`.
 
     The global path spans the whole route (15 points over up to 40 m, i.e. 2-3 m apart), so it cannot
     resolve a doorway or a stair edge. This term always covers the next `horizon_m` metres from the
-    path tracker, with the same `(direction_xyz, normalised log distance)` encoding and the same
-    waypoint count.
+    path tracker, with the same `(direction_xyz, log distance)` encoding and the same waypoint count.
 
     Args:
         env: The learning environment.
         command_name: The name of the goal command.
         flatten: Whether to flatten the per-waypoint encoding into a single vector.
         horizon_m: Lookahead distance in metres.
+        num_points: Number of samples. `None` keeps the global waypoint count.
+        include_start: Whether the first sample sits on the robot. `False` starts at
+            `horizon_m / num_points`, avoiding the degenerate direction at zero distance.
+        raw_log_distance: Keep `log(1 + d)` instead of normalising by the row's largest value.
 
     Returns:
         `(num_envs, num_waypoints, 4)`, or `(num_envs, num_waypoints * 4)` when flattened.
     """
     goal_cmd_generator: RobotNavigationGoalCommand = env.command_manager._terms[command_name]
-    path = goal_cmd_generator.get_path_local(horizon_m)
+    path = goal_cmd_generator.get_path_local(horizon_m, num_points, include_start, raw_log_distance)
     if flatten:
         return path.flatten(start_dim=1)
     return path

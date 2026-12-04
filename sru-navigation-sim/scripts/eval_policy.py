@@ -66,6 +66,15 @@ parser.add_argument(
         "The termination rule is NOT reverted - measuring it under the current rule is the point."
     ),
 )
+parser.add_argument(
+    "--v15_layout",
+    action="store_true",
+    default=False,
+    help=(
+        "Restore the v1.5 path layout (15 local points / 6 m, path_length=120, single-query image "
+        "attention) so a pre-v1.6 checkpoint such as model_4000 can be evaluated on the current task."
+    ),
+)
 parser.add_argument("--dump_json", type=str, default=None, help="Per-episode records (JSON) path.")
 parser.add_argument(
     "--trace_out",
@@ -116,6 +125,40 @@ parser.add_argument(
         "observation, so a policy that ignores depth can still look competent there."
     ),
 )
+parser.add_argument(
+    "--ablate_attn",
+    choices=("none", "near_goal", "near_zero", "far_zero", "far_local", "no_far", "no_near"),
+    default="none",
+    help=(
+        "v1.6 cross-attention query ablation. 'near_goal': every near token gets the goal query "
+        "(near specialisation removed); 'near_zero'/'far_zero': zero those query inputs; "
+        "'far_local': the far (goal) query is replaced by the nearest local path point; "
+        "'no_far'/'no_near': zero that branch's output. Changes only the image-fusion module; the "
+        "rest of the actor sees the same observation."
+    ),
+)
+parser.add_argument(
+    "--stair_step_min",
+    type=float,
+    default=None,
+    help="Override the stairs sub-terrain step height range (m) before the terrain is generated.",
+)
+parser.add_argument("--stair_step_max", type=float, default=None)
+parser.add_argument("--stair_num_steps", type=int, default=None)
+parser.add_argument("--stair_cell_pixels", type=int, default=None)
+parser.add_argument("--stair_side_walls", action="store_true", default=False)
+parser.add_argument("--stair_width_m", type=float, default=None)
+parser.add_argument(
+    "--ablate_path",
+    choices=("none", "zero"),
+    default="none",
+    help=(
+        "Remove the path from the actor's observation the same way training-time path dropout does: "
+        "global path and distance_to_path zeroed, the 5 local points replaced by the fixed forward "
+        "anchors. Use it to ask how much the policy relies on the path (e.g. whether it drives into "
+        "an obstacle because the planned path crosses it)."
+    ),
+)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, _ = parser.parse_known_args()
 
@@ -133,7 +176,7 @@ import isaaclab_nav_task  # noqa: F401,E402
 
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper  # noqa: E402
 
-TILE_NAMES = ["maze", "non_maze", "stairs", "pits"]
+TILE_NAMES = ["maze", "non_maze", "stairs", "pits", "doors"]
 
 
 def yaw_of_quat(quat_w: torch.Tensor) -> torch.Tensor:
@@ -164,22 +207,32 @@ def classify_tiles(env) -> list:
     """Approximate sub-terrain label per tile, read off its height field.
 
     Isaac Lab assigns sub-terrains *randomly* per tile when `curriculum=False` and does not record
-    which one a tile got, so `terrain_types` (the column index) says nothing about the terrain. The
-    height field does: platforms are a 1.0 m plateau (stairs), pits are below ground, and the maze is
-    wall-dense. Labels are therefore: 'stairs' > 'pits' > 'maze'/'non_maze' by wall density.
+    which one a tile got, so `terrain_types` (the column index) says nothing about the terrain.
+    Two labels are exact because the generator records them: the door tile stores its centreline
+    nodes in `_height_field_door_points` (-1 when the tile has no door), and every stair structure
+    marks its platform in `_height_field_platform_mask`. The v1.6 long stairs rise 1.5-2.5 m, so
+    the old "1.0 m plateau" height test no longer identifies them (their wall tops overlap the
+    heights of ordinary 1.5 m maze walls). Only tiles without either record fall back to the
+    height-field heuristic: pits below ground, then 'maze'/'non_maze' by wall density.
     """
-    heights = getattr(env.unwrapped.scene.terrain, "_height_field_visual", None)
+    terrain = env.unwrapped.scene.terrain
+    heights = getattr(terrain, "_height_field_visual", None)
     if heights is None:
         return ["all"]
+    platform_mask = getattr(terrain, "_height_field_platform_mask", None)
+    door_points = getattr(terrain, "_height_field_door_points", None)
     labels = []
-    for tile in heights:
+    for i, tile in enumerate(heights):
+        if door_points is not None and float(door_points[i, 0, 0]) >= 0:
+            labels.append("doors")
+            continue
+        if platform_mask is not None and float(platform_mask[i].float().mean()) >= 0.01:
+            labels.append("stairs")
+            continue
         h = tile.cpu().numpy()
-        platform_frac = float(((h >= 195) & (h <= 205)).mean())
         pit_frac = float((h < 0).mean())
         wall_frac = float((h > 10).mean())
-        if platform_frac >= 0.03:
-            labels.append("stairs")
-        elif pit_frac >= 0.01:
+        if pit_frac >= 0.01:
             labels.append("pits")
         elif wall_frac >= 0.12:
             labels.append("maze")
@@ -458,6 +511,7 @@ class EpisodeTracker:
             "invalid_clearance_min": clearance_min,
             "gate_mean_m": float(gate.mean()),
             "dz_max_m": float(dz[steep]),
+            "dz_net_m": float(pts[-1, 2] - pts[0, 2]),
             "dir_z_max": float(dz[steep] / max(seg_len[steep], 1e-6)),
         }
 
@@ -678,9 +732,12 @@ def main():
             if getattr(term_cfg, "debug_vis", False):
                 term_cfg.debug_vis = False
 
+    if args_cli.legacy_env and args_cli.v15_layout:
+        parser.error("--legacy_env and --v15_layout are mutually exclusive")
+
     if args_cli.legacy_env:
         # A checkpoint trained before the redesign expects 60 path floats and the old category mix;
-        # feeding it the 120-float layout would simply fail to load. Everything except the
+        # feeding it the current path layout would simply fail to load. Everything except the
         # termination rule is rolled back, because the *rule* is what the baseline is re-measured for.
         for group in (env_cfg.observations.policy, env_cfg.observations.critic):
             group.__dict__.pop("distance_to_path", None)
@@ -688,13 +745,124 @@ def main():
         env_cfg.commands.robot_goal.path_cfg.path_pipeline = "legacy"
         env_cfg.commands.robot_goal.path_cfg.category_weights = [0.0, 0.0, 0.5, 0.5]
         agent_cfg.policy.path_length = 60
+        # The v1.6 near/far attention expects the 80-float path block; an old checkpoint has 60.
+        agent_cfg.policy.near_far_attention = False
+        agent_cfg.policy.local_path_points = 0
+        agent_cfg.algorithm.path_dropout_prob = 0.0
         print("[eval] legacy env: 60-dim path obs, legacy pipeline, [0,0,0.5,0.5] categories", flush=True)
 
+    if args_cli.v15_layout:
+        # A pre-v1.6 checkpoint (model_4000 etc.) expects 15 local points / 6 m and 120 path floats;
+        # the network is the single-query attention. Only the layout is rolled back, so the baseline
+        # can be re-measured on the current task/termination rule.
+        for group in (env_cfg.observations.policy, env_cfg.observations.critic):
+            term = group.__dict__.get("target_path_local")
+            if term is not None:
+                term.params.update(
+                    {
+                        "horizon_m": 6.0,
+                        "num_points": 15,
+                        "include_start": True,
+                        "raw_log_distance": False,
+                    }
+                )
+                term.noise.rotation = 0.1
+                term.noise.translation = 0.5
+        agent_cfg.policy.path_length = 120
+        agent_cfg.policy.near_far_attention = False
+        agent_cfg.policy.local_path_points = 0
+        agent_cfg.algorithm.path_dropout_prob = 0.0
+        print("[eval] v1.5 layout: 15 local points / 6 m, path_length=120, single-query attention", flush=True)
+
+    if (
+        args_cli.stair_step_min is not None
+        or args_cli.stair_step_max is not None
+        or args_cli.stair_num_steps is not None
+        or args_cli.stair_cell_pixels is not None
+        or args_cli.stair_side_walls
+        or args_cli.stair_width_m is not None
+    ):
+        _stairs = env_cfg.scene.terrain.terrain_generator.sub_terrains.get("stairs")
+        if _stairs is not None:
+            if args_cli.stair_step_min is not None:
+                _stairs.stair_step_height_min = args_cli.stair_step_min
+            if args_cli.stair_step_max is not None:
+                _stairs.stair_step_height_max = args_cli.stair_step_max
+            if args_cli.stair_num_steps is not None:
+                _stairs.stair_num_steps = args_cli.stair_num_steps
+            if args_cli.stair_cell_pixels is not None:
+                _stairs.stair_cell_pixels = args_cli.stair_cell_pixels
+            if args_cli.stair_side_walls:
+                _stairs.stair_side_walls = True
+            if args_cli.stair_width_m is not None:
+                _stairs.stair_width_m = args_cli.stair_width_m
+            print(
+                f"[eval] stairs step height override: [{_stairs.stair_step_height_min}, "
+                f"{_stairs.stair_step_height_max}]",
+                flush=True,
+            )
     env = gym.make(args_cli.task, cfg=env_cfg)
     env = RslRlVecEnvWrapper(env)
     runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
     load_checkpoint(runner, args_cli.checkpoint)
+
+    if args_cli.ablate_attn != "none":
+        import types
+
+        def _make_ablated_forward(mode):
+            def forward(self, img, info, near_info):
+                x, key_mask = self._encode_tokens(img)
+                B = x.shape[0]
+                if mode == "far_local":
+                    info = near_info[:, 0, :]
+                elif mode == "far_zero":
+                    info = torch.zeros_like(info)
+                if mode == "near_goal":
+                    near_info = info.unsqueeze(1).expand(-1, near_info.shape[1], -1)
+                elif mode == "near_zero":
+                    near_info = torch.zeros_like(near_info)
+                q_far = self.info_proj(info).unsqueeze(1)
+                far_heads, _ = self.far_attn.attend(q_far, x, key_mask)
+                far_out = self.far_attn.out_proj(far_heads).squeeze(1)
+                K = near_info.shape[1]
+                q_near = self.info_proj(near_info.reshape(B * K, -1)).view(B, K, -1)
+                near_heads, _ = self.near_attn.attend(q_near, x, key_mask)
+                pooled = self.near_pool(near_heads.reshape(B, -1))
+                near_out = self.near_attn.out_proj(pooled)
+                if mode == "no_far":
+                    far_out = torch.zeros_like(far_out)
+                if mode == "no_near":
+                    near_out = torch.zeros_like(near_out)
+                return far_out + near_out
+
+            return forward
+
+        for _name in ("actor_critic_1", "actor_critic_2", "actor_critic"):
+            _ac = getattr(runner.alg, _name, None)
+            if _ac is not None and getattr(_ac, "near_far_attention", False):
+                _ac.attn_image_net.forward = types.MethodType(
+                    _make_ablated_forward(args_cli.ablate_attn), _ac.attn_image_net
+                )
+        print(f"[eval] attention query ablation: {args_cli.ablate_attn}", flush=True)
+
     policy = runner.get_inference_policy(device=env.unwrapped.device, policy_index=args_cli.policy_idx)
+
+    if args_cli.ablate_path == "zero":
+        _orig_policy = policy
+        _anchors = torch.log1p(torch.tensor([0.4, 0.8, 1.2, 1.6, 2.0], dtype=torch.float32))
+
+        def policy(obs_tensor, _orig=_orig_policy):
+            """Training-dropout-equivalent path removal: 17:97 = 80 path dims ([g 15 | l 5] x 4)."""
+            out = obs_tensor.clone()
+            out[:, 12] = 0.0
+            out[:, 17:77] = 0.0
+            local = out[:, 77:97].view(-1, 5, 4)
+            local.zero_()
+            local[:, :, 0] = 1.0
+            local[:, :, 3] = _anchors.to(out.device)
+            return _orig(out)
+
+        print("[eval] path ablation: zero (dropout-equivalent, local = forward anchors)", flush=True)
 
     obs = env.get_observations()
     if isinstance(obs, tuple):
@@ -720,13 +888,16 @@ def main():
         orig_forward = ac.attn_image_net.forward
         lookahead = float(args_cli.query_lookahead)
 
-        def patched_image_forward(img, info):
+        def patched_image_forward(img, info, near_info=None):
             info = info.clone()
             if query_dir["v"] is not None:
-                info[:, 12:15] = query_dir["v"]
+                # Layout: 12 = distance_to_path, 13:16 = goal direction, 16 = log(1 + distance).
+                info[:, 13:16] = query_dir["v"]
                 if not args_cli.query_keep_distance:
-                    info[:, 15] = math.log(lookahead + 1.0)
-            return orig_forward(img, info)
+                    info[:, 16] = math.log(lookahead + 1.0)
+            if near_info is None:
+                return orig_forward(img, info)
+            return orig_forward(img, info, near_info)
 
         ac.attn_image_net.forward = patched_image_forward
         print(f"[eval] image cross-attention query = path point {lookahead:.2f} m ahead", flush=True)

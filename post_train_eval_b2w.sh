@@ -37,7 +37,13 @@ EPISODES="${EPISODES:-200}"
 STAMP="$(date +%Y-%m-%d)"
 LOG_DIR="$ROOT/logs"
 mkdir -p "$LOG_DIR" "$ROOT/docs/evals"
-TRAIN_LOG="$LOG_DIR/${RUN_NAME}_resume_${STAMP}.log"
+if [[ -n "$RESUME_RUN" ]]; then
+  TRAIN_LOG="$LOG_DIR/${RUN_NAME}_resume_${STAMP}.log"
+  MODE_DESC="resume run=$RESUME_RUN ckpt=$RESUME_CKPT warm_start=$WARM_START"
+else
+  TRAIN_LOG="$LOG_DIR/${RUN_NAME}_train_${STAMP}.log"
+  MODE_DESC="fresh (from scratch)"
+fi
 EVAL_LOG="$LOG_DIR/${RUN_NAME}_eval_${STAMP}.log"
 
 ENV_DIR="${CONDA_ENV_DIR:-/home/yichangfeng/miniforge3/envs/sru-pathaware}"
@@ -48,7 +54,7 @@ fi
 
 say() { echo "[post_train_eval $(date -Is)] $*" | tee -a "$EVAL_LOG"; }
 
-say "start (run_name=$RUN_NAME, resume=$RESUME_CKPT, warm_start=$WARM_START, target=$TARGET_ITERATIONS)"
+say "start (run_name=$RUN_NAME, mode=$MODE_DESC, target=$TARGET_ITERATIONS)"
 
 # --- 1. training ------------------------------------------------------------
 say "training -> $TRAIN_LOG"

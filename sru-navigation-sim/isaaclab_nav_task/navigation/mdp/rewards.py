@@ -313,7 +313,7 @@ def heading_progress_to_path(
     so this pays the **decrease** in heading error instead.
 
     The error is measured to the point `lookahead_m` ahead on the path (the last of
-    `get_path_local`'s 15 samples: index 0 sits on the robot and its direction is degenerate).
+    `get_path_local`'s samples, whose default sampling includes the degenerate point on the robot).
 
     **The paid quantity is a bounded integrator, not `prev - err` clamped.** The first version paid
     `clamp(prev - err, +-max_step_rad)` and reset `prev := err` every step. That is *not* a potential:

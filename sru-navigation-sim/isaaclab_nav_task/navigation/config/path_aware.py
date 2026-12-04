@@ -27,8 +27,9 @@ What it does
   the robot is also slower than 0.25 m/s inside an 0.8 m radius; timeout success judged on the
   timeout step itself
 * horizon -> 90 s (the reward-log normaliser changes with it: `Episode_Reward/* x 90`)
-* observations -> `distance_to_path` (1) and a 6 m local path (60) join the global path (60), for
-  both the policy and the critic group
+* observations -> `distance_to_path` (1) and a 2 m local path (5 points, 20 dims) join the global
+  path (60), for both the policy and the critic group; the local points are also the image
+  cross-attention's near query (v1.6)
 """
 
 from __future__ import annotations
@@ -52,7 +53,13 @@ from isaaclab_nav_task.navigation.mdp.custom_noise import DeltaTransformPathNois
 DEFAULT_PATH_CATEGORY_WEIGHTS = [0.60, 0.25, 0.05, 0.10]
 DEFAULT_SEG_PADDING_M = 0.31
 DEFAULT_EPISODE_LENGTH_S = 90.0
-LOCAL_PATH_HORIZON_M = 6.0
+# v1.6: the local path is the *near-field* observation and the source of the image cross-attention
+# near query. 2 m / 5 points samples 0.4, 0.8, 1.2, 1.6, 2.0 m - the first two cover the 0.3-0.8 m
+# band the zero-shot probe found useful, and excluding the point on the robot avoids its degenerate
+# direction. The default horizon of `get_path_local` is left at 6 m so the reward and the eval probe
+# keep their old sampling; this term passes the new values explicitly.
+LOCAL_PATH_HORIZON_M = 2.0
+LOCAL_PATH_NUM_POINTS = 5
 # Lookahead used by `heading_progress_to_path` (the reward only - there is deliberately no
 # `[cos, sin]` observation term): ~1.8 s of travel at 0.8 m/s, so the heading term leads the corner
 # instead of chasing it. The policy already sees the path points in body frame and can infer the
@@ -74,6 +81,14 @@ GOAL_STOP_SPEED_MPS: float = 0.25
 # (docs/reports/v1p4_freeze_diagnosis_2026-11-30.md). The narrow-door half of F is blocked on the
 # planner - see docs/specs/v1p5_obstacle_plan.md section 0.5.
 FOCUS_GOAL_PROB: float = 0.2
+
+# v1.6-D: share of narrow-door episodes forced through the opening. The door tile's wall spans the
+# whole tile with one 1.1 m opening; random sampling put the endpoints on opposite sides only 17/30
+# times (measured on the View task), so in the rest the episode was a straight line past a wall with
+# a hole in it. At 1.0 every door-tile episode crosses, in one of four layouts drawn uniformly -
+# straight, 90-degree turn before the opening, 90-degree turn after it, or both - with the turn side
+# and crossing direction randomised (mdp/navigation/goal_commands.py: `sample_door_crossing`).
+DOOR_CROSS_PROB: float = 1.0
 
 # v1.5-F3c: what a *standstill* is, for both the reward and the `Metrics/` diagnostics.
 # The v1.5-F3 version measured the instantaneous base velocity and required 5 consecutive decision
@@ -148,6 +163,7 @@ def apply_path_aware_v2(
     # A share of episodes is routed to a focus region (stair platform) so that climbing is an
     # ordinary part of the distribution instead of a rarity.
     env_cfg.commands.robot_goal.focus_goal_prob = float(FOCUS_GOAL_PROB)
+    env_cfg.commands.robot_goal.door_cross_prob = float(DOOR_CROSS_PROB)
 
     # --- standstill detection (v1.5-F3c) -----------------------------------------------
     # The reward term only reads `standstill_active`; the window and its thresholds live on the
@@ -180,8 +196,17 @@ def apply_path_aware_v2(
     def local_path_term():
         return ObsTerm(
             func=mdp.generated_path_local_reshaped,
-            params={"command_name": "robot_goal", "flatten": True, "horizon_m": LOCAL_PATH_HORIZON_M},
-            noise=DeltaTransformPathNoiseCfg(rotation=0.1, translation=0.5, noise_prob=0.1, remove_dist=False),
+            params={
+                "command_name": "robot_goal",
+                "flatten": True,
+                "horizon_m": LOCAL_PATH_HORIZON_M,
+                "num_points": LOCAL_PATH_NUM_POINTS,
+                "include_start": False,
+                "raw_log_distance": True,
+            },
+            # 0.5 m of translation noise on a 0.4 m anchor is a 125% perturbation; the near query
+            # would jitter to the point of being useless. The global path keeps its 0.5 m/0.1 rad.
+            noise=DeltaTransformPathNoiseCfg(rotation=0.05, translation=0.15, noise_prob=0.1, remove_dist=False),
         )
 
     def distance_term():

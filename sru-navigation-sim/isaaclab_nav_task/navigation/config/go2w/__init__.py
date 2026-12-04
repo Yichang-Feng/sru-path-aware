@@ -408,6 +408,40 @@ gym.register(
     },
 )
 
+# v1.6 RealSense variant: the B2W v1.6 MDPO recipe (near/far, 2 m local path, dropout 0.2, the
+# sigma fix and 4000→5500 tail, seed 60) on Go2W, with the deployment RealSense D435 depth model.
+gym.register(
+    id="Isaac-Nav-MDPO-Go2W-PathAware-V1p6-v0",
+    entry_point="isaaclab_nav_task.navigation:NavigationEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": navigation_env_cfg.Go2WNavigationEnvCfg_PathAwareV1p6,
+        "rsl_rl_cfg_entry_point": agents.rsl_rl_cfg.Go2WNavMDPORunnerPathAwareV1p6Cfg,
+    },
+)
+
+gym.register(
+    id="Isaac-Nav-MDPO-Go2W-PathAware-V1p6-Play-v0",
+    entry_point="isaaclab_nav_task.navigation:NavigationEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": navigation_env_cfg.Go2WNavigationEnvCfg_PathAwareV1p6_PLAY,
+        "rsl_rl_cfg_entry_point": agents.rsl_rl_cfg.Go2WNavMDPORunnerPathAwareV1p6Cfg,
+    },
+)
+
+# Viewing helper: the clean Play protocol restricted to maze / long stairs / doors (equal
+# proportions, columns 0-3 / 4-7 / 8-11), so no pit or non-maze tile is generated.
+gym.register(
+    id="Isaac-Nav-MDPO-Go2W-PathAware-V1p6-Play-View-v0",
+    entry_point="isaaclab_nav_task.navigation:NavigationEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": navigation_env_cfg.Go2WNavigationEnvCfg_PathAwareV1p6_VIEW,
+        "rsl_rl_cfg_entry_point": agents.rsl_rl_cfg.Go2WNavMDPORunnerPathAwareV1p6Cfg,
+    },
+)
+
 
 # =============================================================================
 # Paper-aligned Go2W path-aware aliases (single stage, no curriculum, ZED-X camera)

@@ -10,13 +10,19 @@ Attention is applied in batched mode (outside RNN loop) for efficiency.
 
 from __future__ import annotations
 
+import math
 from typing import List, Optional
 
 import torch
 import torch.nn as nn
 from torch.distributions import Normal
 
-from rsl_rl.networks.sru_memory import LSTM_SRU, CrossAttentionFuseModule, PathEncoder
+from rsl_rl.networks.sru_memory import (
+    LSTM_SRU,
+    CrossAttentionFuseModule,
+    NearFarCrossAttentionFuseModule,
+    PathEncoder,
+)
 from rsl_rl.utils import unpad_trajectories
 
 
@@ -69,6 +75,9 @@ class ActorCriticSRU(nn.Module):
         path_length: int = 60,
         path_embed_dim: int = 32,
         path_input_dim: int = 4,
+        near_far_attention: bool = False,
+        local_path_points: int = 0,
+        local_path_horizon_m: float = 2.0,
         log_std_min: float = -2.5,
         log_std_max: float = 0.2,
         **kwargs,
@@ -98,13 +107,42 @@ class ActorCriticSRU(nn.Module):
 
         self.path_length = path_length
         self.path_input_dim = path_input_dim
+        if path_length % path_input_dim != 0:
+            raise ValueError(f"path_length ({path_length}) must be a multiple of path_input_dim ({path_input_dim})")
         self.num_waypoints = path_length // path_input_dim
+
+        # v1.6 near/far image attention: the local path block feeds a set of near query tokens.
+        # `local_path_points` is the number of trailing path waypoints that belong to the local path.
+        self.near_far_attention = bool(near_far_attention)
+        self.local_path_points = int(local_path_points)
+        self.local_path_length = self.local_path_points * self.path_input_dim
+        self.local_path_horizon_m = float(local_path_horizon_m)
+        if self.near_far_attention:
+            if self.local_path_points <= 0:
+                raise ValueError("near_far_attention requires local_path_points > 0")
+            if self.local_path_length > path_length:
+                raise ValueError(
+                    f"local path block ({self.local_path_length}) exceeds the path block ({path_length})"
+                )
+
+        # Fixed forward anchors used when path dropout removes the path (and its near tokens). The
+        # arc lengths match `get_path_local(include_start=False)` so the fallback is in-distribution.
+        fallback = torch.zeros(self.local_path_points, self.path_input_dim)
+        for point_index in range(self.local_path_points):
+            distance = (point_index + 1) * self.local_path_horizon_m / max(self.local_path_points, 1)
+            fallback[point_index, 0] = 1.0
+            fallback[point_index, 3] = math.log1p(distance)
+        self.register_buffer("local_path_fallback", fallback.reshape(-1), persistent=False)
 
         # For actor: proprioceptive data + path data + image data
         # For critic: proprioceptive data + path data + height data + image data + time data
         self.actor_proprioceptive_input_dim = (
             num_actor_obs - self.num_image_features * self.num_cameras - path_length
         )
+        # Observation layout contract: [vel 3, ang_vel 3, gravity 3, last_action 3,
+        # distance_to_path 1, target_position 4]. The last five proprioceptive slots are the goal
+        # command; the one immediately before them is `distance_to_path`.
+        self.distance_to_path_index = self.actor_proprioceptive_input_dim - 5
         self.critic_proprioceptive_input_dim = (
             num_critic_obs - self.num_height_features - self.num_image_features * self.num_cameras - 1 - path_length
         )
@@ -121,12 +159,21 @@ class ActorCriticSRU(nn.Module):
 
         # Attention modules (applied in batch, outside RNN loop)
         # spatial_dims = (D, H, W) where D=num_cameras for image, D=1 for height
-        self.attn_image_net = CrossAttentionFuseModule(
-            image_dim=image_input_dims[0],
-            info_dim=self.actor_proprioceptive_input_dim,
-            num_heads=4,
-            spatial_dims=(num_cameras, image_input_dims[1], image_input_dims[2]),
-        )
+        if self.near_far_attention:
+            self.attn_image_net = NearFarCrossAttentionFuseModule(
+                image_dim=image_input_dims[0],
+                info_dim=self.actor_proprioceptive_input_dim,
+                num_heads=4,
+                spatial_dims=(num_cameras, image_input_dims[1], image_input_dims[2]),
+                near_num_tokens=self.local_path_points,
+            )
+        else:
+            self.attn_image_net = CrossAttentionFuseModule(
+                image_dim=image_input_dims[0],
+                info_dim=self.actor_proprioceptive_input_dim,
+                num_heads=4,
+                spatial_dims=(num_cameras, image_input_dims[1], image_input_dims[2]),
+            )
         self.attn_height_net = CrossAttentionFuseModule(
             image_dim=height_input_dims[0],
             info_dim=self.critic_proprioceptive_input_dim,
@@ -334,7 +381,27 @@ class ActorCriticSRU(nn.Module):
             image_input = image_list[0]  # Single tensor
 
         # Batched attention (process all timesteps at once)
-        image_features = self.attn_image_net(image_input, other_obs)
+        if self.near_far_attention:
+            # Near query token layout is slot-aligned with the goal query that `info_proj` was
+            # trained on: [proprio 0:12 | distance_to_path | local point direction xyz | local
+            # log(1 + d)]. The goal direction/log-distance slots are replaced, the rest is kept.
+            local_path = path_obs.reshape(-1, self.path_length)[:, -self.local_path_length :]
+            local_path = local_path.reshape(-1, self.local_path_points, self.path_input_dim)
+            prefix = other_obs[:, : self.distance_to_path_index]
+            distance_to_path = other_obs[
+                :, self.distance_to_path_index : self.distance_to_path_index + 1
+            ]
+            near_info = torch.cat(
+                [
+                    prefix.unsqueeze(1).expand(-1, self.local_path_points, -1),
+                    distance_to_path.unsqueeze(1).expand(-1, self.local_path_points, -1),
+                    local_path,
+                ],
+                dim=-1,
+            )
+            image_features = self.attn_image_net(image_input, other_obs, near_info)
+        else:
+            image_features = self.attn_image_net(image_input, other_obs)
 
         # Reshape for batch mode
         if batch_mode:
@@ -353,6 +420,40 @@ class ActorCriticSRU(nn.Module):
         path_embed = self._encode_path(self.attn_path_net, path_obs, batch_mode, masks)
 
         return torch.cat([combined_features, path_embed], dim=-1)
+
+    def apply_path_dropout(self, observations: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+        """Mask the path block of `observations` where `mask` is 1 (training-time path dropout).
+
+        The mask is applied to the *observation* rather than inside attention: the rollout then
+        stores the exact input the policy acted on, and PPO's recomputation needs no extra mask
+        bookkeeping. Global path and `distance_to_path` are zeroed; the local path is replaced by
+        fixed forward anchors so the image near query stays in-distribution instead of collapsing
+        into a body-only query; the goal command (the last four proprioceptive slots) is untouched.
+
+        Args:
+            observations: `(N, num_actor_obs)` policy observation.
+            mask: `(N, 1)` or `(N,)` — 1 drops the path for that environment, 0 keeps it.
+
+        Returns:
+            The masked observation, same shape.
+        """
+        if mask is None or self.path_length <= 0:
+            return observations
+
+        image_features = self.num_image_features * self.num_cameras
+        path_end = observations.shape[-1] - image_features
+        path_start = path_end - self.path_length
+        local_start = path_end - self.local_path_length
+
+        masked = observations.clone()
+        masked[..., path_start:local_start] = 0.0
+        if self.local_path_length > 0:
+            fallback = self.local_path_fallback.to(observations.device, observations.dtype)
+            masked[..., local_start:path_end] = fallback
+        masked[..., self.distance_to_path_index] = 0.0
+
+        drop = mask.reshape(-1, 1).to(device=observations.device, dtype=torch.bool)
+        return torch.where(drop, masked, observations)
 
     def process_critic_input(self, observations: torch.Tensor, masks, hidden_states) -> torch.Tensor:
         """Process critic observations through attention and RNN.
@@ -508,6 +609,8 @@ class ActorCriticSRU(nn.Module):
                 path_length=self.path_length,
                 num_waypoints=self.num_waypoints,
                 path_input_dim=self.path_input_dim,
+                near_far_attention=self.near_far_attention,
+                local_path_points=self.local_path_points,
                 normalizer=normalizer,
             )
         else:
@@ -523,6 +626,8 @@ class ActorCriticSRU(nn.Module):
                 path_length=self.path_length,
                 num_waypoints=self.num_waypoints,
                 path_input_dim=self.path_input_dim,
+                near_far_attention=self.near_far_attention,
+                local_path_points=self.local_path_points,
                 normalizer=normalizer,
             )
 
@@ -579,6 +684,8 @@ class ActorCriticSRU(nn.Module):
                 path_length=self.path_length,
                 num_waypoints=self.num_waypoints,
                 path_input_dim=self.path_input_dim,
+                near_far_attention=self.near_far_attention,
+                local_path_points=self.local_path_points,
                 normalizer=normalizer,
             )
         else:
@@ -594,6 +701,8 @@ class ActorCriticSRU(nn.Module):
                 path_length=self.path_length,
                 num_waypoints=self.num_waypoints,
                 path_input_dim=self.path_input_dim,
+                near_far_attention=self.near_far_attention,
+                local_path_points=self.local_path_points,
                 normalizer=normalizer,
             )
 
@@ -644,7 +753,8 @@ class _ActorCriticSRUExporterSingleCam(nn.Module):
 
     __constants__ = [
         'num_image_features', 'actor_proprioceptive_input_dim', 'image_c', 'image_h', 'image_w',
-        'path_length', 'num_waypoints', 'path_input_dim',
+        'path_length', 'num_waypoints', 'path_input_dim', 'near_far_attention', 'local_path_length',
+        'local_path_points',
     ]
 
     def __init__(
@@ -660,6 +770,8 @@ class _ActorCriticSRUExporterSingleCam(nn.Module):
         path_length: int,
         num_waypoints: int,
         path_input_dim: int,
+        near_far_attention: bool = False,
+        local_path_points: int = 0,
         normalizer=None,
     ):
         super().__init__()
@@ -682,6 +794,9 @@ class _ActorCriticSRUExporterSingleCam(nn.Module):
         self.path_length = path_length
         self.num_waypoints = num_waypoints
         self.path_input_dim = path_input_dim
+        self.near_far_attention = near_far_attention
+        self.local_path_points = local_path_points
+        self.local_path_length = local_path_points * path_input_dim
 
         # Register hidden state buffers for LSTM_SRU
         self.register_buffer(
@@ -712,7 +827,21 @@ class _ActorCriticSRUExporterSingleCam(nn.Module):
         image_obs = image_obs.reshape(-1, self.image_c, self.image_h, self.image_w)
 
         # Attention processing
-        image_features = self.attn_image_net(image_obs, other_obs)
+        if self.near_far_attention:
+            local_path = path_obs.reshape(-1, self.path_length)[:, -self.local_path_length :]
+            local_path = local_path.reshape(-1, self.local_path_points, self.path_input_dim)
+            d_index = self.actor_proprioceptive_input_dim - 5
+            near_info = torch.cat(
+                [
+                    other_obs[:, :d_index].unsqueeze(1).expand(-1, self.local_path_points, -1),
+                    other_obs[:, d_index : d_index + 1].unsqueeze(1).expand(-1, self.local_path_points, -1),
+                    local_path,
+                ],
+                dim=-1,
+            )
+            image_features = self.attn_image_net(image_obs, other_obs, near_info)
+        else:
+            image_features = self.attn_image_net(image_obs, other_obs)
 
         # Concatenate image features with proprioceptive observations
         combined_features = torch.cat([image_features, other_obs], dim=-1)
@@ -750,7 +879,8 @@ class _ActorCriticSRUExporterDualCam(nn.Module):
 
     __constants__ = [
         'num_image_features', 'actor_proprioceptive_input_dim', 'image_c', 'image_h', 'image_w',
-        'path_length', 'num_waypoints', 'path_input_dim',
+        'path_length', 'num_waypoints', 'path_input_dim', 'near_far_attention', 'local_path_length',
+        'local_path_points',
     ]
 
     def __init__(
@@ -766,6 +896,8 @@ class _ActorCriticSRUExporterDualCam(nn.Module):
         path_length: int,
         num_waypoints: int,
         path_input_dim: int,
+        near_far_attention: bool = False,
+        local_path_points: int = 0,
         normalizer=None,
     ):
         super().__init__()
@@ -788,6 +920,9 @@ class _ActorCriticSRUExporterDualCam(nn.Module):
         self.path_length = path_length
         self.num_waypoints = num_waypoints
         self.path_input_dim = path_input_dim
+        self.near_far_attention = near_far_attention
+        self.local_path_points = local_path_points
+        self.local_path_length = local_path_points * path_input_dim
 
         # Register hidden state buffers for LSTM_SRU
         self.register_buffer(
@@ -822,7 +957,21 @@ class _ActorCriticSRUExporterDualCam(nn.Module):
         ]
 
         # Attention processing
-        image_features = self.attn_image_net(image_list, other_obs)
+        if self.near_far_attention:
+            local_path = path_obs.reshape(-1, self.path_length)[:, -self.local_path_length :]
+            local_path = local_path.reshape(-1, self.local_path_points, self.path_input_dim)
+            d_index = self.actor_proprioceptive_input_dim - 5
+            near_info = torch.cat(
+                [
+                    other_obs[:, :d_index].unsqueeze(1).expand(-1, self.local_path_points, -1),
+                    other_obs[:, d_index : d_index + 1].unsqueeze(1).expand(-1, self.local_path_points, -1),
+                    local_path,
+                ],
+                dim=-1,
+            )
+            image_features = self.attn_image_net(image_list, other_obs, near_info)
+        else:
+            image_features = self.attn_image_net(image_list, other_obs)
 
         # Concatenate image features with proprioceptive observations
         combined_features = torch.cat([image_features, other_obs], dim=-1)
@@ -1017,6 +1166,8 @@ class _ActorCriticSRUONNXExporterSingleCam(nn.Module):
         path_length: int,
         num_waypoints: int,
         path_input_dim: int,
+        near_far_attention: bool = False,
+        local_path_points: int = 0,
         normalizer=None,
     ):
         super().__init__()
@@ -1039,6 +1190,9 @@ class _ActorCriticSRUONNXExporterSingleCam(nn.Module):
         self.path_length = path_length
         self.num_waypoints = num_waypoints
         self.path_input_dim = path_input_dim
+        self.near_far_attention = near_far_attention
+        self.local_path_points = local_path_points
+        self.local_path_length = local_path_points * path_input_dim
 
     def forward(
         self, observations: torch.Tensor, hidden_state: torch.Tensor, cell_state: torch.Tensor
@@ -1058,7 +1212,21 @@ class _ActorCriticSRUONNXExporterSingleCam(nn.Module):
         image_obs = image_obs.unsqueeze(2)  # (B, C, 1, H, W)
 
         # Attention processing (positional encoding cached on first call)
-        image_features = self.attn_image_net(image_obs, other_obs)
+        if self.near_far_attention:
+            local_path = path_obs.reshape(-1, self.path_length)[:, -self.local_path_length :]
+            local_path = local_path.reshape(-1, self.local_path_points, self.path_input_dim)
+            d_index = self.actor_proprioceptive_input_dim - 5
+            near_info = torch.cat(
+                [
+                    other_obs[:, :d_index].unsqueeze(1).expand(-1, self.local_path_points, -1),
+                    other_obs[:, d_index : d_index + 1].unsqueeze(1).expand(-1, self.local_path_points, -1),
+                    local_path,
+                ],
+                dim=-1,
+            )
+            image_features = self.attn_image_net(image_obs, other_obs, near_info)
+        else:
+            image_features = self.attn_image_net(image_obs, other_obs)
 
         # Concatenate image features with proprioceptive observations
         combined_features = torch.cat([image_features, other_obs], dim=-1)
@@ -1103,6 +1271,8 @@ class _ActorCriticSRUONNXExporterDualCam(nn.Module):
         path_length: int,
         num_waypoints: int,
         path_input_dim: int,
+        near_far_attention: bool = False,
+        local_path_points: int = 0,
         normalizer=None,
     ):
         super().__init__()
@@ -1125,6 +1295,9 @@ class _ActorCriticSRUONNXExporterDualCam(nn.Module):
         self.path_length = path_length
         self.num_waypoints = num_waypoints
         self.path_input_dim = path_input_dim
+        self.near_far_attention = near_far_attention
+        self.local_path_points = local_path_points
+        self.local_path_length = local_path_points * path_input_dim
 
     def forward(
         self, observations: torch.Tensor, hidden_state: torch.Tensor, cell_state: torch.Tensor
@@ -1147,7 +1320,21 @@ class _ActorCriticSRUONNXExporterDualCam(nn.Module):
         image_stacked = torch.stack([image_front, image_back], dim=2)
 
         # Attention processing (positional encoding cached on first call)
-        image_features = self.attn_image_net(image_stacked, other_obs)
+        if self.near_far_attention:
+            local_path = path_obs.reshape(-1, self.path_length)[:, -self.local_path_length :]
+            local_path = local_path.reshape(-1, self.local_path_points, self.path_input_dim)
+            d_index = self.actor_proprioceptive_input_dim - 5
+            near_info = torch.cat(
+                [
+                    other_obs[:, :d_index].unsqueeze(1).expand(-1, self.local_path_points, -1),
+                    other_obs[:, d_index : d_index + 1].unsqueeze(1).expand(-1, self.local_path_points, -1),
+                    local_path,
+                ],
+                dim=-1,
+            )
+            image_features = self.attn_image_net(image_stacked, other_obs, near_info)
+        else:
+            image_features = self.attn_image_net(image_stacked, other_obs)
 
         # Concatenate image features with proprioceptive observations
         combined_features = torch.cat([image_features, other_obs], dim=-1)

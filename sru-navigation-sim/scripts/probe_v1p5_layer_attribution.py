@@ -132,7 +132,23 @@ def forward(model, obs: torch.Tensor, patch: dict | None = None, reset: bool = T
     path = other[..., -model.path_length:]
     proprio = other[..., :-model.path_length].reshape(-1, model.actor_proprioceptive_input_dim)
 
-    img_feat = model.attn_image_net(image, proprio)
+    if getattr(model, "near_far_attention", False):
+        local = path[:, -model.local_path_length :].reshape(
+            -1, model.local_path_points, model.path_input_dim
+        )
+        prefix = proprio[:, : model.distance_to_path_index]
+        d_path = proprio[:, model.distance_to_path_index : model.distance_to_path_index + 1]
+        near_info = torch.cat(
+            [
+                prefix.unsqueeze(1).expand(-1, model.local_path_points, -1),
+                d_path.unsqueeze(1).expand(-1, model.local_path_points, -1),
+                local,
+            ],
+            dim=-1,
+        )
+        img_feat = model.attn_image_net(image, proprio, near_info)
+    else:
+        img_feat = model.attn_image_net(image, proprio)
     if "img_feat" in patch:
         img_feat = patch["img_feat"]
     comb = torch.cat([img_feat, proprio], dim=-1)

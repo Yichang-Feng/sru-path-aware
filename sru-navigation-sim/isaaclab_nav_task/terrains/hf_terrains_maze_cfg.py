@@ -109,8 +109,70 @@ class HfMazeTerrainCfg(HfTerrainBaseCfg):
     add_stairs_to_maze: bool = False
     """Add stairs to the maze. Defaults to False."""
 
+    stair_num_steps: int = 5
+    """Number of steps per staircase cell (v1.6: the unified Go2W task uses 10)."""
+
+    stair_cell_pixels: int = 20
+    """Pixel length of one staircase cell in the height field (2.0 m at horizontal_scale 0.1).
+
+    Must be divisible by `stair_num_steps`. Ten steps over 30 px is a 0.3 m tread - the measured
+    deployment tread - and a 1.5-2.5 m rise over a 3.0 m run.
+    """
+
+    stair_step_height_min: float = 0.2
+    """Lower bound of the per-tile step height in metres (default keeps the historical 0.2 m).
+
+    The v1.6 task uses 0.15 m; 80% of tiles draw from [min, 0.20] and 20% from [0.20, max].
+    """
+
+    stair_step_height_max: float = 0.2
+    """Upper bound of the per-tile step height in metres (v1.6 uses 0.25 m)."""
+
+    stair_side_walls: bool = False
+    """Add walls along both sides of every staircase (the deployment stairwell has them).
+
+    The walls use `wall_height` (or the platform top if higher) and are marked invalid so the
+    planner treats them as obstacles.
+    """
+
+    stair_width_m: float = 0.0
+    """Clear width between the side walls in metres (0 = the full stair cell width).
+
+    The deployment long staircase is 1.30-1.40 m wide; the v1.6 task uses 1.35 m. The walls fill
+    the remaining side strips of the 3.0 m stair cell.
+    """
+
+    center_clear_half_cells: int = 1
+    """Half-width, in maze cells, of the flat spawn patch cleared at the tile centre.
+
+    The default 1 gives the historical 3x3-cell (6x6 m) patch. Long staircases occupy most of the
+    15-cell grid, so the v1.6 task sets 0 (1 cell) and places the staircase away from the centre.
+    """
+
     dynamic_obstacles: bool = False
     """Enable pit/trough obstacles. Defaults to False."""
+
+    doors: bool = False
+    """Generate a narrow-door tile: a full-width wall with one door opening (v1.6).
+
+    The deployment doorway is 1.00-1.10 m. The current PRM cannot thread 1.0-1.2 m doors by pure
+    random node sampling (docs/specs/v1p5_obstacle_plan.md section 0.5), so the generator also
+    stores the two door-centerline node positions in `height_field_door_points`; the PRM adds them
+    and connects them through the opening.
+    """
+
+    door_width_m: float = 1.1
+    """Clear door opening in metres (v1.6: 1.00-1.10 m is enough)."""
+
+    door_wall_thickness_m: float = 0.2
+    """Thickness of the door wall in metres."""
+
+    height_field_door_points: torch.Tensor = None
+    """Door-centerline node positions, `[num_doors, 4]` (x, y, 0, 0) in height-map cells.
+
+    Stored by the door generator and collected by `terrains/patches.py`; the PRM inserts these
+    nodes so a 1.1 m opening is reachable without changing the global node density.
+    """
 
     # =========================================================================
     # Random Number Generator

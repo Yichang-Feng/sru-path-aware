@@ -1,0 +1,153 @@
+{
+  "task": "Isaac-Nav-MDPO-B2W-Play-v0",
+  "staircases": [
+    {
+      "tile": 41,
+      "edge": [
+        113,
+        97,
+        -1,
+        0
+      ],
+      "robot_up": [
+        129,
+        97
+      ],
+      "robot_down": [
+        31,
+        97
+      ],
+      "platform_h": 1.5
+    }
+  ],
+  "results": [
+    {
+      "z_start": 0.5056942701339722,
+      "z_end": 0.2529803216457367,
+      "z_max": 0.5056942701339722,
+      "z_min": 0.24122054874897003,
+      "dz_net": -0.2527139484882355,
+      "dz_max": 0.0,
+      "traveled": 1.486847301130183,
+      "stuck": false,
+      "tile": 41,
+      "direction": "up",
+      "vx_cmd": 0.6,
+      "platform_h": 1.5,
+      "climbed": false,
+      "descended": false
+    },
+    {
+      "z_start": 0.7659207582473755,
+      "z_end": 0.7590076327323914,
+      "z_max": 0.776491105556488,
+      "z_min": 0.7256571054458618,
+      "dz_net": -0.006913125514984131,
+      "dz_max": 0.010570347309112549,
+      "traveled": 1.3464625549677294,
+      "stuck": false,
+      "tile": 41,
+      "direction": "up",
+      "vx_cmd": 0.8,
+      "platform_h": 1.5,
+      "climbed": false,
+      "descended": false
+    },
+    {
+      "z_start": 0.5412452816963196,
+      "z_end": 0.19595547020435333,
+      "z_max": 0.5634570121765137,
+      "z_min": 0.13481803238391876,
+      "dz_net": -0.34528981149196625,
+      "dz_max": 0.022211730480194092,
+      "traveled": 2.5181886368372943,
+      "stuck": false,
+      "tile": 41,
+      "direction": "up",
+      "vx_cmd": 1.0,
+      "platform_h": 1.5,
+      "climbed": false,
+      "descended": false
+    },
+    {
+      "z_start": 0.7739518284797668,
+      "z_end": 0.7531246542930603,
+      "z_max": 0.7781770825386047,
+      "z_min": 0.683968722820282,
+      "dz_net": -0.020827174186706543,
+      "dz_max": 0.004225254058837891,
+      "traveled": 1.900621695240261,
+      "stuck": false,
+      "tile": 41,
+      "direction": "up",
+      "vx_cmd": 1.2,
+      "platform_h": 1.5,
+      "climbed": false,
+      "descended": false
+    },
+    {
+      "z_start": 1.849024772644043,
+      "z_end": 1.8929611444473267,
+      "z_max": 1.9379318952560425,
+      "z_min": 1.849024772644043,
+      "dz_net": 0.04393637180328369,
+      "dz_max": 0.08890712261199951,
+      "traveled": 1.714709897292778,
+      "stuck": false,
+      "tile": 41,
+      "direction": "down",
+      "vx_cmd": 0.6,
+      "platform_h": 1.5,
+      "climbed": false,
+      "descended": false
+    },
+    {
+      "z_start": 0.32418906688690186,
+      "z_end": 1.2076054811477661,
+      "z_max": 1.2076054811477661,
+      "z_min": 0.32418906688690186,
+      "dz_net": 0.8834164142608643,
+      "dz_max": 0.8834164142608643,
+      "traveled": 8.031309094280005,
+      "stuck": false,
+      "tile": 41,
+      "direction": "down",
+      "vx_cmd": 0.8,
+      "platform_h": 1.5,
+      "climbed": true,
+      "descended": false
+    },
+    {
+      "z_start": 1.9230022430419922,
+      "z_end": 1.8862658739089966,
+      "z_max": 1.9230022430419922,
+      "z_min": 1.8604705333709717,
+      "dz_net": -0.036736369132995605,
+      "dz_max": 0.0,
+      "traveled": 0.7739684414700605,
+      "stuck": false,
+      "tile": 41,
+      "direction": "down",
+      "vx_cmd": 1.0,
+      "platform_h": 1.5,
+      "climbed": false,
+      "descended": false
+    },
+    {
+      "z_start": 2.2817041873931885,
+      "z_end": 1.5169978141784668,
+      "z_max": 2.282351493835449,
+      "z_min": 1.447484016418457,
+      "dz_net": -0.7647063732147217,
+      "dz_max": 0.0006473064422607422,
+      "traveled": 5.443259223044151,
+      "stuck": false,
+      "tile": 41,
+      "direction": "down",
+      "vx_cmd": 1.2,
+      "platform_h": 1.5,
+      "climbed": false,
+      "descended": false
+    }
+  ]
+}

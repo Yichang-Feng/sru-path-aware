@@ -40,12 +40,17 @@ class B2WNavMDPORunnerCfg(RslRlOnPolicyRunnerCfg):
         num_cameras=1,
         image_input_dims=(64, 5, 8),  # depth image: 64 channels * 5 * 8 = 2560
         height_input_dims=(64, 7, 7),  # encoded height_scan_critic: 64*7*7 = 3136
-        # 30 waypoints * 4 floats: 15 global path points + 15 local path points (6 m lookahead).
-        path_length=120,
-        # Bound the exploration noise (std in [0.082, 1.22]). `log_std_max` is only the *initial*
-        # ceiling here: the MDPO log_std schedule below moves it down over training.
+        # 20 waypoints * 4 floats: 15 global path points + 5 local path points (2 m lookahead,
+        # 0.4-2.0 m). The local points are also the near-query tokens of the image attention.
+        path_length=80,
+        near_far_attention=True,
+        local_path_points=5,
+        local_path_horizon_m=2.0,
+        # Bound the exploration noise (std in [0.082, 0.67]). `log_std_max` is only the *initial*
+        # ceiling here: the MDPO log_std schedule below starts at the same -0.4 and moves it down.
+        # v1.6: was 0.1 (std 1.10), which let sigma climb to 0.93 from scratch and collapse success.
         log_std_min=-2.5,
-        log_std_max=0.1,
+        log_std_max=-0.4,
     )
     algorithm = RslRlPpoAlgorithmCfg(
         class_name="MDPO",
@@ -62,6 +67,9 @@ class B2WNavMDPORunnerCfg(RslRlOnPolicyRunnerCfg):
         # uncentred returns. Not lowered alongside the other v1.3 fixes because they all land in the
         # same run; see docs/reports/v1p2_early_analysis_2026-11-27.md section 8.
         value_clip_param=5.0,
+        # v1.6: 20% of episodes see no path (global + local zeroed, d_path zeroed, near queries
+        # replaced by forward anchors). Forces the image branch to carry near-field geometry.
+        path_dropout_prob=0.2,
         # Entropy bonus annealed to zero: it must not keep pushing log_std up for the whole run.
         entropy_coef=0.001,
         entropy_schedule="cosine",
@@ -84,12 +92,24 @@ class B2WNavMDPORunnerCfg(RslRlOnPolicyRunnerCfg):
         # the run never entered its low-noise phase (at iter 4000 sigma was still 0.61), which makes
         # both "learn to brake inside 0.5 m" and "learn to turn" harder than they need to be.
         log_std_schedule="cosine",
-        log_std_anneal_start=600,
+        # v1.6 sigma fix (2026-12-01). The from-scratch run reached sigma 0.93 by iteration ~650
+        # with the old initial ceiling (+0.1, i.e. std 1.10) and anneal start 600 - the same sigma
+        # as the B12 warm-start incident. Success peaked at 0.436 while sigma was ~0.60 and fell to
+        # ~0.15 as sigma climbed to 0.93. Hold the ceiling at exp(-0.4) = 0.67 from the start and
+        # begin the anneal at 300, so the policy stays near the low-sigma regime where it was best.
+        # Go2W's PathAwareV2 runner overrides these back to the old values.
+        log_std_anneal_start=300,
         log_std_anneal_mid=2200,
         log_std_anneal_end=3600,
-        log_std_max_initial=0.1,
+        log_std_max_initial=-0.4,
         log_std_max_mid=-0.6,
         log_std_max_final=-1.0,
+        # v1.6 4000→6000 resume: after the main schedule has held -1.0, lower the ceiling again to
+        # std 0.25 (ln 0.25 = -1.3863) by iteration 5500, then keep it there. This keeps the
+        # 0→3600 schedule that the run was trained with and only changes the tail.
+        log_std_tail_start=4000,
+        log_std_tail_end=5500,
+        log_std_tail_max=-1.3862943611198906,
     )
 
 
@@ -130,8 +150,12 @@ class B2WNavPPORunnerCfg(RslRlOnPolicyRunnerCfg):
         num_cameras=1,
         image_input_dims=(64, 5, 8),  # depth image: 64 channels * 5 * 8 = 2560
         height_input_dims=(64, 7, 7),  # encoded height_scan_critic: 64*7*7 = 3136
-        path_length=120,  # 15 global + 15 local path waypoints * 4 floats
-        # Same noise bounds as the MDPO task, minus the moving-wall schedule (PPO has no hook).
+        path_length=80,  # 15 global + 5 local (2 m) path waypoints * 4 floats
+        near_far_attention=True,
+        local_path_points=5,
+        local_path_horizon_m=2.0,
+        # PPO has no moving-wall hook, so it keeps the static pre-v1.6 ceiling (std 1.10). This is
+        # the ablation arm; the MDPO run uses -0.4 plus the v1.6 sigma fix above.
         log_std_min=-2.5,
         log_std_max=0.1,
     )
@@ -141,6 +165,7 @@ class B2WNavPPORunnerCfg(RslRlOnPolicyRunnerCfg):
         use_clipped_value_loss=True,
         clip_param=0.2,
         value_clip_param=0.2,
+        path_dropout_prob=0.2,
         entropy_coef=0.00375,
         num_learning_epochs=5,
         num_mini_batches=4,

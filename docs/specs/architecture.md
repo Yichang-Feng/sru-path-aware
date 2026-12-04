@@ -59,7 +59,7 @@
                                                     │ 15 个全局点 + 15 个局部点（机器人系）
 ┌───────────────────────────────────────────────────▼─────────────────────────────────────────┐
 │ 跟踪层（本仓库训练的 RL 策略，5 Hz）                                                          │
-│  观测 [proprio 17 | path 120 | depth 2560] → ActorCriticSRU → 动作 (vx, vy, ω)                 │
+│  观测 [proprio 17 | path 80 | depth 2560] → ActorCriticSRU → 动作 (vx, vy, ω)                  │
 └───────────────────────────────────────────────────┬─────────────────────────────────────────┘
                                                     │ 速度指令（经 tanh、缩放、一阶低通）
 ┌───────────────────────────────────────────────────▼─────────────────────────────────────────┐
@@ -129,7 +129,7 @@ step():
 |---|---:|---|
 | `maze` | 0.30 | 15×15 格、格宽 2 m、随机墙（比例 0.5）、带楼梯与目标槽 |
 | `non_maze` | 0.20 | 同上但无迷宫结构（开阔地） |
-| `stairs` | 0.30 | 5 级台阶，每级 0.2 m 高、0.4 m 深，总爬升 1 m（26.6°） |
+| `stairs` | 0.30 | 默认 5 级 ×0.2 m（0.4 m 深，1.0 m 平台）；**Go2W v1.6 统一任务覆盖为 9 级 ×0.2 m（0.5 m 深，1.8 m 平台，4.5 m 长）** |
 | `pits` | 0.20 | 深坑 |
 
 训练用 `num_rows=6, num_cols=30`（180 块，按 1046 envs 分摊）。**Play 与评测共用同一个网格**
@@ -137,7 +137,32 @@ step():
 比子地形种类还少，一次 playback 里经常一块楼梯都没有——而楼梯正是评测里最差的一档（SR 0.333，
 15 局 11 局撞停）。`eval_policy.py` 因此不再默认覆盖地形尺寸，`--terrain_rows/cols` 只作实验用。
 
-生成器在每个瓦片上额外产出三张掩码（`terrains/patches.py` 挂到 terrain 上）：
+**v1.6 长楼梯与窄门（2026-12-03）**：`HfMazeTerrainCfg` 新增 `stair_num_steps / stair_cell_pixels /
+stair_step_height_min/max / stair_side_walls / stair_width_m / center_clear_half_cells / doors /
+door_width_m / door_wall_thickness_m`，默认 5 / 20 / 0.2 / 0.2 / false / 0 / 1 / false 保持旧行为。
+`Go2WNavigationEnvCfg_PathAwareV1p6` 对地形生成器 deepcopy 后：
+- `stairs` 子地形 = **10 级、30 px（0.30 m 踏面、3.0 m 长）**，步高 **0.15–0.18 m（2026-12-04 起
+  上限 0.18 m；此前是 80% 0.15–0.20 / 20% 0.20–0.25）**，平台 1.5–1.8 m，**两侧墙**，净宽
+  **1.35 m**（30 px 中左右各 8 px 墙），中心只清 1 格出生区。步高上限下调的依据：低层探针
+  （`scripts/probe_go2w_v1p6_stairs_lowlevel.py`）显示 DreamWaQ Go2W 只能在 **vx≈1.0 m/s** 爬完
+  0.15 m 级楼梯，0.24 m 级在 0.6–1.2 m/s 全部爬不上；`_sample_stair_step_height` 在
+  `max ≤ 0.20` 时改为在 `[min, max]` 均匀采样（避免空的陡峭区间）；
+- 新增 `doors` 子地形（proportion 0.10）：整面墙 + **1.1 m 门洞**；生成器把门中心线两个节点写进
+  `height_field_door_points`，PRM 强制配对——纯随机采样无法穿 1.0–1.2 m 的门（v1.5 方案 §0.5）；
+- 比例调整为 maze .30 / non_maze .20 / stairs .25 / pits .15 / doors .10。
+- **2026-12-04：同一套地形移到 `B2WNavigationEnvCfg`**（`import copy` + 同样是 10/30/0.15/0.18/墙/
+  1.35、doors 1.1、比例同上），B2W 训练/评测/Play 与 Go2W v1.6 使用完全一致的地形。依据：
+  B2W v1.6 `model_4000`（旧 5×0.4 踏面训练）在新几何上直接评测，陡坡 SR 0.15 m → 0.607、
+  0.18 m → 0.475、0.20 m → 0.189，freeze 0.02–0.03，说明 0.15–0.18 m 在 B2W 已学到的能力范围内。
+  Go2W v1.6 的类仍重复应用同样的覆盖值（幂等）。
+- 只观察这三类地形时用 `Isaac-Nav-MDPO-Go2W-PathAware-V1p6-Play-View-v0`：同一 Play 协议（无噪声、
+  无空洞回放、无推力），但子地形只保留 maze / stairs / doors 且比例各 1/3；地形网格缩到
+  **1 行 × 3 列**并强制 `curriculum=True`（统一 Go2W env 默认关闭课程，会按 tile 随机抽子地形），
+  因此列 0 maze、列 1 stairs、列 2 doors 是确定的；默认 3 个 env 各占一个瓦片，地形生成约 0.3 s；
+  相机不做任何接管，和普通 Play 一样由用户自己调；另设 `descent_goal_prob=0.4` 观察下楼。
+其他任务仍用默认 5 级、无门洞。
+
+生成器在每个瓦片上额外产出四类数据（`terrains/patches.py` 挂到 terrain 上）：
 
 | 属性 | 含义 |
 |---|---|
@@ -145,6 +170,7 @@ step():
 | `_height_field_spawn_mask` | 可出生的位置（6 格 padding） |
 | **`_height_field_obstacle_mask`** | 生成器**实际放置**的障碍/坑，在任何 padding 之前快照；PRM 的自由格靠它排除（v1.5） |
 | `_height_field_focus_mask` | 需要特定行为才能到达的目标区：楼梯平台（`platform_mask`），供 v1.5-F 的定点采样 |
+| **`_height_field_door_points`** | 窄门中心线两个节点 `(x, y)`（height-map cells）；PRM 添加并强制配对，穿 1.1 m 门（v1.6） |
 
 楼梯**踏面**在 v1.5 起记为 valid：它们本来就是可走的，之前记成 invalid 只影响目标采样，
 但有了障碍掩码之后会被误判成"墙"，让所有平台目标不可达。
@@ -157,6 +183,30 @@ step():
 | `height_scanner_critic` | 10 m × 10 m 网格，分辨率 0.2 m → 51×51，yaw 对齐 | **仅 critic** |
 
 深度图送进网络前被 reshape 成 `(64, 5, 8)`（64 通道 × 5 × 8 = 2560），高度图编码成 `(64, 7, 7)`。
+
+**Go2W v1.6（2026-12-03，env 与 B2W 完全统一）**：`Go2WNavigationEnvCfg_PathAwareV1p6`
+继承 `Go2WNavigationEnvCfg_Paper` → `B2WNavigationEnvCfg`，因此地形（6×30、difficulty 0.5–1.0）、
+B2W 奖励集、事件/观测噪声、动作低通、90 s 回合和 path-aware v2 层全部与 B2W 相同；只有机器人
+asset、低层 locomotion 控制器、接触体名和相机不同。相机切到 `realsense_d435_deploy`——Intel
+RealSense D435，64×40（640×480 降采样），87°×58°（fx 33.72 / fy 36.08），20° 下俯，深度 **0.15–10 m**，
+与 `~/sru-local` 的 `640×480 @ 15 Hz`、`min_depth=0.15`、`max_depth=10.0` 对齐。旧 Go2W 任务
+（Phase/Paper/V2）保持各自的 env；ZED-X 噪声模型（`go2w`）和 4 m 上限的 D435 配置（`go2w_d435`）不变。
+
+**Go2W v1.6 相机位姿与随机化**：安装位姿用**实机实测值**（`~/nav_logs/session_20261203_103342_stairs_down`，
+几何推导见 `sru-pathaware-deploy/analysis/stairs_20261203_run2/report.md`）：
+`offset.pos = (0.285, 0.0, 0.098)`（Go2W `base` 系；z = 实测离地 0.498 m − base 0.400 m；x 仍是
+安装假设，日志没有测前向偏移），`offset.rot` 对应**16.0° 下俯 + 3.5° 横滚**，四元数
+`(0.9898062, 0.0302413, 0.1391082, −0.0042501)`。射线 pattern 用实机 848×480 的 K 缩到 64×40：
+**fx 32.2538 / fy 35.6136 / cx 31.8263 / cy 20.3702**（FOV 89.5°×58.6°）。安装随机化仍直接继承
+**B2W 相机（2026-12-04）**：B2W 也切到同一套 `realsense_d435_deploy`（相同内参、16° 下俯 + 3.5° 横滚），
+并把**离地高度对齐 Go2W 的 0.498 m**：B2W `base_link` 在 0.75 m，所以 offset z = **−0.252 m**
+（挂点在腿部高度）。raycast 只对 `/World/ground` 求交，相机位于机体内不会遮挡。这样 B2W 与 Go2W
+的深度视图（高度、俯仰、内参、噪声模型）完全一致，B2W 训练的策略可直接迁移到 Go2W 部署。
+
+B2W 的 `randomize_camera_height`（每回合 reset 时重采样）：位置 x/y ~ N(0, 0.05 m) 截断 ±0.1 m、
+z ~ U(±0.1 m)；roll/yaw ~ N(0, 2.5°) 截断 ±5°、pitch ~ U(±5°)。深度图 5 Hz
+（`update_period=0.2 s`）。注意 `target_position` 观测上的 `delta_transformation_noise`
+（rotation 0.1 rad、translation 0.5 m、prob 0.1）是**目标/路径**噪声，不是相机噪声。
 
 ### 3.3 随机化
 
@@ -181,7 +231,8 @@ step():
 ## 4. 路径管线
 
 代码：`navigation/mdp/navigation/prm.py`、`path_generator.py`。
-B2W 用 `path_pipeline = "v2"`；Go2W 仍是 `"legacy"`，两者不要混。
+B2W 与 Go2W 的 path-aware 任务（V2 / V1p6）都用 `path_pipeline = "v2"`；Go2W 的 Phase/Paper 等旧任务仍是
+`"legacy"`，两者不要混。
 
 ### 4.1 路径类别
 
@@ -261,7 +312,8 @@ progress = payable and advance > EPS(0.04) ? advance : 0
 ### 4.6 输出
 
 - **全局路径**：15 个点 × 4（机体坐标系下的 x, y, z, log 距离）= 60 维；
-- **局部路径**：从 `s_track` 起 6 m 内 15 个点 × 4 = 60 维。
+- **局部路径**：从 `s_track` 起 2 m 内 5 个点（0.4–2.0 m，不含起点）× 4 = 20 维；距离用 raw
+  `log(1+d)`，同时作为图像 cross-attention 的 near query。
 
 ### 4.7 目标落点（v1.5-F）
 
@@ -269,11 +321,25 @@ progress = payable and advance > EPS(0.04) ? advance : 0
 **focus 区**（楼梯平台），出生点则从 focus 区**之外**抽——这样两者的连线必须翻过楼梯。
 其余回合照旧从 `valid_mask` 抽（平台点仍按原逻辑重复 10 倍）。
 
+**下楼（仅观察）**：`RobotNavigationGoalCommandCfg.descent_goal_prob`（默认 **0.0**）是它的镜像：
+按该概率把**出生点**抽到 focus 区、目标抽到区外，于是唯一路线是下楼梯。训练保持 0.0（学习分布
+只有上楼）；`…-V1p6-Play-View-v0` 设为 **0.4**，用于在 GUI 里观察下楼行为。
+
 存在的理由：v1p4 的 200 局评测里 190 局的路径起伏 < 5 cm，而起伏 0.2–0.5 m 的 3 局全失败；
 "路径要爬楼梯"在训练分布里几乎没有（`reports/v1p4_freeze_diagnosis_2026-11-30.md`）。
 
-> 窄门（1.0 m 开口）**没有**落进这一版：实测 PRM 穿不过 1.0–1.2 m 的洞（`v1p5_obstacle_plan.md` §0.5），
-> 需要先改规划器。
+**窄门必穿（v1.6-D）**：`door_cross_prob`（默认 **1.0**，`path_aware.DOOR_CROSS_PROB`）作用于
+`height_field_door_points` 有效的门瓦片。随机采样时两个端点只有 **17/30** 落在墙的两侧（View
+任务实测），其余回合门只是布景、路线是一条直线。开启后这些回合改为按门中心解析放置，四种布局
+等概率：直行穿过、**门前直角转弯**、**门后直角转弯**、两者皆有（Z 形）；转弯方向与穿行方向逐回合
+随机。两端各距墙面 `door_cross_axial_m`（3–6 m），横向偏移 `door_cross_lateral_m`（3–6 m）。
+门瓦片除墙外全是平地，z 取 0，由 `_resample_command` 照常加目标高度与出生间隙。
+实测（40 回合）：**40/40** 穿越、四种布局齐全、门洞处 |y| 中位 0.1 m（2/40 的非最优路径类别
+会削到墙角，与 v2 路径类别设计一致）。坐标换算用 `PositionSampler.border_pixels`——直接用 PRM 的
+原始 cell 公式会让整扇门偏 0.1 m（实测 y 恒为 −0.10）。
+
+> 窄门（1.0 m 开口）**没有**落进 v1.5-F 这一版：实测 PRM 穿不过 1.0–1.2 m 的洞（`v1p5_obstacle_plan.md` §0.5），
+> 需要先改规划器。v1.6 加门节点后已可穿（见上，以及 §3.1 的 doors 子地形）。
 
 ---
 
@@ -290,29 +356,41 @@ progress = payable and advance > EPS(0.04) ? advance : 0
 | 5 | `target_position`（方向 xyz + log 距离） | 4 | ✓ | ✓ | Δtransform |
 | 6 | **`distance_to_path`** | **1** | ✓ | ✓ | — |
 | 7 | **`target_path`**（15 点全局） | **60** | ✓ | ✓ | Δtransform-path |
-| 8 | **`target_path_local`**（15 点局部 6 m） | **60** | ✓ | ✓ | Δtransform-path |
+| 8 | **`target_path_local`**（5 点局部 2 m，0.4–2.0 m，不含起点） | **20** | ✓ | ✓ | Δtransform-path（0.15 m / 0.05 rad） |
 | 9 | `time_normalized` | 1 | — | ✓ | — |
 | 10 | `height_scan_critic` | 3136 | — | ✓ | — |
 | 11 | `depth_image` | 2560 | ✓ | ✓ | 深度噪声（仅 policy） |
-| | **合计** | | **2697** | **5834** | |
+| | **合计** | | **2657** | **5794** | |
+
+v1.6 的局部路径同时承担两个职责：PathEncoder 的输入（5 个 token），以及图像 cross-attention 的
+near query（每个点一个 query token）。距离用 raw `log(1+d)`，与 `target_position` 的距离槽位同语义；
+`include_start=False` 避开机器人在零距离处的退化方向。全局 path 点数与 `target_path` 不变。
+
+**v1.6 深度空洞回放（2026-12-03）**：policy 的 `depth_image` 在立体噪声之后、VAE 编码之前叠加**实机
+录到的零值 mask**（`assets/data/depth_masks/hole_masks_64x40.npz`，5374 帧：2026-12-03 stairs
+session 147 帧 + 旧 door session 5227 帧）。每回合按 **0.7** 概率激活；来源 stairs **0.6** / door
+**0.4**，组内 **0.5** 概率抽 `zero_frac ≥ 0.3` 的严重帧；mask 在录制的同一 session 内按 1–3 帧/步
+推进（保留时序相关），每回合随机水平翻转 + ±2 px 平移。critic 仍用 `depth_image_prefect`，不注入。
+实现：`mdp/depth_utils/hole_augment.py` + `DepthNoiseEncoder.forward(hole_mask=...)`；Play 环境关闭。
+这是对实机楼梯口 63–74% 零值、平地 5–8% 零值的直接覆盖。
 
 ### 5.1 布局契约（最容易踩的坑）
 
 `ActorCriticSRU` 是**按位置切片**的：
 
 ```
-actor  = [proprio 17] [path 120] [image 2560]
-critic = [proprio 17] [path 120] [time 1] [height 3136] [image 2560]
+actor  = [proprio 17] [path 80] [image 2560]
+critic = [proprio 17] [path 80] [time 1] [height 3136] [image 2560]
 ```
 
 所以：
 
-- `distance_to_path` 必须插在 `target_path` **之前**（它属于 proprio 块）；
-- `target_path_local` 必须紧跟 `target_path`（它扩展 path 块）；
+- `distance_to_path` 必须插在 `target_path` **之前**（它属于 proprio 块，索引 12）；
+- `target_path_local` 必须紧跟 `target_path`（它扩展 path 块；v1.6 为最后 5 个点 = 20 维）；
 - 新观测项**不能**直接用 `group.__dict__[...] = ...` 追加——那会落到 `depth_image` 之后，
   静默破坏切片。用 `path_aware.insert_obs_terms(group, before=..., after=...)`。
-- 任何维度变化都要同步 `rsl_rl_cfg.py` 的 `path_length`（= 120）与
-  `image_input_dims` / `height_input_dims`，否则网络里的断言会报"proprio 维度不一致"。
+- 任何维度变化都要同步 `rsl_rl_cfg.py` 的 `path_length`（= 80）、`local_path_points`（= 5）
+  与 `image_input_dims` / `height_input_dims`，否则网络里的断言会报"proprio 维度不一致"。
 
 ### 5.2 为什么没有"路径朝向"观测
 
@@ -350,28 +428,35 @@ v1.1 曾讨论加 2 维（1.5 m 处路径的 cos/sin），**被否决**：
 `ActorCriticSRU`（`actor_critic_sru.py`），每套策略各一份，MDPO 有两套。
 
 ```
-                        ┌── depth (64,5,8) ──► CrossAttentionFuseModule(64→64, heads=4, info=proprio)
-proprio (17) ───────────┤
+                        ┌── depth (64,5,8) ──► NearFarCrossAttentionFuseModule  [actor, v1.6]
+proprio (17) ───────────┤                        far: 2 头, query = MLP(proprio 17)
+local path (5×4) ───────┤                        near: 2 头, query = MLP([proprio12, d_path, wp])
                         ├── height (64,7,7) ─► CrossAttentionFuseModule(64→64, heads=4, info=proprio)  [critic]
                         └── 融合后: actor 17+64=81 / critic 17+64+64=145
                                        │
                                   MemorySRU (LSTM-SRU, hidden 512, 1 层)      ← 时序记忆
                                        │ 512
-path (120 = 30 点 × 4) ──► PathEncoder(d_model=32, heads=4) ──► 32 dims
+path (80 = 20 点 × 4) ──► PathEncoder(d_model=32, heads=4, max_len=20) ──► 32 dims
                                        │
               actor : [512 | 32]        = 544 → LinearDropout → MLP [512, 256, 128] → 3
               critic: [512 | 32 | 8]    = 552 → LinearDropout → MLP [512, 256, 128] → 1
                                                               （8 = time 的嵌入）
 ```
 
-- 图像/高度用**跨注意力**：proprio（含最终目标方向与 log 距离）作 query，图像 token 作 key/value，
-  把"看到的东西"按当前目标/状态加权；
-- **已观测到的退化（model_4000）**：图像 cross-attention 对 query 的**方向**几乎不敏感
-  （方向间平均 |ΔW| 0.06；goal 方位–落点列相关 −0.01），而**距离**仍敏感（0.5 m 时行均值 1.23、
-  熵 2.59；≥3 m 为 2.25、1.56）。判断：query 是最终目标，长路径下终点在深度图之外；路径分支
-  已经提供方向，图像注意力没有压力维持方向性。作为对照，无路径的 Go2W 部署策略
-  （`nav_policy.onnx`）方向间 |ΔW| 0.29、方位–落点列相关 −0.98。详见
+- 图像用**头组分工的跨注意力**（v1.6）：旧 4 头的 `cross_attn` 精确拆成两个 2 头子层，
+  far 组仍用完整 proprio（含最终目标方向与 log 距离）作 query，near 组用本地路径 5 个点作 5 个
+  query token（槽位对齐：`[proprio 0:12 | d_path | wp 方向 xyz | wp raw log(1+d)]`），两组输出相加。
+  参数是旧权重的切片，`near_pool` 初始化为 mean；**从头训练不需要手术**，`surgery_v1p6.py`
+  只是续训旧 checkpoint（如 model_4000）时的可选工具。
+- **图像注意力退化的历史**（model_4000，v1.5d）：旧单 query 对方向几乎不敏感（方向间 |ΔW| 0.06），
+  距离仍敏感；判断是"query 指向 10–30 m 外的终点、在深度图之外，且路径分支已提供方向"。
+  作为对照，无路径的 Go2W 部署策略方向间 |ΔW| 0.29。详见
   `docs/reports/v1p5d_model4000_freeze_attribution_2026-12-01.md` §9–§10。
+  v1.6 用 near/far 分工 + 路径 dropout 重新给图像分支职责，判据见同目录 v1.6 方案稿。
+- **路径 dropout**（训练期，actor-only，p=0.2，episode 级）：在算法层把 policy 观测的全局路径、
+  局部路径与 `distance_to_path` 遮掉；局部路径换成前向固定锚点（方向 (1,0,0)、0.4–2.0 m），
+  目标命令保持不变。被 mask 的观测就是存进 rollout 的观测，所以 PPO 重算无需额外的 mask 状态。
+  Go2W 的 path-aware runner 把概率置 0、并保持单 query 模块。
 - 路径用**自注意力编码器**，输出一个 32 维隐向量，**旁路 RNN** 直接接到 MLP 输入端
   （路径不需要记忆，它是当前帧的静态地图）；
 - RNN 只吃 视觉+本体，所以记忆里存的是"我在哪、我在干什么"，不是地图；
@@ -379,8 +464,8 @@ path (120 = 30 点 × 4) ──► PathEncoder(d_model=32, heads=4) ──► 32
 - 动作噪声是**可学习的 `log_std` 参数**（不是状态相关的），
   `init_noise_std = 1.0`，`log_std_min = −2.5`，上界由日程移动（§8.3）。
 
-参数规模（实测）：**每套 3.78 M**，其中 LSTM-SRU 占 2.68 M、跨注意力 182 k、路径编码器 26 k、
-MLP 329 k。MDPO 两套共 **7.56 M**。
+参数规模（实测）：v1.5 每套 3.78 M；v1.6 多出 `near_pool`（5.2 k），**约 3.79 M**。
+LSTM-SRU 占 2.68 M、跨注意力 182 k、路径编码器 26 k、MLP 329 k。MDPO 两套共约 **7.57 M**。
 
 ---
 
@@ -423,10 +508,21 @@ loss_i = PPO_loss_i + distill_coef · KL(π_i || π_j)
 |---|---|---|---|---|
 | 学习率 | 1e-3 @0 | — | 1e-4 @4000 | 余弦 |
 | 熵系数 | 0.001 保持到 **400** | 2600 步衰减到 0 | 0 | 余弦 |
-| `log_std` 上界 | **+0.1** 保持到 **600** | −0.6 @2200 | −1.0 @3600 | 余弦；σ 从 1.105 → 0.55 → 0.37 |
+| `log_std` 上界 | **−0.4** 保持到 **300** | −0.6 @2200 | −1.0 @3600 | 余弦；σ 从 0.67 → 0.55 → 0.37 |
+| `log_std` 续训尾段 | 保持 −1.0 到 **4000** | — | −1.386（σ 0.25）@**5500** | v1.6 4000→6000 续训启用；之后保持 |
 
 `log_std` 是**硬夹取**（不是投影），所以下移上界会强制优化器继续压低 σ，
 而不是让它贴在新墙上不动。
+
+**v1.6 sigma 修正（2026-12-01）**：初始上界从 +0.1（σ 1.105）降到 −0.4（σ 0.67），
+anneal start 从 600 提前到 300。从零训练时熵奖励会把 `log_std` 推向旧上界：sigma 在 650 轮达到
+0.93（与 B12 warm-start 事故相同），success 从 σ≈0.60 时的 0.436 跌到 σ≈0.93 时的 0.15。
+压低并提前移动墙后，σ 保持在峰值附近的 0.55–0.67。Go2W 的 PathAwareV2 runner 覆盖回旧值。
+
+**v1.6 续训尾段（2026-12-02）**：4000 轮续训到 6000 时，主日程在 3600 已到 −1.0（σ 0.368）。
+新增可选的 `log_std_tail_start / log_std_tail_end / log_std_tail_max`：从 4000 起再按余弦降到
+`ln(0.25) = −1.386` @5500 并保持。只改尾段，0→3600 的主日程不变；Go2W PathAwareV2 把
+`log_std_tail_start` 置 0（关闭）。
 
 ### 8.4 奖励平移
 
@@ -581,12 +677,21 @@ action_rate/lateral   ~-2
 地形      : 30×30 m 块, 6×30 | maze .30 / open .20 / stairs .30 / pits .20
 相机      : 64×40 深度, 60° FOV, 20° 下俯, 11 m 量程
 高度扫描  : 10×10 m @ 0.2 m (51×51), 仅 critic
-观测      : actor 2697 = 17 + 120 + 2560 | critic 5834 = 17 + 120 + 1 + 3136 + 2560
+观测      : actor 2657 = 17 + 80 + 2560 | critic 5794 = 17 + 80 + 1 + 3136 + 2560
+            path 80 = 15 全局点 + 5 局部点（2 m, 0.4–2.0 m, raw log 距离）
 动作      : tanh → ×[1.5,1,1] → EMA(α~U(.1,.6)) → (vx,vy,ω)
-网络      : 视觉/高度 跨注意力(64) | 路径 编码器(32, heads 4) | LSTM-SRU 512 | MLP [512,256,128]
+网络      : 图像 near/far 头组（2+2, 64）| 高度 跨注意力(64) | 路径 编码器(32, heads 4, max_len 20)
+            | LSTM-SRU 512 | MLP [512,256,128]
+            B2W 路径 dropout p=0.2（episode 级，Go2W path-aware 置 0）
+Go2W v1.6 : runner 与 B2W 完全相同（seed 60, 6000 it）| env 与 B2W 完全统一（地形/奖励/事件/90 s，
+            仅 robot/low-level/camera 不同）| 相机实测 0.498 m、16° 下俯、+3.5° 横滚，
+            D435 848×480 K 缩到 64×40（fx 32.25 / fy 35.61）、0.15–10 m
+深度空洞  : real-mask replay（actor-only，VAE 前；p_active .7，stairs .6，severe .5；5374 帧）
+楼梯      : Go2W v1.6 stairs 10×0.30 m 踏面、步高 0.15–0.18 m、平台 1.5–1.8 m、净宽 1.35 m、
+            两侧墙；doors 1.1 m 门洞（PRM 门节点）
 算法      : MDPO ×2, distill 0.02 | PPO clip .2 / value clip 5.0 | γ .999 / λ .95
             LR 1e-3→1e-4 (cosine) | entropy .001→0 (hold 400, span 2600)
-            σ 上界 +0.1 → −0.6 @2200 → −1.0 @3600
+            σ 上界 −0.4（保持到 300）→ −0.6 @2200 → −1.0 @3600 → −1.386 @5500（续训尾段）
 路径      : 类别 [.60,.25,.05,.10] | padding 0.31 m | 门 0.8/1.2/max(1.6,·)
             记账 SYNC 1.0 m/步, CONT_TOL 0.5, PAY_CAP 1.5
 训练规模  : 1046 envs ≈ 13.6 GB 显存（24 GB 卡上不要并发第二个 sim）
@@ -656,3 +761,17 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **v1.5-F3** | （本次） | 目标落点：`focus_goal_prob = 0.2` 抽楼梯平台做目标、出生点抽在平台外；新增 `standstill_penalty`（−0.5，连续 ≥ 5 步静止、圈外、圈内豁免） |
 | **v1.5-F3b** | （本次） | 静止罚的判据改为 **< 0.1 m/s 且 < 0.15 rad/s**（与评测 `freeze_frac` 同口径）：0.05 m/s 在首轮 1346 轮里一次都没触发 |
 | **v1.5-F3c** | （本次） | 静止罚改判 **2 s 窗口的净位移/净偏航**（0.25 m / 0.3 rad，窗口在命令项里闭合），奖励项只读 `standstill_active`；新增 `Metrics/robot_goal/standstill_{frac,disp_m,dyaw_rad}`。瞬时判据在第二轮 80 轮里仍为 0：动作是 1.5 m/s 量纲的速度指令，σ ≈ 0.9 时机器人从不瞬时静止 |
+| **v1.6** | （本次） | **局部路径 15 点 / 6 m → 5 点 / 2 m**（0.4–2.0 m、不含起点、raw `log(1+d)`，噪声 0.15 m / 0.05 rad）；`path_length` 120 → **80**，actor 观测 2697 → **2657**、critic 5834 → **5794**。**图像 cross-attention 拆成 near/far 头组**（far=旧 heads 0,1 仍用目标 query；near=heads 2,3 用 5 个局部路径 token，`near_pool` mean 初始化），`surgery_v1p6.py` 可从旧 checkpoint 精确移植（可选，续训用；从头训练不需要）；新增训练期 **路径 dropout p=0.2**（episode 级、actor-only，mask 进存储的观测）。Go2W path-aware runner 显式关掉 near/far 与 dropout，只继承 80 维 path 布局 |
+| **v1.6-sigma** | （本次） | 从零训练的第一次 6000 轮在 **iteration ~650** 出现 success 从峰值 0.436（σ≈0.60）跌到 0.15（σ≈0.93）；定位为 **B12 同机制**：`log_std` 初始上界 +0.1（σ 1.105）让熵奖励把 σ 推到 0.93，移动墙从 600 才开始、余弦起步太慢。修正：B2W MDPO 的 `log_std_max_initial` 0.1 → **−0.4**（σ 0.67），`log_std_anneal_start` 600 → **300**；Go2W PathAwareV2 覆盖回旧值。从头重训 |
+| **v1.6-sigma-tail** | （本次） | 4000→6000 续训新增 `log_std_tail_start/end/max`：主日程保持 −1.0 到 4000，再余弦降到 **ln(0.25) = −1.386（σ 0.25）@5500** 并保持；Go2W PathAwareV2 关闭。单测 54 条通过 |
+| **v1.6-go2w-rs** | （本次） | 新增 `Isaac-Nav-MDPO-Go2W-PathAware-V1p6-v0`：Go2W **env 与 B2W 完全统一**（继承 `Go2WNavigationEnvCfg_Paper` → `B2WNavigationEnvCfg`：地形、奖励、事件、90 s、path-aware v2 全部相同；仅 robot / 低层控制器 / 接触体名 / 相机不同），runner 也完全继承 B2W（near/far、2 m/5 点、dropout 0.2、σ 修正 + 4000→5500 尾段、seed 60、6000 轮）；相机为部署 RealSense D435（`realsense_d435_deploy`：0.15–10 m、64×40、87°×58°、20° 下俯）。旧 Go2W V2/Phase 任务不变。单测 57 条通过 |
+| **v1.6-go2w-cam** | （本次） | 用实机数据（`~/nav_logs/session_20261203_103342_stairs_down`，推导见 `sru-pathaware-deploy/analysis/stairs_20261203_run2/report.md`）校准 Go2W v1.6 相机：离地 **0.498 m**（base+0.098）、**16.0° 下俯 + 3.5° 横滚**，848×480 K 缩到 64×40 的 **fx 32.2538 / fy 35.6136 / cx 31.8263 / cy 20.3702**；安装随机化仍继承 B2W（±0.1 m、±5°，每回合 reset）。之前的 unified run 从零重启 |
+| **v1.6-depth-holes** | （本次） | 新增 real-mask 深度空洞回放：`scripts/build_depth_hole_masks.py` 从 12-03 stairs session（147 帧，当前安装）与旧 door session（5227 帧，形状多样性）构建 `hole_masks_64x40.npz`；`DepthHoleAugment` 在 policy 深度 VAE 编码前按 episode 回放（p_active 0.7、stairs 0.6、severe 0.5、同一 session 内 1–3 帧/步、翻转 + ±2 px），critic 保持 clean。单测 61 条通过 |
+| **v1.6-longstairs** | （本次） | 楼梯按实测加长/加宽：`HfMazeTerrainCfg` 新增 `stair_num_steps / stair_cell_pixels / stair_step_height_min/max / stair_side_walls / stair_width_m / center_clear_half_cells`（默认 5/20/0.2/0.2/false/0/1 不变）；`Go2WNavigationEnvCfg_PathAwareV1p6` 的 `stairs` 子地形设为 **10/30/0.15/0.25/true/1.35/0**（10 级、0.30 m 踏面、步高 80% 0.15–0.20 / 20% 0.20–0.25、平台 1.5–2.5 m、净宽 1.35 m、两侧墙、中心 1 格出生区） |
+| **v1.6-doors** | （本次） | 新增 `doors` 子地形（proportion 0.10）：整面墙 + **1.1 m** 门洞；生成器写 `height_field_door_points`，PRM 添加门中心线节点并强制配对，解决 1.0–1.2 m 纯随机采样不可规划的问题；stairs/pits 比例调为 0.25/0.15。单测 63 条通过（含 PRM 穿门连通性） |
+| **v1.6-view** | （本次） | 新增调试任务 `Isaac-Nav-MDPO-Go2W-PathAware-V1p6-Play-View-v0`：Play 协议不变，但子地形只保留 maze / stairs / doors（比例各 1/3），网格缩到 **1 行 × 3 列**并强制 `curriculum=True`（否则 3 个 tile 按比例随机抽，可能没有门），列 0 maze、列 1 stairs、列 2 doors 因此确定；默认 3 个 env 各占一瓦片；相机仍由用户自己控制；用于 GUI 观察长楼梯与窄门，不参与训练/评测 |
+| **v1.6-descent-view** | （本次） | 目标命令新增 `descent_goal_prob`（默认 0.0）：按该概率把出生点抽到 focus 区（楼梯平台）、目标抽到区外，形成**下楼**回合。训练保持 0.0；View 任务设为 0.4，用于观察只有上楼分布的策略在下楼梯时的行为。`goal_commands_cfg.py` + `goal_commands.py`（`sample_on_focus` / `sample_outside_focus`） |
+| **v1.6-door-cross** | （本次） | 目标命令新增 `door_cross_prob`（默认 1.0，`DOOR_CROSS_PROB`）：门瓦片上的回合不再靠随机采样碰运气（实测仅 17/30 跨墙），改为按门中心解析放置到墙两侧，四种布局等概率——直行、门前直角转弯、门后直角转弯、Z 形，转弯方向与穿行方向逐回合随机。新增 `door_cross_axial_m (3,6)` / `door_cross_lateral_m (3,6)`。坐标用 `PositionSampler.border_pixels` 换算（PRM 原始公式偏 0.1 m）。View 实测 40/40 穿越、四布局齐全。单测 66 条通过 |
+| **v1.6-stairs-018** | （本次） | Go2W v1.6 长楼梯步高上限 **0.25 → 0.18 m**（15–18 cm）：低层探针显示 DreamWaQ Go2W 仅在 vx≈1.0 m/s 能爬完 0.15 m 级楼梯、0.24 m 级任何速度都不行（`docs/reports/go2w_v1p6_stairs_climb_capability_2026-12-04.md`）；`_sample_stair_step_height` 在 `max ≤ 0.20` 时改为 `[min, max]` 均匀采样，避免空的陡峭区间。单测更新 Go2W v1.6 步高断言 |
+| **v1.6-b2w-terrain** | （本次） | `B2WNavigationEnvCfg` 采用与 Go2W v1.6 相同的长楼梯/窄门地形（10×0.30 m 踏面、步高 0.15–0.18 m、两侧墙、1.35 m 净宽；doors 1.1 m；比例 .30/.20/.25/.15/.10），B2W 从头训练使用该地形；Play 测试的每类子地形最小瓦片数断言按 5 类比例放宽到 ≥4.5。依据：B2W v1.6 在新几何上陡坡 SR 0.607/0.475/0.189（0.15/0.18/0.20 m） |
+| **v1.6-b2w-camera** | （本次） | B2W 的深度相机从 `b2w`（ZED-X 模型、offset (0.387,0,0.28)、离地 ~1.03 m）换成与 Go2W v1.6 相同的 `realsense_d435_deploy`；相机离地高度对齐 **0.498 m**（B2W base_link 0.75 m → offset z −0.252），rot 16° 下俯 + 3.5° 横滚、实测内参 64×40。raycast 只打 `/World/ground`，机体内挂点不遮挡。单测 66 条通过 |

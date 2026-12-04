@@ -32,6 +32,7 @@ class PPO:
         use_clipped_value_loss=True,
         schedule="fixed",
         desired_kl=0.01,
+        path_dropout_prob=0.0,
         device="cpu",
         **kwargs,
     ):
@@ -40,6 +41,8 @@ class PPO:
         self.desired_kl = desired_kl
         self.schedule = schedule
         self.learning_rate = learning_rate
+        self.path_dropout_prob = path_dropout_prob
+        self._path_dropout_mask = None
 
         # PPO components
         self.actor_critic = actor_critic
@@ -72,6 +75,7 @@ class PPO:
         self.actor_critic.train()
 
     def act(self, obs, critic_obs):
+        obs = self._apply_path_dropout(obs)
         if self.actor_critic.is_recurrent:
             self.transition.hidden_states = self.actor_critic.get_hidden_states()
         # Compute the actions and values
@@ -100,6 +104,31 @@ class PPO:
         self.storage.add_transitions(self.transition)
         self.transition.clear()
         self.actor_critic.reset(dones)
+        self._resample_path_dropout(dones)
+
+    def _apply_path_dropout(self, obs: torch.Tensor) -> torch.Tensor:
+        """Mask the path block before the actor sees it (training-time path dropout).
+
+        The masked observation is the one stored in the rollout, so the update recomputes the
+        action from exactly the input the policy acted on - no extra mask bookkeeping in storage.
+        """
+        if self.path_dropout_prob <= 0.0:
+            return obs
+        if self._path_dropout_mask is None or self._path_dropout_mask.shape[0] != obs.shape[0]:
+            self._path_dropout_mask = (
+                torch.rand(obs.shape[0], 1, device=obs.device) < self.path_dropout_prob
+            ).to(obs.dtype)
+        return self.actor_critic.apply_path_dropout(obs, self._path_dropout_mask)
+
+    def _resample_path_dropout(self, dones: torch.Tensor) -> None:
+        """Resample the dropout mask for environments that just started a new episode."""
+        if self.path_dropout_prob <= 0.0 or self._path_dropout_mask is None:
+            return
+        done = dones.reshape(-1, 1) > 0
+        fresh = (torch.rand_like(self._path_dropout_mask) < self.path_dropout_prob).to(
+            self._path_dropout_mask.dtype
+        )
+        self._path_dropout_mask = torch.where(done, fresh, self._path_dropout_mask)
 
     def compute_returns(self, last_critic_obs):
         last_values = self.actor_critic.evaluate(last_critic_obs).detach()

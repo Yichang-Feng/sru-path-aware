@@ -668,8 +668,10 @@ def test_b2w_and_go2w_get_identical_v2_layers():
     assert (gen.num_rows, gen.num_cols) == (EVAL_TERRAIN_ROWS, EVAL_TERRAIN_COLS)
     assert gen.num_rows * gen.num_cols >= 40
     for name, sub in gen.sub_terrains.items():
-        # Every sub-terrain gets enough tiles to show up in a 20-env playback session.
-        assert gen.num_rows * gen.num_cols * sub.proportion >= 9, name
+        # Every sub-terrain gets at least ~5 tiles in the 48-tile playback grid. The v1.6 mix has
+        # five sub-terrains (maze .30 / non_maze .20 / stairs .25 / pits .15 / doors .10), so the
+        # old ">= 9 tiles" rule (written for four sub-terrains) no longer holds for pits and doors.
+        assert gen.num_rows * gen.num_cols * sub.proportion >= 4.5, name
     # The training scene keeps its own (larger) grid - only playback/eval share this one.
     assert b2w.scene.terrain.terrain_generator.num_rows * b2w.scene.terrain.terrain_generator.num_cols > 48
 
@@ -685,19 +687,363 @@ def test_go2w_v2_runners_match_the_b2w_schedule():
     )
 
     b2w_mdpo, go2w_mdpo = B2WNavMDPORunnerCfg(), Go2WNavMDPORunnerPathAwareV2Cfg()
-    assert go2w_mdpo.policy.path_length == 120 == b2w_mdpo.policy.path_length
+    assert go2w_mdpo.policy.path_length == 80 == b2w_mdpo.policy.path_length
+    # v1.6: the near/far image attention and path dropout are B2W-only; Go2W keeps the shared
+    # 2 m / 5 point observation layout but the single-query module and full path.
+    assert b2w_mdpo.policy.near_far_attention is True
+    assert b2w_mdpo.policy.local_path_points == 5
+    assert b2w_mdpo.algorithm.path_dropout_prob == pytest.approx(0.2)
+    assert go2w_mdpo.policy.near_far_attention is False
+    assert go2w_mdpo.policy.local_path_points == 0
+    assert go2w_mdpo.algorithm.path_dropout_prob == 0.0
     for field in (
         "schedule", "min_learning_rate", "entropy_schedule", "min_entropy_coef",
         "entropy_hold_iters", "entropy_decay_span", "log_std_schedule",
-        "log_std_anneal_start", "log_std_anneal_mid", "log_std_anneal_end",
-        "log_std_max_initial", "log_std_max_mid", "log_std_max_final",
+        "log_std_anneal_mid", "log_std_anneal_end",
+        "log_std_max_mid", "log_std_max_final",
     ):
         assert getattr(go2w_mdpo.algorithm, field) == getattr(b2w_mdpo.algorithm, field), field
+    # v1.6 sigma fix is B2W-only: B2W holds the ceiling at -0.4 from 300; Go2W keeps the pre-v1.6
+    # +0.1 / 600 schedule so its path-aware runs stay comparable with earlier Go2W results.
+    assert b2w_mdpo.algorithm.log_std_anneal_start == 300
+    assert b2w_mdpo.algorithm.log_std_max_initial == pytest.approx(-0.4)
+    assert go2w_mdpo.algorithm.log_std_anneal_start == 600
+    assert go2w_mdpo.algorithm.log_std_max_initial == pytest.approx(0.1)
+    # v1.6 4000→6000 resume tail: B2W lowers the ceiling to ln(0.25) by 5500; Go2W leaves it off.
+    assert b2w_mdpo.algorithm.log_std_tail_start == 4000
+    assert b2w_mdpo.algorithm.log_std_tail_end == 5500
+    assert b2w_mdpo.algorithm.log_std_tail_max == pytest.approx(-1.3862943611198906)
+    assert go2w_mdpo.algorithm.log_std_tail_start == 0
+    assert go2w_mdpo.algorithm.log_std_tail_end == 0
+    assert go2w_mdpo.algorithm.log_std_tail_max == 0.0
     assert go2w_mdpo.algorithm.schedule != "adaptive", "MDPO has no adaptive schedule"
 
     b2w_ppo, go2w_ppo = B2WNavPPORunnerCfg(), Go2WNavPPORunnerPathAwareV2Cfg()
-    assert go2w_ppo.policy.path_length == 120 == b2w_ppo.policy.path_length
+    assert go2w_ppo.policy.path_length == 80 == b2w_ppo.policy.path_length
     assert go2w_ppo.policy.log_std_max == pytest.approx(b2w_ppo.policy.log_std_max)
+
+
+def test_go2w_v1p6_runner_matches_b2w_exactly():
+    """The v1.6 Go2W run must use the B2W training recipe unchanged (only the experiment differs)."""
+    from isaaclab_nav_task.navigation.config.b2w.agents.rsl_rl_cfg import B2WNavMDPORunnerCfg
+    from isaaclab_nav_task.navigation.config.go2w.agents.rsl_rl_cfg import (
+        Go2WNavMDPORunnerPathAwareV1p6Cfg,
+    )
+
+    b2w, v16 = B2WNavMDPORunnerCfg(), Go2WNavMDPORunnerPathAwareV1p6Cfg()
+    assert v16.seed == b2w.seed == 60
+    assert v16.max_iterations == 6000
+
+    for field in (
+        "path_length", "near_far_attention", "local_path_points", "local_path_horizon_m",
+        "log_std_min", "log_std_max", "num_cameras", "image_input_dims", "height_input_dims",
+        "dropout", "rnn_hidden_size", "rnn_type",
+    ):
+        assert getattr(v16.policy, field) == getattr(b2w.policy, field), field
+
+    for field in (
+        "path_dropout_prob", "log_std_schedule", "log_std_anneal_start", "log_std_anneal_mid",
+        "log_std_anneal_end", "log_std_max_initial", "log_std_max_mid", "log_std_max_final",
+        "log_std_tail_start", "log_std_tail_end", "log_std_tail_max", "entropy_coef",
+        "entropy_schedule", "min_entropy_coef", "entropy_hold_iters", "entropy_decay_span",
+        "learning_rate", "min_learning_rate", "schedule", "gamma", "lam", "desired_kl",
+        "max_grad_norm", "clip_param", "value_clip_param", "num_learning_epochs",
+        "num_mini_batches", "value_loss_coef",
+    ):
+        assert getattr(v16.algorithm, field) == getattr(b2w.algorithm, field), field
+
+
+def test_realsense_deploy_camera_matches_sru_local():
+    """The v1.6 Go2W task uses the RealSense D435 range and the measured deployment geometry."""
+    from isaaclab_nav_task.navigation.config.go2w.navigation_env_cfg import (
+        GO2W_V1P6_CAMERA_CX,
+        GO2W_V1P6_CAMERA_CY,
+        GO2W_V1P6_CAMERA_FX,
+        GO2W_V1P6_CAMERA_FY,
+        GO2W_V1P6_CAMERA_POS,
+        GO2W_V1P6_CAMERA_ROT,
+        Go2WNavigationEnvCfg_PathAwareV1p6,
+    )
+    from isaaclab_nav_task.navigation.mdp.depth_utils.camera_config import get_camera_config
+
+    camera = get_camera_config("realsense_d435_deploy")
+    assert camera.min_depth == pytest.approx(0.15)  # sru_local.launch.py min_depth
+    assert camera.max_depth == pytest.approx(10.0)  # sru_local.launch.py max_depth
+    assert tuple(camera.resolution) == (64, 40)
+
+    # Measured in ~/nav_logs/session_20261203_103342_stairs_down and derived in
+    # sru-pathaware-deploy/analysis/stairs_20261203_run2/report.md (evidence 4):
+    # 0.498 m above ground (z = 0.098 over the 0.40 m base), 16 deg down, +3.5 deg roll,
+    # 848x480 K resized to 64x40.
+    assert GO2W_V1P6_CAMERA_POS == (0.285, 0.0, 0.098)
+    assert GO2W_V1P6_CAMERA_ROT == pytest.approx(
+        (0.9898061986, 0.0302413145, 0.1391081894, -0.0042501396)
+    )
+    assert GO2W_V1P6_CAMERA_FX == pytest.approx(32.25380951503538)
+    assert GO2W_V1P6_CAMERA_FY == pytest.approx(35.61358133951823)
+    assert GO2W_V1P6_CAMERA_CX == pytest.approx(31.826275519604952)
+    assert GO2W_V1P6_CAMERA_CY == pytest.approx(20.370235443115234)
+    # `@configclass` turns the field into a dataclass default (sometimes via a factory), so read it
+    # without instantiating the environment (instantiating would initialise the CUDA depth encoder).
+    import dataclasses
+
+    field = Go2WNavigationEnvCfg_PathAwareV1p6.__dataclass_fields__["camera_noise_config"]
+    default = field.default
+    if default is dataclasses.MISSING:
+        default = field.default_factory()
+    assert default == "realsense_d435_deploy"
+
+    # v1.6 unification: the env must inherit B2W's terrain, rewards, events and horizon, not
+    # Go2W's Phase4 stack.
+    from isaaclab_nav_task.navigation.config.b2w.navigation_env_cfg import B2WNavigationEnvCfg
+
+    assert B2WNavigationEnvCfg in Go2WNavigationEnvCfg_PathAwareV1p6.__mro__
+    assert "Go2WNavigationEnvCfg_PathAwareV2" not in {
+        c.__name__ for c in Go2WNavigationEnvCfg_PathAwareV1p6.__mro__
+    }
+
+
+def test_go2w_v1p6_task_is_registered():
+    """The launcher uses this id; make sure the registration points at the new configs."""
+    import gymnasium as gym
+
+    from isaaclab_nav_task.navigation.config import go2w  # noqa: F401  (registers the tasks)
+
+    spec = gym.spec("Isaac-Nav-MDPO-Go2W-PathAware-V1p6-v0")
+    assert spec.kwargs["rsl_rl_cfg_entry_point"].__name__ == "Go2WNavMDPORunnerPathAwareV1p6Cfg"
+    play = gym.spec("Isaac-Nav-MDPO-Go2W-PathAware-V1p6-Play-v0")
+    assert play.kwargs["env_cfg_entry_point"].__name__ == "Go2WNavigationEnvCfg_PathAwareV1p6_PLAY"
+
+    # Viewing helper used for GUI inspection: maze / long stairs / doors only.
+    view = gym.spec("Isaac-Nav-MDPO-Go2W-PathAware-V1p6-Play-View-v0")
+    assert view.kwargs["env_cfg_entry_point"].__name__ == "Go2WNavigationEnvCfg_PathAwareV1p6_VIEW"
+
+
+def test_go2w_v1p6_view_task_columns_and_descent():
+    """The View task fixes the column -> terrain mapping and can start episodes on a platform."""
+    from isaaclab_nav_task.navigation.config.go2w.navigation_env_cfg import (
+        Go2WNavigationEnvCfg_PathAwareV1p6_VIEW,
+    )
+
+    cfg = Go2WNavigationEnvCfg_PathAwareV1p6_VIEW()
+    gen = cfg.scene.terrain.terrain_generator
+    assert list(gen.sub_terrains) == ["maze", "stairs", "doors"]
+    # Without the curriculum the unified Go2W env draws a random sub-terrain per tile, so a
+    # three-tile view can come up as two stairs and no door at all.
+    assert gen.curriculum is True
+    assert gen.num_rows == 1 and gen.num_cols == 3
+    assert cfg.scene.num_envs == 3
+    stairs = gen.sub_terrains["stairs"]
+    assert stairs.stair_num_steps == 10
+    # 2026-12-04: capped at 0.18 m after the low-level probe (0.15 m climbable only near 1.0 m/s,
+    # 0.24 m not climbable at any speed).
+    assert stairs.stair_step_height_min == pytest.approx(0.15)
+    assert stairs.stair_step_height_max == pytest.approx(0.18)
+    assert gen.sub_terrains["doors"].doors is True
+    assert cfg.commands.robot_goal.descent_goal_prob == pytest.approx(0.4)
+
+
+def test_position_sampler_descent_sides():
+    """`sample_on_focus` spawns on the platform, `sample_outside_focus` puts the goal outside it."""
+    import torch
+
+    from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import PositionSampler
+
+    n = 20
+    heights = torch.zeros(1, n, n)
+    valid = torch.ones(1, n, n, dtype=torch.bool)
+    platform = torch.zeros(1, n, n, dtype=torch.bool)
+    platform[0, 10:, :] = True
+    sampler = PositionSampler(
+        heights=heights,
+        valid_mask=valid,
+        platform_mask=platform,
+        terrain_size=n * 0.1,
+        horizontal_scale=0.1,
+        device=torch.device("cpu"),
+        spawn_mask=torch.ones(1, n, n, dtype=torch.bool),
+        focus_mask=platform.clone(),
+    )
+    idx = torch.zeros(8, dtype=torch.long)
+    mask = torch.ones(8, dtype=torch.bool)
+    spawn_x, _, _ = sampler.sample_on_focus(idx, mask)
+    goal_x, _, _ = sampler.sample_outside_focus(idx, mask)
+    # Cell i maps to x = (i + border_pixels) * 0.1 - n * 0.1 / 2; border_pixels = 1. The platform
+    # starts at cell 10, so platform x >= 0.1 and the outside region is x <= 0.0.
+    assert bool((spawn_x >= 0.1 - 1e-6).all())
+    assert bool((goal_x <= 0.0 + 1e-6).all())
+
+
+def test_door_crossing_scenarios_all_four_layouts():
+    """v1.6-D: door episodes always cross, and cover straight / turn-before / turn-after / Z.
+
+    Calls `RobotNavigationGoalCommand.sample_door_crossing` on a stub carrying only the state the
+    method reads (door centres, device, cfg), so no simulator is needed.
+    """
+    import torch
+    from types import SimpleNamespace
+
+    from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import (
+        RobotNavigationGoalCommand,
+    )
+
+    stub = SimpleNamespace(
+        _door_centers=torch.tensor([[0.0, 0.0]]),
+        device=torch.device("cpu"),
+        cfg=SimpleNamespace(
+            door_cross_axial_m=(3.0, 6.0),
+            door_cross_lateral_m=(3.0, 6.0),
+        ),
+    )
+    n = 4000
+    gx, gy, gz, sx, sy, sz = RobotNavigationGoalCommand.sample_door_crossing(
+        stub, torch.zeros(n, dtype=torch.long)
+    )
+
+    # Every episode crosses the wall plane (x = 0): opposite sides, on-axis distance 2 * axial.
+    assert bool(((sx > 0) != (gx > 0)).all())
+    assert bool(((sx - gx).abs() >= 6.0 - 1e-5).all())
+    assert bool(((sx - gx).abs() <= 12.0 + 1e-5).all())
+    # The door tile is flat: both endpoints sit on ground level.
+    assert float(gz.abs().max()) == 0.0
+    assert float(sz.abs().max()) == 0.0
+
+    spawn_off = sy.abs() > 1e-6
+    goal_off = gy.abs() > 1e-6
+    straight = ~spawn_off & ~goal_off
+    turn_before = spawn_off & ~goal_off
+    turn_after = ~spawn_off & goal_off
+    z_shape = spawn_off & goal_off
+    # Uniform over the four layouts: each should be near 25% of 4000 draws.
+    for name, sel in (
+        ("straight", straight),
+        ("turn-before", turn_before),
+        ("turn-after", turn_after),
+        ("Z", z_shape),
+    ):
+        share = float(sel.float().mean())
+        assert 0.17 < share < 0.33, f"{name} share {share:.2f} outside the uniform band"
+    # Off-axis offsets are within the configured lateral range, and the two sides both occur.
+    for off in (sy[spawn_off], gy[goal_off]):
+        assert bool((off.abs() >= 3.0 - 1e-5).all())
+        assert bool((off.abs() <= 6.0 + 1e-5).all())
+        assert bool((off > 0).any()) and bool((off < 0).any())
+    # A Z puts the two endpoints on opposite sides of the door axis.
+    assert bool((torch.sign(sy[z_shape]) != torch.sign(gy[z_shape])).all())
+    # Both crossing directions occur (spawn on either side of the wall).
+    assert bool((sx > 0).any()) and bool((sx < 0).any())
+
+
+def test_long_stair_generator_matches_deployment_length():
+    """v1.6 long stairs: 10 x 0.3 m tread (3 m run), 0.15-0.18 m steps, side walls."""
+    from isaaclab_nav_task.terrains.hf_terrains_maze import StairGenerator
+
+    gen = StairGenerator(
+        wall_height=300,
+        vertical_scale=0.005,
+        num_steps=10,
+        cell_pixels=30,
+        step_height=0.18,
+        side_walls=True,
+        stair_width_m=1.35,
+        horizontal_scale=0.1,
+    )
+    assert gen.num_steps == 10
+    assert gen.cell_pixels == 30
+    assert gen.step_res == 3  # 30 px / 10 steps = 0.3 m tread
+    # 1.35 m requested; the 30 px cell leaves 8 px (0.8 m) walls on each side, 14 px (1.4 m) clear.
+    assert gen.wall_thickness == 8
+    assert gen.cell_pixels - 2 * gen.wall_thickness == 14
+    assert gen.platform_height == int(round(10 * 0.18 / 0.005)) == 360  # 1.8 m
+    heights, valid, platform = gen.generate(np.random.default_rng(0))
+    assert heights.shape == (90, 90)  # 3 x 3 cells of 30 px
+    assert float(heights.max()) == pytest.approx(360.0)
+    assert platform.any()
+    # Side walls: invalid cells with wall_top height on both sides of the stair cells.
+    assert (~valid).any()
+    assert float(heights[~valid].max()) == pytest.approx(float(gen.wall_top))
+    assert gen.wall_top >= gen.platform_height
+
+    # The historical default is unchanged for every other task.
+    default = StairGenerator(wall_height=300, vertical_scale=0.005)
+    assert default.num_steps == 5 and default.cell_pixels == 20
+    assert default.platform_height == 200  # 1.0 m
+    _, default_valid, _ = default.generate(np.random.default_rng(0))
+    assert default_valid.all()  # no side walls by default
+
+
+def test_narrow_door_generator_is_11cm_wide():
+    """v1.6 door tile: one wall with a 1.1 m opening and two PRM centerline nodes."""
+    from isaaclab_nav_task.terrains.hf_terrains_maze import TerrainData, _add_doors
+
+    cfg = SimpleNamespace(
+        horizontal_scale=0.1,
+        door_width_m=1.1,
+        door_wall_thickness_m=0.2,
+    )
+    terrain = TerrainData.create(300, 300)
+    pts = _add_doors(np.random.default_rng(0), terrain, cfg, wall_height=300, cell_pixels=20)
+    assert pts.shape == (2, 4)
+
+    wall_rows = terrain.heights[149:151, :]
+    gap = (wall_rows == 0).all(axis=0)
+    assert int(gap.sum()) == 11  # 1.1 m at 0.1 m/cell
+    assert int((wall_rows == 300).sum()) == 2 * 300 - 2 * 11
+    # Only the door gap is valid inside the wall rows.
+    assert int(terrain.valid_mask[149:151, :].sum()) == 2 * 11
+
+    # Centerline nodes: 0.5 m clear of each wall face (wall half-thickness 0.1 m + 0.5 m).
+    assert pts[0, 0] == pytest.approx(144) and pts[1, 0] == pytest.approx(156)
+    assert pts[0, 1] == pytest.approx(150) and pts[1, 1] == pytest.approx(150)
+
+
+def test_door_tile_prm_connects_through_the_opening():
+    """The PRM must have a graph path from one side of the door wall to the other."""
+    from isaaclab_nav_task.navigation.mdp.navigation.prm import Prm, PrmConfig
+    from isaaclab_nav_task.terrains.hf_terrains_maze import TerrainData, _add_doors
+
+    cfg = SimpleNamespace(horizontal_scale=0.1, door_width_m=1.1, door_wall_thickness_m=0.2)
+    terrain = TerrainData.create(300, 300)
+    pts = _add_doors(np.random.default_rng(0), terrain, cfg, wall_height=300, cell_pixels=20)
+
+    heights = torch.from_numpy(terrain.heights.copy()).unsqueeze(0)
+    obstacle = torch.from_numpy((~terrain.valid_mask).copy()).unsqueeze(0)
+    door_points = torch.from_numpy(pts).unsqueeze(0)
+    gen = SimpleNamespace(horizontal_scale=0.1, vertical_scale=0.005, size=(30.0, 30.0))
+    fake_env = SimpleNamespace(
+        scene=SimpleNamespace(
+            terrain=SimpleNamespace(
+                _height_field_visual=heights,
+                _height_field_obstacle_mask=obstacle,
+                _height_field_door_points=door_points,
+            )
+        ),
+        cfg=SimpleNamespace(
+            scene=SimpleNamespace(terrain=SimpleNamespace(terrain_generator=gen))
+        ),
+    )
+    prm = Prm(PrmConfig(N=400, k=10, max_height_diff=50.0, padding=4), fake_env, 0, torch.zeros(3))
+
+    left = [i for i in prm.free_nodes if prm.nodes[i, 0] < 145]
+    right = [i for i in prm.free_nodes if prm.nodes[i, 0] > 155]
+    assert left and right, "the door tile must have free nodes on both sides"
+
+    # BFS on the roadmap; the wall blocks every non-door route. Start from the left door node,
+    # which is the second-to-last appended node (the last is its right-side pair).
+    import collections
+
+    start = len(prm.nodes) - 2
+    seen = {start}
+    queue = collections.deque([start])
+    while queue:
+        i = queue.popleft()
+        for j in prm.roadmap[i]:
+            if j not in seen:
+                seen.add(j)
+                queue.append(j)
+    assert (len(prm.nodes) - 1) in seen, "the two door-centerline nodes are not connected"
+    assert any(j in seen for j in right), "door opening is not connected in the PRM graph"
+
 
 
 # ---------------------------------------------------------------------------
@@ -1018,6 +1364,36 @@ def test_v11_log_std_schedule_reaches_the_final_wall_by_3600():
     assert fake.current_log_std_max == pytest.approx(-1.0)
     MDPO._update_log_std_bounds(fake, 4000)
     assert fake.current_log_std_max == pytest.approx(-1.0)
+
+
+def test_v16_log_std_tail_reaches_sigma_025_at_5500():
+    """The 4000→6000 resume tail holds -1.0 to 4000, then lowers to ln(0.25) at 5500."""
+    from types import SimpleNamespace as NS
+
+    from rsl_rl.algorithms.mdpo import MDPO
+
+    fake = NS(
+        log_std_schedule="cosine",
+        log_std_anneal_start=300,
+        log_std_anneal_mid=2200,
+        log_std_anneal_end=3600,
+        log_std_max_initial=-0.4,
+        log_std_max_mid=-0.6,
+        log_std_max_final=-1.0,
+        log_std_tail_start=4000,
+        log_std_tail_end=5500,
+        log_std_tail_max=-1.3862943611198906,
+        actor_critic_1=NS(),
+        actor_critic_2=NS(),
+    )
+    MDPO._update_log_std_bounds(fake, 4000)
+    assert fake.current_log_std_max == pytest.approx(-1.0)
+    MDPO._update_log_std_bounds(fake, 4750)
+    assert -1.3862943611198906 < fake.current_log_std_max < -1.0
+    MDPO._update_log_std_bounds(fake, 5500)
+    assert fake.current_log_std_max == pytest.approx(-1.3862943611198906)
+    MDPO._update_log_std_bounds(fake, 6000)
+    assert fake.current_log_std_max == pytest.approx(-1.3862943611198906)
 
 
 # ---------------------------------------------------------------------------

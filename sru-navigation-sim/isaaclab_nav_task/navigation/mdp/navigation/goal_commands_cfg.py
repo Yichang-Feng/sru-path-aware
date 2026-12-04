@@ -47,6 +47,34 @@ class RobotNavigationGoalCommandCfg(CommandTermCfg):
     region, so the planned path has to climb a staircase. 0.0 keeps the legacy distribution.
     """
 
+    descent_goal_prob: float = 0.0
+    """Share of episodes that run *down* the staircase (viewing/diagnostics only, default off).
+
+    The mirror image of ``focus_goal_prob``: the spawn is drawn on the focus region (the stair
+    platform) and the goal outside it, so the only way to the goal is down the stairs. Training
+    leaves this at 0.0 - the learning distribution is ascent-only - but a Play/View task can set it
+    to inspect descending behaviour on the same staircase geometry.
+    """
+
+    door_cross_prob: float = 0.0
+    """Share of narrow-door episodes forced to cross the wall through the opening (v1.6-D).
+
+    The door tile is one full-width wall with a single 1.1 m opening at its centre. Random goal and
+    spawn sampling put the two endpoints on opposite sides only about half the time (measured 17/30),
+    so in the rest the door is scenery and the episode is a straight line. Where this share applies,
+    the two endpoints are placed analytically on opposite sides instead, in one of four scenarios
+    drawn uniformly: straight through, 90-degree turn *before* the opening, 90-degree turn *after*
+    it, or both (a Z). Left and right are randomised, and so is the crossing direction, so the robot
+    sees the opening from either side. 0.0 keeps the legacy distribution; tiles without a door are
+    unaffected either way.
+    """
+
+    door_cross_axial_m: tuple[float, float] = (3.0, 6.0)
+    """Distance from the door plane to each endpoint along the crossing axis (metres)."""
+
+    door_cross_lateral_m: tuple[float, float] = (3.0, 6.0)
+    """Distance off the door axis for the turn scenarios' offset endpoint (metres)."""
+
     standstill_window_s: float = 2.0
     """Window over which net motion is measured for the standstill state (v1.5-F3c).
 

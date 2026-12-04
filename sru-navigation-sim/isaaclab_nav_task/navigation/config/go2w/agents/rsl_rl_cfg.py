@@ -33,6 +33,22 @@ class Go2WNavMDPORunnerPathAwareV2Cfg(B2WNavMDPORunnerCfg):
     # The spec's target is 4000 iterations (~17 h at 1046 envs); `--max_iterations` can extend it.
     max_iterations = 4000
 
+    def __post_init__(self):
+        super().__post_init__()
+        # v1.6's near/far image attention and path dropout are B2W experiments. Go2W keeps the
+        # single-query module and the full path observation, but inherits the shared 2 m / 5 point
+        # local-path layout (and therefore path_length=80) from B2W.
+        self.policy.near_far_attention = False
+        self.policy.local_path_points = 0
+        self.algorithm.path_dropout_prob = 0.0
+        # Keep Go2W's pre-v1.6 sigma schedule; the B2W sigma fix is specific to this experiment.
+        self.algorithm.log_std_anneal_start = 600
+        self.algorithm.log_std_max_initial = 0.1
+        # The v1.6 4000→5500 low-noise tail is also B2W-only.
+        self.algorithm.log_std_tail_start = 0
+        self.algorithm.log_std_tail_end = 0
+        self.algorithm.log_std_tail_max = 0.0
+
 
 @configclass
 class Go2WNavPPORunnerPathAwareV2Cfg(B2WNavPPORunnerCfg):
@@ -42,6 +58,36 @@ class Go2WNavPPORunnerPathAwareV2Cfg(B2WNavPPORunnerCfg):
     wandb_project = "isaaclab_nav_go2w"
     experiment_name = "go2w_navigation_ppo_pathaware_v2"
     max_iterations = 4000
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.policy.near_far_attention = False
+        self.policy.local_path_points = 0
+        self.algorithm.path_dropout_prob = 0.0
+        # Keep Go2W's pre-v1.6 sigma schedule; the B2W sigma fix is specific to this experiment.
+        self.algorithm.log_std_anneal_start = 600
+        self.algorithm.log_std_max_initial = 0.1
+        # The v1.6 4000→5500 low-noise tail is also B2W-only.
+        self.algorithm.log_std_tail_start = 0
+        self.algorithm.log_std_tail_end = 0
+        self.algorithm.log_std_tail_max = 0.0
+
+
+@configclass
+class Go2WNavMDPORunnerPathAwareV1p6Cfg(B2WNavMDPORunnerCfg):
+    """Go2W path-aware v1.6: exactly the B2W v1.6 MDPO training recipe.
+
+    Unlike the v2 runner, this one rolls no v1.6 feature back: near/far attention, the 5-point /
+    2 m local path, path dropout 0.2, the B2W sigma fix and the 4000→5500 low-noise tail, seed 60
+    and 16 steps/env all come from :class:`B2WNavMDPORunnerCfg` unchanged. Only the experiment
+    identity differs; the environment is ``Go2WNavigationEnvCfg_PathAwareV1p6``, whose depth-noise
+    model is the RealSense D435 deployment camera from ``~/sru-local``.
+    """
+
+    seed = 60
+    wandb_project = "isaaclab_nav_go2w"
+    experiment_name = "go2w_navigation_mdpo_pathaware_v1p6"
+    max_iterations = 6000
 
 
 @configclass

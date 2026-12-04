@@ -1,549 +1,303 @@
-# B2W Path-Aware V1.1 执行手册：三个行为缺陷的定位与修复
+**局部路径 = 前方 2 m、5 个点；全局路径 = 15 个点；5 个局部点作为图像 cross-attention 的多 token query**。三项机制（Near-Query、路径 Dropout、多头分工）合并为一次架构改动，命名为 `v1p6_nearquery`。
 
-> **文档性质**：基于 `b2w_pathfix_v1`（4000 iter，commit `33ae349`）的实测结果与代码核对，供执行 Agent 直接实施。
-> **Agent 职责边界**：按 Stage 顺序**实现**本规格。P0 为**阻塞性诊断**，未出结果不得进入 P1。遇规格内部矛盾请停止并上报证据，⛔ 不得自行重新设计机制。
-> **前置阅读**：`docs/reports/b2w_pathfix_v1_final_report.md`、`docs/evals/phase0_baseline_60s_dwell.md`
+方案的核心取舍：**尽量做成"初始化时函数保持"的权重手术**——除了 query 内容本身的变化，网络在 resume 那一刻的计算与 model_4000 逐位一致，把分布漂移压缩到最小，让 2000 轮续训只负责"重新接线注意力"，而不是重建整个策略。
 
 ---
 
-## 0. 现状定性：哪些成功、哪些崩了
-
-### 0.1 v1 的路径层是成功的，⛔ 不得回退
-
-| 指标（干净 eval，200 局，同口径） | 旧策略 | v1 | 判定 |
-|---|---|---|---|
-| median `d_path` | 1.19 m | **0.36 m** | ✅ 质变 |
-| p90 `d_path` | 2.17 m | **0.68 m** | ✅ |
-| 路径项 / 直连项（每局） | 0.70 / 15.7 | **13.0 / 1.1** | ✅ 反转成功 |
-| `explained_variance` | — | 0.913 | ✅ critic 健康 |
-| `base_contact` | — | 0.537→0.369 | ✅ 改善 |
-
-**"贴线走"已经学会。** 后续所有改动必须保住 median `d_path` ≤ 0.5 m。
-
-### 0.2 崩掉的是三件事，共享同一个规格错误模式
-
-| # | 现象 | 每局代价 |
-|---|---|---|
-| **P-1** | 到目标附近绕圈刷分，不停稳 | SR 0.480 → **0.105**；timeout 0.395 → **0.71** |
-| **P-2** | 朝向与路径差大时原地不动 / 缓慢倒车 | 约 1/3 回合初始 \|Δψ\|>120° |
-| **P-3** | 楼梯前（需转向+爬升+再转向）原地不动 | stairs+带楼梯 maze ≈ **60% tile** |
-
-**共同根因**：v1.0 规格在"移除坏激励"时，没有同步"补上缺失激励"，留下梯度真空，策略用未预期的方式填上（绕圈 / 冻结 / 倒走）。
-
-> **不变量（贯穿全文）**：**所有正奖励必须是势函数**（单调、有界、望远镜求和，总量只取决于起终点）。**状态占用型正奖励（在某区域每步付钱）在目标附近必须为 0，只允许负项。**
-
----
-
-## 1. 问题 P-1：目标附近"旅馆"
-
-### 1.1 现象与指纹
-
-`b2w_pathfix_v1` 200 局最长驻留连击分布：
+## 0. 总体数据流与维度
 
 ```
-0 步 93 局 / 6 步 22 局 / 7 步 53 局 / 8 步 17 局
+obs(2657) = [proprio 17 | global path 60 | local path 20 | depth 2560]
+                │              │               │
+                │              └──────┬────────┘
+                │                     ▼
+                │            PathEncoder(20 wp) ──► path_embed(32) ──┐ (post-SRU)
+                │                     ▲                              │
+                │            path dropout mask (p=0.2, 按 episode)    │
+                ▼                                                    │
+   depth tokens(40×64) ── self-attn+FFN（不变）──► x                  │
+                │                                                    │
+   far query:  info_proj(proprio17[含goal]) ──► heads 0,1 (2×16) ─► far_out(64)
+   near query: info_proj([proprio12, wp_i(4), d_path]) ×5 ─► heads 2,3 ─► pool ─► near_out(64)
+                │                                                    │
+        image_feat = far_out + near_out (64)                         │
+                ▼                                                    │
+   SRU([image_feat, proprio17]) ──► rnn_out(512) ──► cat[path_embed] ─┘ ──► head(544→3)
 ```
 
-**53 局卡在 7 步——差一步就成功，策略在主动规避第 8 步。** 旧策略分布是 `7步18局 / 8–11步79局`（会停下来）。
-
-圈内速度 p50：旧 **0.48 m/s** → v1 **1.10 m/s**。
-
-### 1.2 机制：拆掉了唯一的防刷分封顶
-
-| | 旧 run | v1 |
+| 量 | 旧 (v1p5d) | 新 (v1p6) |
 |---|---|---|
-| `reach_goal` | 10×0.2 = **2.00**/步 | 2×0.2 = 0.40/步 |
-| `tight`（d≈0.3） | 1.5×(0.41/0.1)×0.2 = **1.23**/步 | 0.75×(0.41/0.2)×0.2 = 0.31/步 |
-| `soft` | 0.05/步 | 0.05/步 |
-| **合计** | **3.28/步** | **0.84/步** |
-| **封顶** | latch：首次触圈后 20 步**强制终止** | 连续驻留：**无上限** |
-| **旅馆容量** | 3.28×20 = **65.6** | 0.84×450 = **378** |
+| actor obs | 2697 | **2657** = 17+60+20+2560 |
+| critic obs | 5834 | **5794** = 17+80+1+3136+2560 |
+| `path_length` / PathEncoder `max_len` | 120 / 30 | **80 / 20** |
+| 图像 cross-attn | 1 query × 4 头 | far: 1 query × 2 头；near: **5 query × 2 头** |
+| SRU 输入 / head 输入 | 81 / 544 | **81 / 544（不变）** |
 
-每步收入砍了 3.9 倍，封顶拆了 22.5 倍，**净容量涨 5.8 倍**。旧 run 的 latch bug 一直在充当意外的防刷分阀门。
-
-**规格意图与代码不一致的证据**——`B2WRewardsCfg` docstring 原文：
-
-> `reach_goal : +2.0 per step inside 0.5 m (**during the dwell**) ~+3`
-
-意图是"只在 8 步驻留期间付 ~+3"，**代码里没有任何东西把它限制在驻留期间**。实测 +16.03。
-
-### 1.3 ⛔ 速度门（报告 V1.1 方案）不足以修好
-
-给三项加 `max_speed=0.5` 后：
-- 慢速绕圈仍拿 0.84/步（门只要求 <0.5，不要求 =0）；
-- **驻留计数只看距离、不看速度** → 慢速待 8 步就成功终止 → 策略必须每 ≤7 步主动出圈重置；
-- d=0.3 出到 0.5 外，0.4 m/s 下约 3 步，回程 3 步 → 周期 ≈13 步，其中 ~9 步有收入；
-- **摊薄 ≈0.58/步 × 450 ≈ 262**，而完成 = 25 + 8×0.84 ≈ **31.7 然后结束**。
-
-**旅馆仍是完成的 8 倍。** 速度门只让绕圈变慢，不改变"完成即终止"的结构性劣势。
-
-### 1.4 正确修法：目标附近正收入归零
-
-**端点锁定（v1 Stage B 已做）是这条修法安全的前提**：路径最后一点就是目标，路径进度一路付到目标脚下（最后 0.5 m 付 0.6），**不存在"最后一段没有梯度"的探索空洞**。
-
-| term | v1 | **V1.1** |
-|---|---|---|
-| `reach_goal` | 2.0 | **0.0** |
-| `reach_goal_xy_tight` | 0.75 | **0.0** |
-| `reach_goal_xy_soft` | 0.25 | **0.0** |
-| `velocity_at_goal` | 未注册 | **−0.2**（`mdp.velocity_at_goal_penalty`，仓库已有） |
-| `goal_reached_bonus` | 25 | **25 不变** |
-| 超时成功判据 | 当步在圈内即算成功 | **恒记 0** |
-
-> `weight=0` 时 `RewardManager` 直接跳过该项，**无需改 `rewards.py`**，最小 diff、可回退、Go2W 不受影响。
-
-**修好后经济学**：
-
-| 行为 | 回报 |
-|---|---|
-| 沿路径到目标 + 完成驻留 | 24.8 + 2.3 + 25 − 4 ≈ **+48** |
-| 到目标绕圈到超时 | 24.8 + 2.3 − 10 − 4 − 速度罚 ≈ **+13** |
-| 停在出生点 | **−10** |
-
-完成比绕圈多 35 分，且不存在任何可刷的正项；抗站桩由路径进度保住。
+SRU、`linear_dropout_actor`、actor MLP、critic 全部形状不变——这是刻意的，`memory_a` 里存的"楼梯历史"表征得以完整保留。
 
 ---
 
-## 2. 问题 P-2：转身冻结 / 缓慢倒车
+## 1. Sim 侧：观测重构
 
-### 2.1 现象
+### 1.1 `path_generator.py::MultiPath.get_path_local`
 
-- 朝向 ≈ 终点方向、但与路径切向差大 → 原地不动
-- 初始朝向与路径相反 → 原地不动，甚至缓慢倒着走
-- **加入路径前没有这个现象**
-
-### 2.2 机制一：v1 只剩一条朝向梯度，且指向终点
-
-| 信号 | 对朝向的梯度 | 指向 |
-|---|---|---|
-| `progress_along_path` 1.2/m | **0**（转身时投影不动） | — |
-| `path_deviation_penalty` | **0**（原地转身位置不变） | — |
-| `progress` 0.15/m | **有**，cos 型 | **终点** |
-| `heading_alignment` / `heading_progress_to_goal` | 仓库有，**B2W 未注册** | — |
-
-`B2WRewardsCfg` 全表确认：**没有任何一项奖励"对准路径切向"。** "朝向≈终点方向"是奖励函数唯一的朝向最优解。
-
-> v1.0 把 `progress` 1.5→0.15 时，只核算了它对"绕路 vs 直连"的**位置**激励，忽略了它同时是**唯一的朝向塑形信号**。
-
-### 2.3 机制二：转身是 4 秒零收入真空
-
-ω 上限 1.0 rad/s（`policy_scaling=[1.5,1.0,1.0]`），180° 需 3.14 s + 低通爬坡（α∈[0.1,0.6]）≈ **19 步 / 3.8 s**。这 19 步：路径进度 0、直连进度 0、偏差惩罚 0 → **合计收入 0，且没有任何一步告诉你"转对了"**。
-
-### 2.4 机制三：硬门 + 静态路径 = 不可逆悬崖
-
-不转身直接走（v=0.83 m/s，横向偏差以 v·sinΔψ 增长，出 **0.8 m 支付门**后收入永久归零，路径不重规划）：
-
-| Δψ | 出门耗时 | 出门前投影推进 | 总路径收入 | 之后 |
-|---|---|---|---|---|
-| 30° | 1.93 s | 1.39 m | **+1.67** | 永久 0 |
-| 60° | 1.11 s | 0.46 m | **+0.55** | 永久 0 |
-| 90° | 0.96 s | ≈0 | **≈0** | 永久 0 |
-| 180° | — | 0（后退投影） | 0 | 永久 0 |
-
-**站着不动**：d_path≈0，无惩罚，只欠 −10 超时。
-**乱走**：+0.5~1.7 然后永久断供，叠加偏差惩罚 + 37% 摔倒风险（−10）。
-
-→ **冻结是吸收态旁的平台**：保住留在走廊内的期权，任何错误方向的平移都不可逆地 forfeit 全部路径收入。
-
-**新旧 MDP 的本质差别**：旧版直连奖励是平滑 cos、无悬崖，转错随时可转回来继续赚；新版硬门 + 静态路径创造了吸收失败态，**却没有给避免进入它的塑形梯度**。
-
-### 2.5 机制四：倒走是当前奖励下的合法最优替代
-
-朝向差 180° 时，**倒着走 = 沿路径前进**：投影推进、d_path≈0、门开着 → **照付 1.2/m**。而 `backward_movement_penalty` 权重是 **0.0**（base cfg −0.0，curriculum 500 步后置 0）。
-
-慢，是因为低层对负 vx 跟踪差 + 深度相机朝前（倒走全盲）→ 折中成"缓慢倒车"。
-
-### 2.6 为什么"再多训几轮"不会好
-
-- 180° 转身需 **19 步相干 ω 指令**。σ_ω≈0.64 零均值噪声经低通后，4 s 净偏航 std ≈ 25° → 180° 是 **~7σ 事件**，基本采样不到。
-- 初始 yaw ~ U(−π,π)，约 1/3 回合 \|Δψ\|>120°。4000 iter ≈ 15 万回合，其中 ~5 万本该提供样本 → **不是样本量问题，是奖励里没有这个梯度**。
-- σ 日程还在往下压，探索只会更少。
-
-### 2.7 修法
-
-**A. 路径切向朝向势函数（主修）**
+现接口 `get_path_local(horizon_m)` 固定重采样为 `num_smooth_points=15`、等弧长、含起点（wp0 在零距离处方向退化，§7 的 `[-0.05,0.03,0.998]`）。改为：
 
 ```python
-def heading_progress_to_path(env, command_name="robot_goal", lookahead=1.5):
-    g = env.command_manager.get_term(command_name)
-    # 复用 Stage E 已算好的局部路径插值，零额外开销
-    p = g.get_local_path_point(lookahead)              # (B,3) body frame
-    err = torch.atan2(p[:, 1], p[:, 0]).abs()          # [0, pi]
-
-    if not hasattr(env, "_prev_path_heading_err"):
-        env._prev_path_heading_err = err.clone()
-        return torch.zeros_like(err)
-    prog = env._prev_path_heading_err - err
-    env._prev_path_heading_err = err.clone()
-    prog[env.episode_length_buf <= 1] = 0.0            # reset 清零
-    prog = torch.clamp(prog, -1.0, 1.0) / env.step_dt
-
-    fade = torch.clamp(g.get_remaining_path_length() / 1.0, 0.0, 1.0)  # 末端 1 m 淡出
-    return fade * prog
+def get_path_local(self, horizon_m: float = 2.0, num_points: int = 5,
+                   include_start: bool = False, raw_log_distance: bool = True):
+    # 弧长采样点：s_i = (i+1) * horizon_m / num_points  → 0.4 / 0.8 / 1.2 / 1.6 / 2.0 m
+    # direction = (p(s_i) - root) / ||·||；第4维 = log(1 + d_i)（raw，不除 c）
 ```
 
-**weight = 1.0**。三条关键性质：
+三个要点：
 
-1. **势函数**：整局总额 = \|Δψ₀\| − \|Δψ_T\| ∈ [−π, π]，**有界、不可刷分**（来回摆头净收益 0），符合 §0.2 不变量。
-2. **量级正好**：ω=1 rad/s → 每步 Δ\|Δψ\|=0.2 rad → 收入 **0.2/步**，与正常行驶路径收入 0.20/步同量级；180° 转身共 **+3.14**，立刻到账。
-3. **压过倒走**：4 s 转身赚 3.14；同期倒走 0.3 m/s×4 s=1.2 m → 1.44。**转身成为严格更优**，⛔ 无需启用 backward penalty（会封死死胡同脱困）。
+- **排除 s=0**：5 个点落在 0.4–2.0 m，前两个点正好罩住 §7 实测的 0.3–0.8 m 甜区，且彻底避开 wp0 的方向奇异。
+- **raw log 距离**：`observations.py` 的 docstring 写明局部路径目前用 "normalised log distance"（Haro 式 (5–6) 的 `c = max(log(1+d_i))` 归一化），而 goal 命令第 15 维是 **raw** `log(1+d)`（`goal_commands.py::_update_command`）。query token 要复用 `info_proj` 对第 15 维的已学语义，必须同尺度。2 m 内 `log(1+d) ∈ [0.34, 1.10]` 天然有界，归一化已无必要。**请在实现时核对 `get_path_local` 内部 c 是按局部子集还是全路径取的**——无论哪种，统一改 raw 即可。
+- 全局路径 `get_all_tensors()`（15×4）不动。
 
-用 **1.5 m** 前视（不是瞬时切向、也不是 1.0 m）：给约 1.8 s 提前量；门洞内该点落在门里 → 朝向正确。**朝向塑形用短 carrot 是安全的，位置约束仍由路径进度主导。**
+### 1.2 `config/path_aware.py`
 
-可选：relax 段权重 ×0.5，避免绕障时朝向被过度约束。
+```python
+LOCAL_PATH_HORIZON_M = 2.0
+LOCAL_PATH_NUM_POINTS = 5
 
-**B. 显式朝向误差观测（+2 维）**
+def local_path_term():
+    return ObsTerm(
+        func=mdp.generated_path_local_reshaped,
+        params={"command_name": "robot_goal", "flatten": True,
+                "horizon_m": 2.0, "num_points": 5,
+                "include_start": False, "raw_log_distance": True},
+        noise=DeltaTransformPathNoiseCfg(rotation=0.05, translation=0.15,
+                                         noise_prob=0.1, remove_dist=False),
+    )
+```
 
-`[cos Δψ_path, sin Δψ_path]`，与 A 用同一个 p。这是伺服的**误差量**；当前策略必须从 `path_embed(32)` ⊕ proprio 自己解算，而路径**不进 RNN**、只在 MLP 前拼接。仓库已有 Go2W 的 `target_heading_delayed`（cos/sin 范式）可照搬。
+**噪声必须缩**：原局部项 translation=0.5 m，对 0.4 m 的近点是 125% 的相对扰动，query 锚点会抖到不可用。局部项降到 0.15 m / 0.05 rad；全局项维持 0.5/0.1。`insert_obs_terms` 的位置插入逻辑不动（`distance_to_path` 仍在 proprio 块尾、`target_path_local` 紧跟 `target_path`），`[proprio, path, image]` 位置切分契约保持。
 
-**C. 首点方向退化修正（免费）**
+### 1.3 agent 配置（`RslRlPpoActorCriticCfg`）
 
-`path_dirs = path_b_unscaled / (norm + 1e-9)`：路径首点 = spawn，机体系下 ≈ 0 → **方向向量退化为 0，不是单位向量**。局部观测第 0 点永远在机器人身上，永远退化。修正：`norm < 0.05` 时用该段切向替代。
+`path_length: 120 → 80`。新增字段**同时声明在 cfg 类和 `ActorCriticSRU.__init__`**（仓库历史上 `**kwargs` 静默吞参的教训，MDPO 的 `log_std_schedule` 同款处理）：
+
+```python
+near_query_num_points: int = 5
+near_query_horizon_m: float = 2.0
+path_dropout_prob: float = 0.2
+attn_head_split: tuple = (2, 2)   # (far, near)
+```
+
+奖励、终止、`focus_goal_prob=0.2`、路径类别 `[0.60,0.25,0.05,0.10]` 全部不动——本次只改观测与网络，进度奖励读的是全路径 metrics，与局部观测无关；`heading_progress_to_path` 的 1.5 m lookahead 是奖励侧独立量，也不受影响。
 
 ---
 
-## 3. 问题 P-3：楼梯前冻结
+## 2. 网络侧：多头分工 + 多 token Near-Query
 
-### 3.1 场景
+### 2.1 关键结构决定：加性头组拆分（可精确权重手术）
 
-沿路径东→西行进，终点在北侧高台，需**左转 → 上楼梯 → 右转**。机器人在楼梯前原地不动。
+`nn.MultiheadAttention` 的所有头共享同一 query 序列，无法让不同头看不同 query。因此把现有 4 头 cross-attn **拆成两个 2 头子注意力**，并利用 `out_proj` 的线性性做加性合并：
 
-### 3.2 硬事实：楼梯几何（`terrain_constants.py::StairConfig`）
+旧计算 = `W_out[:, 0:32] @ heads01 + W_out[:, 32:64] @ heads23 + b_out`
 
+新计算 = `far_out_proj(heads01(q_goal)) + near_out_proj(pool(heads23(q_wp×5)))`，其中 far 的 bias 取旧 `b_out`、near 取 0。**当 5 个 near query 都等于 goal 且 pool=mean 时，新旧逐位相等**——这就是 resume 的函数保持性质。
+
+`networks/sru_memory/attention.py` 新增：
+
+```python
+class HeadGroupCrossAttention(nn.Module):
+    """2 heads × 16 dim；out_proj 输出 64 维 partial（加性分支）。"""
+    def __init__(self, embed_dim=64, num_heads=2, head_dim=16):
+        super().__init__()
+        self.num_heads, self.head_dim = num_heads, head_dim
+        self.q_proj = nn.Linear(embed_dim, num_heads * head_dim)   # 32×64
+        self.k_proj = nn.Linear(embed_dim, num_heads * head_dim)
+        self.v_proj = nn.Linear(embed_dim, num_heads * head_dim)
+        self.out_proj = nn.Linear(num_heads * head_dim, embed_dim) # 64×32
+
+    def attend(self, q, x, key_padding_mask=None):
+        # q:(B,T,64)  x:(B,N,64) → heads:(B,T,32), weights:(B,2,T,N)
+        B, T, _ = q.shape; N = x.shape[1]
+        q = self.q_proj(q).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(x).view(B, N, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x).view(B, N, self.num_heads, self.head_dim).transpose(1, 2)
+        logits = q @ k.transpose(-1, -2) / math.sqrt(self.head_dim)
+        if key_padding_mask is not None:
+            logits = logits.masked_fill(key_padding_mask[:, None, None, :], float("-inf"))
+        w = logits.softmax(-1)
+        heads = (w @ v).transpose(1, 2).reshape(B, T, -1)
+        return heads, w
+
+
+class NearFarCrossAttentionFuseModule(nn.Module):
+    def __init__(self, image_dim=64, info_dim=17, num_near_tokens=5,
+                 spatial_dims=(1, 5, 8)):
+        super().__init__()
+        # self_attn / ffn / norm1 / norm2 / pos_encoding / info_proj：
+        # 与 CrossAttentionFuseModule 完全相同（权重直接拷贝）
+        ...
+        self.far_attn  = HeadGroupCrossAttention(64, 2, 16)
+        self.near_attn = HeadGroupCrossAttention(64, 2, 16)
+        self.near_pool = nn.Linear(num_near_tokens * 32, 32)  # 初始化为 mean
+        # path 缺失时的前向虚拟锚点：dir=(1,0,0), log1p([0.4,0.8,1.2,1.6,2.0])
+        self.register_buffer("near_fallback", self._make_fallback(num_near_tokens))
+
+    def forward(self, img, info, local_wp, path_mask=None):
+        x, key_mask = self._encode_tokens(img)      # 原 self-attn+FFN 管线，(B,40,64)
+        B = x.shape[0]
+
+        # far：1 token，完整 17 维（含最终目标）——语义与旧 query 完全一致
+        q_far = self.info_proj(info).unsqueeze(1)
+        far_heads, _ = self.far_attn.attend(q_far, x, key_mask)
+        far_out = self.far_attn.out_proj(far_heads).squeeze(1)      # (B,64)
+
+        # near：5 token，每个 = [proprio12, wp_dir3, log1p(d_wp), d_path] = 17 维
+        wp = local_wp
+        if path_mask is not None:
+            wp = torch.where(path_mask.bool().unsqueeze(-1), self.near_fallback.expand(B, -1, -1), wp)
+        info_near = torch.cat([
+            info[:, :12].unsqueeze(1).expand(B, 5, 12), wp,
+            info[:, 16:17].unsqueeze(1).expand(B, 5, 1)], dim=-1)   # (B,5,17)
+        q_near = self.info_proj(info_near.reshape(B * 5, 17)).view(B, 5, 64)
+        near_heads, _ = self.near_attn.attend(q_near, x, key_mask)  # (B,5,32)
+        pooled = self.near_pool(near_heads.reshape(B, -1))          # (B,32)
+        near_out = self.near_attn.out_proj(pooled)                  # (B,64)
+
+        return far_out + near_out                                   # (B,64)
 ```
-NUM_STEPS = 5,  STEP_HEIGHT_METERS = 0.2
-SINGLE_CELL_PIXELS = 20 (=2.0 m),  step_resolution = 20//5 = 4 px = 0.4 m
+
+设计说明：
+
+- **near token 的 17 维布局与旧 info 逐槽对齐**（goal_dir→wp_dir，goal_logdist→wp_logdist），`info_proj` 共享且原样拷贝。far 头拿到的是它训练时的原始输入；near 头拿到的正是 §7 零样本实验里那个"+0.2 m/s"的干预——现在变成永久、可训练、5 点版本。
+- **`near_pool` 初始化为 mean**：`W = (1/5)·[I₃₂ I₃₂ I₃₂ I₃₂ I₃₂]`（32×160），bias=0。初始化时等价 mean-pool（函数保持），训练后可学出按弧长位置区分 5 个读出——"0.4 m 那格是台阶沿、1.6 m 那格是平台"这类信息靠 concat 保序，mean 会抹掉。
+- **far/near 分工是结构强制的**：far 头永远只见 goal query，near 头永远只见近点 query，不存在单 query 下"看远还是看脚下"的梯度竞争。注意"近场头主导速度输出"不是结构保证而是下游学出来的——但 §3 的 dropout 给了它必须学出来的压力。
+- 新增参数仅 `near_pool` 5152 个；其余全部来自旧权重切片。
+
+### 2.2 `actor_critic_sru.py::process_actor_input`
+
+```python
+other_obs = observations[..., : -self.num_image_features * self.num_cameras]
+path_obs  = other_obs[..., -self.path_length:]          # 80
+local_wp  = path_obs[..., -20:].reshape(-1, 5, 4)
+other_obs = other_obs[..., : -self.path_length].reshape(-1, 17)
+
+if path_mask is not None:                               # (B,1)
+    keep = 1.0 - path_mask
+    path_obs = path_obs * keep
+    other_obs = other_obs.clone()
+    other_obs[:, 16] = other_obs[:, 16] * keep[:, 0]    # d_path 置零；goal(12:16)保留
+
+image_features = self.attn_image_net(image_input, other_obs, local_wp, path_mask)
+combined = torch.cat([image_features, other_obs], dim=-1)   # 81，SRU 不变
+...
+path_embed = self._encode_path(self.attn_path_net, path_obs, ...)  # 20 wp
 ```
 
-→ **5 级 × 0.2 m 踢面 / 0.4 m 踏面，总跑长 2.0 m、爬升 1.0 m，坡度 26.57°，弧长 2.24 m，整段楼梯装在一个 2 m 迷宫格里。**
+**critic 不动**：`attn_critic_image_net` / `attn_height_net` 保持原 4 头单 query（goal）模块，仅 obs 维度与 `path_length` 随配置变化。非对称设计下 critic 有 height scan，不需要也不应该做 near-query 手术。
 
-### 3.3 关键推导：楼梯弦**必然**被误判为不可通行
+### 2.3 PathEncoder
 
-| 量 | 值 |
-|---|---|
-| PRM `max_height_diff` | 50 单位 × 0.005 = **0.25 m** |
-| 单级踢面 | 0.2 m = 40 单位 < 50 ✓ → **PRM 能规划上楼梯** |
-| 15 点路径点间距（21 m / 14 段） | **≈1.5 m** |
-| 落在整段楼梯上的点数 | 2.24 / 1.5 ≈ **1–2 个** |
-| 一条 1.5 m 弦跨过楼梯的高差 | 1.5 × sin26.57° = **0.671 m = 134 单位** |
+`max_len 30→20`。正弦 PE 是前缀一致的：新 buffer = 旧 `pe[:20]`，精确切片即可。`input_linear / self_attn / ffn / latent_query / cross_attn` 全部原样拷贝。全局 15 点占位置 0–14、局部 5 点占 15–19，网络靠位置 + 距离尺度（raw log ≤1.1 vs 全局 ~2–3.4）区分两段；可选加一个 2×32 的 learned segment embedding，首版不加，减少变量。
 
-**134 ≫ 50 → 每一条跨越楼梯的重采样弦都会被判不可通行。这不是概率事件，是几何必然。**
+---
 
-**这解释了报告里一直没解释的 `invalid_seg_frac = 0.22`**（预期 5–10%，注入只贡献 ~2%）：stairs tile 30% + maze 开了 `add_stairs_to_maze=True` 再 30% → **六成 tile 有楼梯**，每处贡献 1–2 个假无效段，量级正好对得上。
+## 3. 路径 Dropout（机制解耦）
 
-> ⚠️ **标注**：`is_traversable` 是否用端点高差判定，尚未读 `prm.py` 核实 → **P0 必测项 D2**。但 0.671 vs 0.25 是配置里的确定值。
+这是针对 §9 根因（"路径给了方向 → 图像注意力没有定位压力"）的直接干预，也是 Haro §V-E "missing path 时退化为 baseline 探索"能力的显式训练化。
 
-### 3.4 后果链：在唯一必须精确对齐的地方给出错误许可
+**规则**（actor-only，按 episode 一致，p=0.2）：
 
-```
-楼梯弦 Δh=0.67 > 0.25  →  seg_passable = False（假阴性）
-                       →  楼梯处 clearance 小 → pinch = True
-relax bug: (inv|left|right) & ~pinch
-                       →  inv ∧ pinch → relax = False → 走廊惩罚照常开
-seg_gate: inv → max(1.6, push+0.6) = 1.6 m → 支付门反而放宽
-```
-
-**策略同时收到两个矛盾信号："偏离 0.5 m 就罚你" + "偏离 1.6 m 也照付进度"，而且这段路被标记为"不可通行、你可以离开路径"。** 楼梯恰恰是**绝对不能离开路径**的地方（旁边就是 1 m 落差）。
-
-### 3.5 经济学：这里的冻结**不是**奖励最优（与 P-1 性质不同）
-
-楼梯脚剩余路径 ~7 m + 25 bonus ≈ 33.4 分待领：
-
-| 真实上楼成功率 p | 尝试期望 | 站着不动 |
+| 被 mask 的量 | 处理 | 理由 |
 |---|---|---|
-| 0.4 | **+7.4** | −10 |
-| 0.2 | −1.3 | −10 |
-| 0.05 | −7.8 | −10 |
-| 0.02 | **−9.1** | −10 |
+| 全局 60 + 局部 20 | 置零 | PathEncoder(0) 是一个确定的"无路径"常向量，策略学会识别 |
+| `d_path`（proprio[16]） | 置零 | 无路径则无横向误差 |
+| near query 5 点 | 换成前向虚拟点 `(1,0,0), log1p(0.4..2.0)` | **关键**：不能退化成纯本体 query（前一轮已论证那是死路）；前向锚点保住近场空间结构，§7 实测 forward+log(1.5) 有效 |
+| goal（proprio[12:16]） | **保留** | goal 不是路径；无路径 episode = 原版 SRU + 前向近场锚点，方向必须靠视觉+goal，正是 Go2W 式压力 |
+| critic 路径 | 不 mask | 非对称，价值估计用全信息 |
 
-**只要 p > 0.05，尝试就优于冻结。** 策略选择冻结 = 在说"我实际上楼成功率 ≈ 2%"。
+**为什么按 episode 而非按 step**：路径在 episode 内固定（Haro 的设计假设），且 on-policy 更新时重算 log-prob 必须与 rollout 一致——随机 per-forward mask 会破坏 PPO 比率。所以**完全照抄 TC-Dropout 的管线**（仓库已验证的模式）：
 
-**这是能力问题，但被奖励结构锁死**：
+- `ActorCriticSRU.get_path_masks() / reset_path_masks()`，mask 在 runner 里 `dones` 处以 p=0.2 重采样；
+- `RolloutStorage` 增加 `path_masks`（num_steps × num_envs × 1），generator 随 batch yield；
+- `MDPO` 的两个 DML actor **共享同一 mask**（否则 KL 蒸馏项在比较两个不同观测下的分布）；
+- 涉及文件：`rsl_rl/storage/rollout_storage.py`、`rsl_rl/runners/on_policy_runner.py`、`rsl_rl/algorithms/ppo.py`、`mdpo.py`、`modules/actor_critic_sru.py`。
 
+**Gating 作为二期可选项**（Haro §VI-C 的设想）：`gate = σ(Linear(rnn_out)) ∈ R³²` 逐维调制 `path_embed`，让"最近经验说路径不可信"时降权路径。首版不做——dropout 已提供压力，gate 引入新自由度会混淆归因；若 v1p6 出现"平地过度依赖路径、infeasible 段撞墙"再加。
+
+---
+
+## 4. checkpoint 手术脚本（resume 的核心）
+
+新增 `scripts/surgery_v1p6.py`，对 `model_4000.pt`：
+
+```python
+Wq, Wk, Wv = old["attn_image_net.cross_attn.in_proj_weight"].chunk(3)   # 各(64,64)
+bq, bk, bv = old["attn_image_net.cross_attn.in_proj_bias"].chunk(3)
+Wo = old["attn_image_net.cross_attn.out_proj.weight"]                   # (64,64)
+bo = old["attn_image_net.cross_attn.out_proj.bias"]
+
+# far = 旧 heads 0,1；near = 旧 heads 2,3（head_dim=16）
+far.q_proj.weight ← Wq[0:32];  far.k_proj.weight ← Wk[0:32];  far.v_proj.weight ← Wv[0:32]
+near.q_proj.weight ← Wq[32:64]; near.k_proj.weight ← Wk[32:64]; near.v_proj.weight ← Wv[32:64]
+# bias 同理切片
+far.out_proj.weight ← Wo[:, 0:32];  far.out_proj.bias ← bo
+near.out_proj.weight ← Wo[:, 32:64]; near.out_proj.bias ← 0
+near_pool.weight ← (1/5)·tile(I32, (1,5));  near_pool.bias ← 0
+# info_proj / self_attn / ffn / norm* / pos_encoding：键名平移，直接拷贝
+# PathEncoder（actor+critic）：pe buffer ← old_pe[:20]，其余拷贝
+# memory_a / memory_c / linear_dropout_* / actor / critic / time_layer / log_std：原样
 ```
-不会上楼 → 尝试期望为负 → 不尝试 → 永远采不到成功样本 → 不会上楼
-```
 
-打破这个环需要**不依赖"走完整套动作"就能拿到钱**的梯度。当前没有：
+**观测 normalizer 重映射**（若启用 EmpiricalNormalization，actor/critic 各一份）：
 
-| 动作前缀 | 当前收入 |
-|---|---|
-| 减速 | 0 |
-| 转 90° | **0**（路径项纯位置信号） |
-| 精确对准 | 0 |
-| 缓慢爬升 | 1.2/m，但 0.2 m/s → **0.048/步**（平地 0.2/步） |
-| 顶端再转 90° | 0 |
-
-**整套前缀是奖励真空，唯一有钱的部分在最慢、最危险的中段。**
-
-### 3.6 三个楼梯口特有的放大器
-
-**(a) 走廊宽度 × 角速度上限 ⇒ 必须减速，但只给 1 秒**
-
-R = v/ω。v≈0.83、ω_max=1.0 → **R = 0.83 m ≈ 支付门 0.8 m** → **全速转 90° 必然出走廊**。要留在 corridor 内必须降到 ≤0.3 m/s（R=0.3 m）。
-
-冲过拐角后到拐点距离以 0.83 m/s 增长 → **0.96 s（5 步）后支付门永久关闭**。低通 τ = −0.2/ln α ∈ [0.087, 0.39] s，加低层跟踪与惯性，实际制动 0.5–1 s。
-
-**当前奖励在拐角前一路付钱让它全速冲，然后门在 1 秒内拍死。没有任何一项奖励"提前减速"。**
-
-**(b) 角度容差**：20 cm 踢面对轮腿接近轮径量级。斜切进入时左右轮不同时接触踢面 → 偏航扰动 → `base_contact`（0.369）或 `large_pitch`（0.091，26.57° 距 40° 阈值只剩 13° 裕量）。**楼梯口角度容差远小于平地走廊**——平地差 20° 可 crab 回来，楼梯口差 20° 直接卡轮。
-
-**(c) 90° 拐角弦切 ≈ 0.53 m**：1.5 m 间距、90° 拐角，弦到拐点最近距离 = 0.75×0.75/√(0.75²+0.75²) = **0.53 m**，占 2 m 楼梯口宽度的 **26%**。报告"切角 ≤0.2 m"应是均值/缓弯统计，**直角处不是这个数**。贴弦走 = 斜切进楼梯口，正好触发 (b)。
-
-### 3.7 ⚠️ 必须先排除的执行器假设（否则改奖励全白费）
-
-**B2W 能不能原地转身？**
-
-反证据：报告里它在目标附近**以 1.10 m/s 画圈**——那是 R≈1.1 m 的**大半径弧线转弯**，不代表低速紧转能力。楼梯口需要 v≈0.2、ω≈0.8 的**紧转**。
-
-若低层 `policy_b2w_new_2.pt` 在 vx→0 时 ω 跟踪严重衰减，**高层无论怎么被奖励都转不过来**，冻结是物理结果。这也能一并解释 P-2 的"开局朝向相反时不动、甚至缓慢倒车"（倒车是有 vx 的动作，紧转是 vx≈0 的动作）。
-
-→ **P0 阻塞项 D1。**
-
----
-
-## 4. 跨问题的已证实缺陷
-
-### 4.1 `relax` 掩码方向反了（报告数字已定量证实）
-
-规格应为 `inv | ((left|right) & ~pinch)`，实现是 `(inv|left|right) & ~pinch`。
-
-**验证**：`invalid_seg_frac = 0.22`，`relax_frac = 0.087`。若公式正确，relax 必然 ≥ inv。现在 relax 只有 inv 的 40% → **约 13% 的全部路段是"不可通行却仍被走廊惩罚"**，正在惩罚正确的避障行为。
-
-⚠️ **两个指标必须分列**：`invalid_raw_frac` 是**路径质量断言**（膨胀不改变它）；`relax_mask_frac` 是**故意放宽的区域**。混为一谈会让真退化被掩盖。
-
-### 4.2 σ 日程与 4000 iter 严重错配
-
-配置 `start=1000, mid=5000, end=8000`，但只跑 4000：
-
-| iter | 墙面 | σ |
+| 旧区间 | 新区间 | 处理 |
 |---|---|---|
-| 3750（报告窗口均值） | −0.443 | 0.64 |
-| **4000（run 结束）** | **≈−0.50** | **≈0.61** |
-| 8000（从未到达） | −1.0 | 0.37 |
+| [0:17] proprio | [0:17] | 拷贝 |
+| [17:77] 全局路径 | [17:77] | 拷贝 |
+| [77:137] 旧局部 15×4 | [77:97] 新局部 5×4 | **重置** mean=0, var=1（语义变了：2 m/raw log），跑 100 步 rollout 重新估计 |
+| [137:2697] 深度 | [97:2657] | 整体平移拷贝 |
 
-**整个 run 从未进入低噪声阶段。** 在 0.5 m 半径里精确制动并稳住 1.6 s 需要细控制，σ=0.61 意味着持续大幅动作扰动。这不是旅馆成因（eval 确定性也绕圈），但让"学会刹车"和"学会转身"都更难。
-
-### 4.3 缺失的关键指标：条件完成率
-
-**条件完成率 = 完成驻留局数 / 曾入圈局数**
-- v1：10.5% / 54% = **19%**
-- 旧策略：≈ 0.48/0.49 = **98%**
-
-这一个数就把问题定位到终点，比 SR 灵敏得多。**必须加入监控，作为 1000 iter 早期闸门。**
+critic 按 `[proprio, path, time, height, image]` 布局做同构映射。优化器状态：`near_pool` 与两个 HeadGroup 的参数名变了，Adam state 对手术过的键**丢弃重建**（momentum 从零），未变键保留。
 
 ---
 
-## 5. P0：阻塞性诊断（不训练，半天）
-
-> ⚠️ **D1 决定 P-2/P-3 是改奖励还是改执行器；D2/D3 决定 P-3 是管线缺陷还是技能问题。未出结果不得进入 P1。**
-
-| # | 测什么 | 怎么测 | 判据与分支 |
-|---|---|---|---|
-| **D1** | **低层原地转身能力** | play 里绕过高层，直接给低层下发 `vx=0, vy=0, ω∈{0.3,0.6,1.0}` 各 5 s，测实际 yaw rate 与位置漂移 | ω=1.0 时实测 yaw rate **< 0.3 rad/s** 或漂移 **> 0.5 m** → **执行器主因，优先级高于一切奖励改动**，转 §7 备选 |
-| **D2** | `is_traversable` 对楼梯弦的返回 + `max_height_diff` 实际用法 | 读 `prm.py`；离线构造 1.5 m 弦跨 26.57° 坡，打印返回值 | False → §3.3 成立，P1-6 必修 |
-| **D3** | invalid 段分桶 | 按 tile 类型 / 是否在楼梯上 / 是否在拐角处统计 | stairs+corner 占 invalid 大头 → §3.3 成立 |
-| **D4** | 按初始 \|Δψ_path\| 分层的 SR | eval 逐回合记录加字段，分 0–30 / 30–60 / 60–120 / 120–180° 四档 | 单调下降、120–180° 档 ≈0 → §2 成立；**若四档平坦，则 §2 诊断错，上报** |
-| **D5** | `freeze_frac` / `reverse_frac` | ‖v_xy‖<0.1 且 \|ω\|<0.15 的步数占比；vx<−0.1 的步数占比 | 大角度档显著高 → §2 成立 |
-| **D6** | 冻结前 3 s 的 `d_path` 轨迹 | eval 记录 | 若冻结前已 >0.8 → 门先关，冻结是后果不是原因 |
-| **D7** | 楼梯 tile pitch 分布 vs 40° 阈值 | eval 记录 | p95 > 35° → 上报，考虑放宽阈值或降坡度 |
-| **D8** | `paid_m` 按结局分层 | 完成 / 旅馆超时 / 冻结超时 / 摔倒 | 量化各问题吃掉多少路径米数 |
-
-**附加核查**（便宜，同批做）：
-- 实际 `seg_passable` padding 值、pinch 占比
-- `blocked_episode` 0.151 vs 期望 0.37 → 注入成功率仅 ~40%，选点判据过严
-- `repair_corner_chords` 是否死代码（LOS 只接受 passable 弦 → 修复分支永不触发）
-
-**产出**：`docs/reports/v1p1_p0_diagnosis.md`，含 D1–D8 全部数值与分支结论。
-
----
-
-## 6. P1：修复补丁（一笔 commit，从头重训）
-
-> **三个问题必须同批修**：单独加朝向项 → 机器人更快对准路径、冲到终点，然后掉进旅馆；单独修旅馆 → 冻结依旧。
-
-| # | 文件 | 改动 | 针对 |
-|---|---|---|---|
-| **1** | `config/b2w/navigation_env_cfg.py::B2WRewardsCfg` | `reach_goal.weight = 0.0`；`reach_goal_xy_tight.weight = 0.0`；`reach_goal_xy_soft.weight = 0.0` | P-1 |
-| **2** | 同上 | 新增 `velocity_at_goal = RewTerm(func=mdp.velocity_at_goal_penalty, weight=-0.2, params={"command_name":"robot_goal","distance_threshold":0.5})` | P-1 |
-| **3** | 同上 | 重写 docstring：删掉 "during the dwell ~+3" 的错误预算，写明"**目标附近正收入恒 0，唯一正事件是 +25 一次性**" | P-1 |
-| **4** | `mdp/terminations.py::time_out_navigation` | 超时成功**恒记 0**；"超时那一刻在圈内"另存 metric | P-1 |
-| **5** | `mdp/rewards.py` + cfg | 新增 `heading_progress_to_path`（§2.7 A 代码），**weight = 1.0**，`lookahead = 1.5` | P-2 / P-3 |
-| **6** | `path_generator.py` | **`seg_passable` 改为沿弦按 0.2 m 子采样逐点检查**（每子步高差 + 障碍裕量），而非端点高差 | **P-3 最高优先级** |
-| **7** | `path_generator.py` | **拐角保持重采样**：转角 > 45° 时把最近的重采样点吸附到原始拐角顶点 | P-3 (c) |
-| **8** | `path_generator.py::_compute_relax` | `relax = inv \| ((left \| right) & ~pinch)` | §4.1 |
-| **9** | `mdp/observations.py` + cfg | 新增 `[cos Δψ_path, sin Δψ_path]`（+2 维），复用 #5 的 p | P-2 / P-3 |
-| **10** | `path_generator.py` / `goal_commands.py` | 首点方向退化修正：`norm < 0.05` 时用该段切向替代 | P-2 |
-| **11** | `config/b2w/agents/rsl_rl_cfg.py` | `log_std_anneal_start=600, mid=2200, end=3600`；`entropy_hold_iters=400, entropy_decay_span=2600` | §4.2 |
-| **12** | `rsl_rl/modules/actor_critic_sru.py` | `path_length` 不变（120），新增 2 维走 proprio 分支；**同步 4 个导出器**（JIT/ONNX × Single/Dual）的 `__constants__` 与维度 | #9 |
-| **13** | `goal_commands.py` / runner / `eval_policy.py` | 新增指标（§8） | 度量缺口 |
-
-### 6.1 P2（同批或其后，不阻塞开训）
-
-- `inject_blocking_event` 放宽：`clearance∈[0.25,1.2]`、对侧自由 ≥1.2 m、离 pinch ≥1 段
-- 删死代码 `repair_corner_chords`
-- 若 D3 显示 invalid 仍 >10%：打印实际 seg padding、pinch 占比、按路径类别分桶复核
-
----
-
-## 7. D1 为真时的备选路径（执行器主因）
-
-若低层紧转能力不足，**#5 的朝向奖励仍要加**（它给的是正确梯度），但需追加：
-
-| 选项 | 内容 | 代价 |
-|---|---|---|
-| A | 允许**弧线转弯**而非要求原地转：拐角附近 ±1.5 m 的 `seg_gate` 临时放宽到 1.2 m（**仅拐角，⛔ 不含楼梯段**），给 R≈0.8 m 弧线留空间 | 局部跟踪精度略降 |
-| B | 路径生成时对 90° 拐角做小半径圆角（R=0.5 m），让参考路径本身就是可执行弧线 | 改路径几何，需重跑单测 |
-
-⛔ **不要**因为执行器限制就放宽全局支付门（0.36 m 中位跟踪误差是唯一达标项）。
-
----
-
-## 8. 单测与新增指标
-
-### 8.1 单测（全过才开训）
-
-| # | 构造 | 断言 |
-|---|---|---|
-| U1 | 在 0.5 m 圈内慢速绕圈 450 步 | **累计正奖励 = 0**（除路径项）；`velocity_at_goal` 为负 |
-| U2 | 连续 8 步在圈内 | bonus 恰好一次、净 +25 |
-| U3 | 末段 invalid | 第 0 段不被传染；**invalid 段本身恒 relax=True**（含 pinch 处） |
-| U4 | 1.5 m 弦跨 26.57° 坡（楼梯） | `seg_passable = True`（#6 修复后） |
-| U5 | 90° 拐角 | 重采样点吸附到顶点，弦到拐点距离 < 0.15 m |
-| U6 | 朝向势函数：原地转 180° | 累计 ≈ +3.14；来回摆头净收益 ≈ 0 |
-| U7 | 路径首点（机体系 ≈0） | 方向向量为单位长度（非零向量） |
-| U8 | 4000 iter 日程 dry-run | iter 3600 时 `log_std_max == -1.0` |
-| U9 | JIT/ONNX 导出 | 与训练前向数值一致（atol 1e-5） |
-
-### 8.2 新增指标
-
-**训练期**：
-- `Metrics/robot_goal/conditional_completion_rate` = 完成驻留 / 曾入圈 ← **最重要**
-- `Metrics/robot_goal/goal_near_income`（应恒 0）
-- `path/invalid_raw_frac` 与 `path/relax_mask_frac` **分列**
-- 单步 `progress` 的 max / p99
-- 窄门通过率、挡路绕行成功率
-
-**eval 期**（`eval_policy.py`）：
-- 按初始 \|Δψ_path\| 四档分层 SR
-- `freeze_frac`、`reverse_frac`
-- 前 5 s 净偏航 / 所需 Δψ 比值
-- 楼梯前 3 s 停留时长、pitch 序列
-- 楼梯段 / 窄门段 `d_path` p90
-
----
-
-## 9. 训练与验收
-
-### 9.1 启动
-
-**从头 4000 iter**（奖励语义 + 观测维度都变了，value 必须重学）。
-
-⛔ **不做 500 iter resume 当闸门**——旅馆比在改后**恒为 0，是构造性成立的，检验它是空转**；真正要看的制动/转身行为需要更长才显现。
+## 5. 训练协议
 
 ```bash
-# 冒烟
-./train_b2w_pathaware.sh --task Isaac-Nav-MDPO-B2W-v0 --num_envs 32 --max_iterations 10 --headless
-
-# 核对 agent.yaml 含全部新字段后全量
+# b2w_pathfix_v1p6_nearquery：model_4000 手术后 resume → 6000
 ./train_b2w_pathaware.sh --task Isaac-Nav-MDPO-B2W-v0 --num_envs 1046 \
-  --max_iterations 4000 --seed 60 --run_name b2w_pathfix_v1p1 --headless
+  --max_iterations 6000 --seed 42 --run_name b2w_pathfix_v1p6_nearquery \
+  --headless --no_debug_vis
 ```
 
-### 9.2 早期闸门（1000 iter）
-
-| 指标 | 期望 | 不达标处置 |
-|---|---|---|
-| **条件完成率** | 上升趋势，> 0.4 | 不动 → 检查 #1–4 是否生效 |
-| **圈内速度 p50** | 下降趋势 | 不降 → 检查 #2 |
-| **120–180° 档 SR** | 非零 | 恒 0 → 检查 #5 是否生效 / D1 结论 |
-| `freeze_frac` | 下降 | — |
-| 单步 progress max | ≤ 1.5 | 越界 → 支付算法有 bug，**停** |
-
-### 9.3 最终验收（60 s × 200 局，同口径，`--legacy_env` 评旧策略）
-
-| 指标 | 门槛 | v1 现值 |
-|---|---|---|
-| SR（驻留口径） | **≥ 0.58** | 0.105 |
-| **条件完成率** | **≥ 0.80** | 0.19 |
-| 圈内速度 p50 | ≤ 0.5 m/s | 1.10 |
-| median `d_path` | **≤ 0.5 m**（不能退回） | 0.36 ✅ |
-| SPL | ≥ 0.35 | 0.043 |
-| timeout share | ≤ 0.25 | 0.71 |
-| **目标附近正收入** | **= 0** | 34.2 |
-| **120–180° 档 SR** | **≥ 0–30° 档的 0.5 倍** | 待测 |
-| **freeze_frac / reverse_frac** | **各 < 5%** | 待测 |
-| **楼梯 tile SR** | 单列上升 | 待测 |
-| **楼梯段 / 窄门段 `d_path` p90** | **< 0.4 m** | 待测 |
-| `invalid_raw_frac` | < 10%（#6 修复后） | 0.22 |
-
-⚠️ **成对指标**：窄门通过率与挡路绕行成功率必须**同升**，单升即失败（过度泛化 / 门控失效）。
-
-⚠️ **基线口径**：旧策略 SR 0.480 是**同口径重评值**，⛔ 不用旧日志 0.504 / 0.580。
+- **LR**：按 v1p5d 的先例（分布变了 → WARM_START 重启 cosine），1e-3 → 1e-4 在 2000 轮内走完；**`log_std` 不重置**——移动墙从 4000 轮的当前值（≈−0.35）继续向 −0.6 走，避免把已收敛的平地行为打回 bang-bang。
+- **分布**：`focus_goal_prob=0.2`、路径类别、奖励、驻留判定全部不动。爬楼样本现在同时具备：路径要求爬升（focus）+ 近点 query 指着台阶沿 + 沿路径进度奖励 + 20% 无路径压力——四个条件第一次同时成立。
+- **中途评测**：4500 / 5000 / 6000，各跑 400 局 90 s 协议 + `dir_z_max` 分档 + §9 注意力探针。
+- **对照臂（强烈建议）**：C = §10 原案（单 token、wp≈0.43 m、固定 log(1.5)、无 dropout、无头拆分），同样 resume 到 6000。它便宜且是"多 token+分工+dropout 是否比单点近 query 多买了东西"的唯一判据。若算力紧张，先跑 A（全案）与 C，B（A 去掉 dropout）仅在 A 平地回退 >5 点时补跑归因。
 
 ---
 
-## 10. 禁止事项
+## 6. 验收判据与探针
 
-⛔ 速度门当 P-1 主修法（摊薄后仍 0.58/步，见 §1.3）
-⛔ "进圈 6 s 未完成即判失败"（目标常在门洞旁，会把"到门口减速"教成"逃避门口"）
-⛔ 启用 `backward_movement_penalty`（#5 已让转身严格优于倒走；启用会封死死胡同脱困与窄处微调）
-⛔ 支付门 taper / 放宽 0.8 m / 改走廊半径（`d_path` 0.36 已达标，无实证支持）
-⛔ 加 per-step time cost 逼它动（`base_contact` 仍 0.369，会催生冒进）
-⛔ 加"楼梯专用奖励"（不泛化；正确做法是让路径在楼梯处几何正确且被判可行）
-⛔ 因为 SR 0.105 就回退路径层改动
-⛔ 单独上线 #5（会掉进旅馆）或单独上线 #1–4（冻结依旧）
-⛔ 现在动 `large_pitch` 阈值（先看 D7）
-⛔ 现在开地形课程（先修管线；若 D1 通过 + invalid <8% + 朝向项生效但 stairs SR 仍 ≈0，那时才重新纳入）
-⛔ `schedule="adaptive"`（MDPO 未实现，会静默冻结 LR）
-⛔ 一次性降 log_std clamp（界外梯度为零，参数钉死在新墙上）
-⛔ 同 step 二次调用 `get_all_path_metrics`（非幂等）
-⛔ `torch.roll` 做掩码膨胀（首尾串台）
-⛔ 新 cfg 字段只赋值不声明（`**kwargs` 静默丢弃）
+| 指标 | 基线 (model_4000) | 目标 (6000) | 探针 |
+|---|---|---|---|
+| stairs `dir_z≥0.35` SR | 0/13 | **>0.3** | 400 局分档 |
+| stairs 整体 SR | 0.327 | >0.6 | 同上 |
+| all SR / 平地 | 0.833 | ≥0.78（回退≤5点） | 同上 |
+| near 头方向敏感度 |ΔW| | 0.06（旧4头均值） | **≥0.15–0.25** | §9 方位扫描，对 near 头单独扫 wp 方位 |
+| near 头距离敏感度 | 行均值 2.25 固定 | wp 0.4→2.0 m 时行均值单调下移 | §9 距离扫描改扫 token 弧长 |
+| 冻结态注意力落点 | 行 2.36（中部） | near 头行 ≥3（近场） | §8.1 trace 重跑 |
+| 深度反事实缺口 | img_feat 替换 +0.95 | 缺口收窄（刹车不再单极主导） | `analyze_freeze_trace.py` |
+| 无路径鲁棒性 | — | mask 路径后 SR ≈ 无路径 SRU baseline | Haro §V-E 协议 |
+
+**早期止损线**：4500 轮时若 `dir_z≥0.35` 仍 0 成功且 near 头 |ΔW|<0.1，说明 query 侧压力不足以翻转深度表征，应停止本线、把预算转向成功爬升经验回放/地形课程那条主线——这与 §7 的判断一致：query 是弱变量（零样本 +0.2 vs 深度 +0.95），本方案修的是"退化"这个结构前提，不承诺单独解决"楼梯=危险"的映射。
 
 ---
 
-## 11. 文件索引
+## 7. 导出与部署契约、风险清单
 
-| 内容 | 路径（相对 `/home/yichangfeng/sru-path-aware`） |
-|---|---|
-| B2W 环境/奖励 | `sru-navigation-sim/isaaclab_nav_task/navigation/config/b2w/navigation_env_cfg.py` |
-| B2W agent cfg | `sru-navigation-sim/isaaclab_nav_task/navigation/config/b2w/agents/rsl_rl_cfg.py` |
-| 共享 path-aware 层 | `sru-navigation-sim/isaaclab_nav_task/navigation/config/path_aware.py` |
-| 奖励函数 | `sru-navigation-sim/isaaclab_nav_task/navigation/mdp/rewards.py` |
-| 终止函数 | `sru-navigation-sim/isaaclab_nav_task/navigation/mdp/terminations.py` |
-| 观测函数 | `sru-navigation-sim/isaaclab_nav_task/navigation/mdp/observations.py` |
-| goal command | `sru-navigation-sim/isaaclab_nav_task/navigation/mdp/navigation/goal_commands.py` |
-| 路径生成 / 支付算法 | `sru-navigation-sim/isaaclab_nav_task/navigation/mdp/navigation/path_generator.py` |
-| PRM | `sru-navigation-sim/isaaclab_nav_task/navigation/mdp/navigation/prm.py` |
-| 地形常量（楼梯几何） | `sru-navigation-sim/isaaclab_nav_task/terrains/terrain_constants.py` |
-| 网络 / 导出器 | `sru-navigation-learning/rsl_rl/modules/actor_critic_sru.py` |
-| MDPO | `sru-navigation-learning/rsl_rl/algorithms/mdpo.py` |
-| eval 脚本 | `sru-navigation-sim/scripts/eval_policy.py` |
-| v1 报告 | `docs/reports/b2w_pathfix_v1_final_report.md` |
-| v1 基线 | `docs/evals/phase0_baseline_60s_dwell.md` |
+- **导出器必须重写**：`_ActorCriticSRUExporterSingleCam` / ONNX 版目前硬编码单 attn 调用与 2697 切分。需复刻：2657 切分 → 双 HeadGroup → pool → 加性合并 → SRU → PathEncoder(20)。`near_fallback` 作为常量 buffer 导出；ONNX 的 h/c 显式 I/O 接口不变。部署侧观测契约 2697→2657，需与 `sru-robot-deployment` 同步改。
+- **风险 1：5 token 塌缩**。0.4–2.0 m 都落在图像下半区，softmax 后可能读出趋同。`near_pool` 的 concat 保序给了区分的容量；若探针显示 5 个读出相关 >0.95，退化为 3 token（0.4/1.0/2.0）做 ablation。
+- **风险 2：局部路径噪声尺度**。0.15 m 平移噪声在 0.4 m 点上仍是 37%；若训练初期 near 注意力抖动大，先降到 0.1 再回升。
+- **风险 3：raw-log 改动牵动 PathEncoder 输入分布**。局部 5 token 的第 4 维从归一化值变为 raw（数值范围反而更接近全局点的低端），`input_linear` 拷贝后这 5 个位置的激活会偏移——这是除 query 内容外唯一的初始化分布漂移，量级小，2000 轮足够吸收。
+- **风险 4：dropout 与 DML 的交互**。两 actor 共享 mask 已处理；但 p=0.2 下无路径 episode 的 advantage 方差更大，若 `Loss/explained_variance` 在 resume 后长期 <0.3，把 p 降到 0.1。
 
----
-
-## 12. 执行顺序
-
-```
-P0 诊断（D1–D8）
-   ├─ D1 失败（执行器）→ 上报，走 §7 备选，P1 仍执行
-   ├─ D4 四档平坦 → 上报，§2 诊断需重审
-   └─ 正常 → 继续
-        ↓
-P1 补丁（#1–13，一笔 commit）
-        ↓
-单测 U1–U9 全绿
-        ↓
-冒烟 32 envs / 10 iter
-        ↓
-从头 4000 iter
-        ↓
-1000 iter 早期闸门 → 4000 iter 最终验收
-        ↓
-P2（注入放宽 / 死代码清理）
-```
-
-**核心提醒**：这三个问题是同一个规格错误模式的三个面——**移除坏激励时没有补上缺失激励**。P-1 补的是"目标附近零正收入"，P-2/P-3 补的是"朝向势函数"，P-3 额外补的是"楼梯段可行性判定正确"。三者缺一，策略就会用你没预期的方式填补真空。
+一句话总结：**用"加性头组拆分 + 5 近点 token + mean 初始化的 pool"把改动做成函数保持的权重手术，用 episode 级路径 dropout（near query 退化为前向虚拟点而非纯本体）补上定位压力，SRU 与头部完全不动，2000 轮续训只学一件事——让 near 头重新学会"指着哪就看哪"。** 验收以 `dir_z≥0.35` 分档和 near 头 |ΔW| 为准，4500 轮设止损线。

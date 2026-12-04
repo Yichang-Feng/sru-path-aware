@@ -56,13 +56,21 @@ def main():
 
     for idx, tile in enumerate(heights):
         h = tile.cpu().numpy().astype(np.int32)
-        raised = (h >= 150) & (h < 250)
-        platform_cells = (h >= 195) & (h <= 205)
-        tread_cells = (h >= 20) & (h <= 170)
-        if platform_cells.mean() < 0.005 and tread_cells.mean() < 0.005:
-            continue
         v = valid[idx].cpu().numpy().astype(bool) if valid is not None else None
         p = platform[idx].cpu().numpy().astype(bool) if platform is not None else None
+        # v1.6 long stairs: platforms rise 1.5-2.5 m (300-500 height units), so the old fixed
+        # 195-205 / 150-250 bands no longer describe them. Use the generator's own platform mask
+        # and treat every non-ground, non-platform cell of the structure as a tread.
+        if p is not None and p.any():
+            platform_cells = p
+            raised = (h > 10)
+            tread_cells = raised & ~platform_cells
+        else:
+            raised = (h >= 150) & (h < 250)
+            platform_cells = (h >= 195) & (h <= 205)
+            tread_cells = (h >= 20) & (h <= 170)
+        if platform_cells.mean() < 0.005 and tread_cells.mean() < 0.005:
+            continue
         print(f"\ntile {idx}: max_h={h.max()} raised_frac={raised.mean():.2f} "
               f"valid_frac={(v.mean() if v is not None else float('nan')):.2f}", flush=True)
         if v is not None:
@@ -82,12 +90,12 @@ def main():
                 print(f"  clearance on raised cells: p50={np.median(c[raised]):.2f} "
                       f"p90={np.percentile(c[raised], 90):.2f}", flush=True)
                 if platform_cells.any():
-                    print(f"  PLATFORM(195-205) free: {free[platform_cells].mean():.3f} "
+                    print(f"  platform-mask cells free: {free[platform_cells].mean():.3f} "
                           f"clearance p50={np.median(c[platform_cells]):.2f}", flush=True)
                 if tread_cells.any():
-                    print(f"  TREADS(20-170)    free: {free[tread_cells].mean():.3f} "
+                    print(f"  tread cells free: {free[tread_cells].mean():.3f} "
                           f"clearance p50={np.median(c[tread_cells]):.2f}", flush=True)
-                print(f"  raised(150-250) free: {free[raised].mean():.3f}", flush=True)
+                print(f"  raised cells free: {free[raised].mean():.3f}", flush=True)
     env.close()
 
 

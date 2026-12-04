@@ -101,6 +101,22 @@ REALSENSE_D435_CAMERA_CONFIG = CameraConfig(
 )
 """Configuration for Intel RealSense D435 / D435i camera."""
 
+REALSENSE_D435_DEPLOY_CAMERA_CONFIG = CameraConfig(
+    focal_length=35.0,
+    baseline=0.05,
+    min_depth=0.15,
+    max_depth=10.0,
+    resolution=(64, 40),
+    depth_encoder_path=_get_encoder_path("vae_pretrain_new.pth"),
+)
+"""RealSense D435 parameters matching the Go2W deployment in ``~/sru-local``.
+
+The deployment launch enables the depth stream with ``min_depth=0.15`` and ``max_depth=10.0``
+(``sru_local.launch.py``) and the controller resizes 640x480 to 64x40 before the VAE. The earlier
+``REALSENSE_D435_CAMERA_CONFIG`` clamps at 4 m, which is shorter than the real sensor's configured
+range; keep it for older tasks and use this one for the v1.6 Go2W run.
+"""
+
 # Robot-to-camera mapping
 ROBOT_CAMERA_CONFIGS = {
     "b2w": ZEDX_CAMERA_CONFIG,
@@ -109,6 +125,8 @@ ROBOT_CAMERA_CONFIGS = {
     "go2w": ZEDX_CAMERA_CONFIG,
     "go2w_d435": REALSENSE_D435_CAMERA_CONFIG,
     "realsense_d435": REALSENSE_D435_CAMERA_CONFIG,
+    "go2w_d435_deploy": REALSENSE_D435_DEPLOY_CAMERA_CONFIG,
+    "realsense_d435_deploy": REALSENSE_D435_DEPLOY_CAMERA_CONFIG,
 }
 """Dictionary mapping robot names to their camera configurations."""
 
