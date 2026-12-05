@@ -488,36 +488,21 @@ def test_v13_dwell_potential_pays_partial_credit_and_never_repays():
     assert float(goal_dwell_progress(env)) * 0.2 == pytest.approx(3.125)
 
 
-def test_v18_dwell_credit_keeps_its_marginal_price_across_the_bar():
-    """v1.8 rev 3 - `shape_steps` fixes the price of the early dwell steps against a longer bar.
-
-    Without it the credit is `bonus / required_steps`, so raising the bar from 3 to 8 cut what the
-    policy earned for the *first* dwell steps from 8.33 to 3.125 and both raises collapsed training.
-    """
+def test_v18_dwell_credit_price_follows_the_bar():
+    """v1.8 rev 4 - the dwell price is `bonus / required_steps`, so a lower bar pays more per step."""
     from isaaclab_nav_task.navigation.mdp.rewards import goal_dwell_progress
 
-    goal = FakeGoalCommand(required_steps=8)
-    set_distance(goal, 0.4)
-    env = dwell_env(0.4, goal)
-    env.episode_length_buf = torch.tensor([10], dtype=torch.long)  # mid-episode, not the anchor step
-
-    paid = []
-    for k in range(8):
-        goal.steps_at_goal = torch.tensor([float(k + 1)])
-        paid.append(float(goal_dwell_progress(env, shape_steps=3)) * 0.2)
-
-    assert paid[:3] == pytest.approx([25.0 / 3] * 3, rel=1e-6), paid
-    assert paid[3:] == pytest.approx([25.0 / 8] * 5, rel=1e-6), paid
-    assert sum(paid) == pytest.approx(25.0 + 5 * 25.0 / 8), "bounded at 40.625, not unbounded"
-
-    # Unset keeps the v1.3 price exactly (3-step bar: 8.33/step; 8-step bar: 3.125/step).
-    for bar, expected in ((8, 25.0 / 8), (3, 25.0 / 3)):
+    for bar in (3, 4, 5, 8):
         g = FakeGoalCommand(required_steps=bar)
         set_distance(g, 0.4)
         e = dwell_env(0.4, g)
-        e.episode_length_buf = torch.tensor([10], dtype=torch.long)
-        g.steps_at_goal = torch.tensor([1.0])
-        assert float(goal_dwell_progress(e)) * 0.2 == pytest.approx(expected), bar
+        e.episode_length_buf = torch.tensor([10], dtype=torch.long)  # mid-episode, not the anchor step
+        paid = []
+        for k in range(bar):
+            g.steps_at_goal = torch.tensor([float(k + 1)])
+            paid.append(float(goal_dwell_progress(e)) * 0.2)
+        assert paid == pytest.approx([25.0 / bar] * bar), (bar, paid)
+        assert sum(paid) == pytest.approx(25.0), "the episode total is the configured 25 at every bar"
 
 
 # ---------------------------------------------------------------------------
@@ -1775,15 +1760,14 @@ def test_v18_dwell_curriculum_raises_the_bar_only_after_the_policy_meets_it():
     assert term.required_steps_at_goal == 8
 
 
-def test_v18_dwell_curriculum_is_off_in_training_and_eval():
-    """Training runs at the deployment bar (8 steps); the curriculum is kept but unregistered.
+def test_v18_dwell_bar_is_staged_by_hand_and_never_leaks_into_eval(monkeypatch):
+    """v1.8 rev 4 - `GO2W_DWELL_STEPS` sets the training bar by hand; Play always judges 8 steps.
 
-    Rev 1 of v1.8 raised the bar 3 -> 5 at iteration 1100 of the resumed run. `goal_dwell_progress`
-    pays `bonus / required_steps_at_goal` per new dwell step, so the promotion cut the dwell income
-    by 40 %; successes fell 0.43 -> 0.27 within 24 iterations and to 0.07 by 1336, and the run was
-    still in the give-up equilibrium 800 iterations later (time_out 0.48, base_contact 0.39, mean
-    reward -44). `model_1000`, trained under the 3-step bar, scores SR 0.755 at the real 8-step bar,
-    so the bar was never the obstacle. Training now matches the evaluation criterion exactly.
+    Automatic promotion was measured to be a price cut, not a difficulty step: `goal_dwell_progress`
+    pays `bonus / required_steps_at_goal` per new dwell step, so 3 -> 5 takes 8.33 -> 5.0 and the
+    run collapsed (success 0.43 -> 0.07 within ~200 iterations). The promotion signal cannot be read
+    under exploration noise either - at sigma ~0.6 an 8-step dwell completes in ~0.002 of sampled
+    episodes, so the EMA stays low however good the mean policy is (deterministic: SR 0.530).
     """
     from isaaclab_nav_task.navigation.config.go2w.navigation_env_cfg import (
         Go2WNavigationEnvCfg_PathAwareV1p6,
@@ -1791,27 +1775,40 @@ def test_v18_dwell_curriculum_is_off_in_training_and_eval():
     )
     from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import GOAL_DWELL_TIME_S
 
+    monkeypatch.delenv("GO2W_DWELL_STEPS", raising=False)
     train = Go2WNavigationEnvCfg_PathAwareV1p6()
-    play = Go2WNavigationEnvCfg_PathAwareV1p6_PLAY()
-
-    assert train.curriculum.dwell_steps_curriculum is None, (
-        "the curriculum is disabled: promoting the bar was measured to collapse the run, and the "
-        "final bar is reachable (SR 0.755) without it"
+    assert train.commands.robot_goal.required_steps_at_goal is None, (
+        "unset means the spec bar, derived from GOAL_DWELL_TIME_S"
     )
-    assert play.curriculum.dwell_steps_curriculum is None, (
-        "evaluation judges the FINAL bar; enabling the curriculum there would score half-trained "
-        "stages against a lowered criterion"
-    )
-    # The bar both tasks fall back to when no curriculum runs.
     assert int(round(GOAL_DWELL_TIME_S / (train.decimation * train.sim.dt))) == 8, (
         "the default dwell bar must stay the spec's 8 steps (1.5 s at 0.2 s/step)"
     )
-    # rev 3: the dwell potential keeps the per-step price the policy learned at a 3-step bar.
-    assert train.rewards.goal_dwell_progress.params["shape_steps"] == 3, (
-        "without shape_steps the credit for the first dwell steps falls to bonus/8, which is what "
-        "collapsed both the 5-step and the 8-step runs"
+    assert train.curriculum.dwell_steps_curriculum is None, "no automatic promotion"
+
+    monkeypatch.setenv("GO2W_DWELL_STEPS", "4")
+    staged = Go2WNavigationEnvCfg_PathAwareV1p6()
+    assert staged.commands.robot_goal.required_steps_at_goal == 4, (
+        "GO2W_DWELL_STEPS stages the training bar by hand"
     )
-    assert train.rewards.goal_dwell_progress.params["bonus"] == pytest.approx(25.0)
+
+    play = Go2WNavigationEnvCfg_PathAwareV1p6_PLAY()
+    assert play.commands.robot_goal.required_steps_at_goal is None, (
+        "a staged training bar must never leak into evaluation, even with the variable still exported"
+    )
+    assert play.curriculum.dwell_steps_curriculum is None
+
+    # The dwell price is back to `bonus / required_steps`; the piecewise variant was reverted.
+    assert "shape_steps" not in staged.rewards.goal_dwell_progress.params
+    assert staged.rewards.goal_dwell_progress.params["bonus"] == pytest.approx(25.0)
+
+    # ...and the command term actually reads the override when it builds its counters.
+    import inspect
+    from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import RobotNavigationGoalCommand
+
+    src = inspect.getsource(RobotNavigationGoalCommand._init_tracking_buffers)
+    assert 'getattr(self.cfg, "required_steps_at_goal", None)' in src, (
+        "the bar override must reach `required_steps_at_goal` at env construction"
+    )
 
 
 

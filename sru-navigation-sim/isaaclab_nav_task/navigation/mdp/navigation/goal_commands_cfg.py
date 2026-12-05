@@ -75,9 +75,20 @@ class RobotNavigationGoalCommandCfg(CommandTermCfg):
     door_cross_lateral_m: tuple[float, float] = (3.0, 6.0)
     """Distance off the door axis for the turn scenarios' offset endpoint (metres)."""
 
+    required_steps_at_goal: int | None = None
+    """Manual dwell bar override, in consecutive stopped steps (v1.8 rev 4).
+
+    ``None`` derives the bar from the spec (``GOAL_DWELL_TIME_S / step_dt`` = 8 steps = 1.5 s), which
+    is what every Play/evaluation task and B2W use. The Go2W v1.8 training task reads
+    ``GO2W_DWELL_STEPS`` and assigns it here, so the bar is raised by hand between runs instead of
+    being promoted automatically: an automatic promotion cuts `goal_dwell_progress`'s per-step price
+    by `1 - old/new` (40 % for 3 -> 5, 62.5 % for 3 -> 8) and was measured to collapse training
+    within ~25 iterations. Advancing by hand means each stage can be judged by a deterministic
+    evaluation before the price drops again.
+    """
+
     standstill_window_s: float = 2.0
     """Window over which net motion is measured for the standstill state (v1.5-F3c).
-
     A freeze is a property of the *mean* policy, not of a single sampled step: at the exploration
     noise the warm start runs with, the robot never holds still for a decision step. Net displacement
     over a window is the same quantity the evaluation measures (`freeze_frac`), integrated so that

@@ -490,6 +490,11 @@ class RobotNavigationGoalCommand(CommandTerm):
         self.steps_at_goal = torch.zeros(self.num_envs, device=self.device)
         self.time_at_goal = torch.zeros(self.num_envs, device=self.device)
         self.required_steps_at_goal = int(round(GOAL_DWELL_TIME_S / self.env.step_dt))
+        # v1.8 rev 4: manual bar override (`GO2W_DWELL_STEPS` -> cfg.required_steps_at_goal). The
+        # dwell bar is raised by hand between training runs, so each stage can be judged by a
+        # deterministic evaluation before the next one cuts `goal_dwell_progress`'s per-step price.
+        if getattr(self.cfg, "required_steps_at_goal", None) is not None:
+            self.required_steps_at_goal = max(int(self.cfg.required_steps_at_goal), 1)
         # v1.8 dwell curriculum state (`mdp/curriculums.py:dwell_steps_curriculum`). `None` means the
         # curriculum is off and `required_steps_at_goal` keeps its fixed value above - which is what
         # every Play/eval task and the B2W task need. Only the Go2W v1.8 training config registers the

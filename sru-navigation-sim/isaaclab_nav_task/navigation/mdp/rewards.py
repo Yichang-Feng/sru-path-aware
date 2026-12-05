@@ -132,7 +132,6 @@ def goal_dwell_progress(
     env: ManagerBasedRLEnv,
     command_name: str = "robot_goal",
     bonus: float = 25.0,
-    shape_steps: int | None = None,
 ) -> torch.Tensor:
     """Partial credit for the goal dwell, paid as a potential instead of an all-or-nothing pulse.
 
@@ -143,29 +142,23 @@ def goal_dwell_progress(
     p50) says the policy never learned to brake at all - widening the dwell tolerance would only
     move `p` a little, not turn a bet into a climb.
 
-    This term pays for every *new* dwell step, tracked with a per-episode high-water mark, which
-    gives it three properties the pulse does not have:
+    This term pays `bonus / required_steps` for every *new* dwell step, tracked with a per-episode
+    high-water mark, which gives it three properties the pulse does not have:
 
-    * the episode total is bounded (`bonus` when `shape_steps` is None, see below) however long the
-      robot mills around;
+    * the episode total is bounded by `bonus` however long the robot mills around;
     * leaving the radius resets `steps_at_goal` but not the high-water mark, so re-entering cannot
       pay twice - it is a potential, not an occupancy reward;
-    * every step of braking toward the dwell is worth a fixed slice of `bonus`, which is the dense
+    * every step of braking toward the dwell is worth the same slice of `bonus`, which is the dense
       terminal gradient the pulse never gave.
 
     Because it is a potential (`F(s) = k * highwater(s)`) it reshapes without changing the optimal
     policy. The reward manager multiplies every term by `dt`; the divide below cancels that so the
     configured `bonus` is the actual episode total.
 
-    `shape_steps` (v1.8 rev 3) makes the price piecewise: the first `shape_steps` dwell steps are
-    worth `bonus / shape_steps` each and the rest `bonus / required_steps`. Without it the price is
-    `bonus / required_steps` throughout, so the marginal credit for the *first* dwell steps shrinks
-    as the bar grows. That is what made the 8-step bar unlearnable under exploration noise: the
-    policy that reached the goal and stopped earned 8.33/step at a 3-step bar, 5.0/step at 5 and
-    3.125/step at 8, and both raises collapsed the run (v1.8 rev 1: success 0.43 -> 0.07; rev 2 at
-    the 8-step bar from `model_1000`: 0.005 within 15 iterations). With `shape_steps=3` the credit
-    the policy already learned to collect is preserved while the bar stays at 8:
-    3 steps pay 25, a full 8-step dwell pays 40.625.
+    The per-step price therefore follows the bar: 8.33 at a 3-step bar, 5.0 at 5, 3.125 at 8. That
+    is deliberate - it is why the dwell bar is raised by hand (`GO2W_DWELL_STEPS`) and judged at each
+    stage instead of being promoted automatically: v1.8 measured that an automatic 3 -> 5 promotion
+    cuts the credit the policy already earns by 40 % and collapses the run within ~25 iterations.
     """
     goal_cmd: RobotNavigationGoalCommand = env.command_manager.get_term(command_name)
     steps = goal_cmd.steps_at_goal
@@ -178,14 +171,8 @@ def goal_dwell_progress(
     new_highwater = torch.maximum(highwater, steps)
     delta = new_highwater - highwater
     env._goal_dwell_highwater = new_highwater
-    full = max(int(goal_cmd.required_steps_at_goal), 1)
-    knee = min(max(int(shape_steps), 1), full) if shape_steps else full
-    if knee >= full:
-        per_step = bonus / full
-        return delta * per_step / env.step_dt
-    early = torch.clamp(new_highwater.clamp(max=knee) - highwater.clamp(max=knee), min=0)
-    late = delta - early
-    return (early * (bonus / knee) + late * (bonus / full)) / env.step_dt
+    per_step = bonus / max(int(goal_cmd.required_steps_at_goal), 1)
+    return delta * per_step / env.step_dt
 
 
 def path_deviation_penalty(

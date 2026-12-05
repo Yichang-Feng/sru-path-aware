@@ -623,28 +623,21 @@ pay  = delta / dt                         （再乘 dt 抵消）
 
 ```
 每步:  highwater = max(highwater, steps_at_goal)      （每回合从 0 开始）
-       pay = (highwater_new − highwater_old) · price
-price = 25/8                                  （默认，B2W 与 legacy）
-price = 25/3（前 3 步）/ 25/8（第 4 步起）      （Go2W path-aware v1.8 rev 3，`shape_steps=3`）
+       pay = (highwater_new − highwater_old) · 25 / required_steps_at_goal
 ```
 
-- 8 步 = 1.5 s。默认价每步 3.125、总额 25；**Go2W path-aware 从 v1.8 rev 3 起是分段价**：前 3 步
-  每步 8.33、之后每步 3.125，3 步停住拿满 25，完整 8 步拿 40.625；
+- `required_steps_at_goal` 就是当前门槛：3 步门槛每步 8.33、5 步 5.0、8 步 3.125，**每档总额都封顶 25**；
 - **一步只有在"0.8 m 半径内 且 速度 < 0.25 m/s"时才计数**（v1.4）。只判距离时，圈内移动和圈内
   停住挣得一样多，v1p3 因此学会了以 1.2–1.7 m/s 摆过目标（见 §12 的 v1p3 诊断）；
 - 离开后 `steps_at_goal` 归零，但**水位不降**，所以再进来不会重复领；
 - 于是"尝试完成"的期望值 = `p·25 + (1−p)·(部分信用 − 50)`，**恒优于放弃**（放弃 = −50）。
 
-**为什么分段价（v1.8 rev 3）**：`price = 25/required_steps` 意味着**门槛一升，策略已经学会的那个行为的
-边际收入就降**。实测：3 步门槛下 8.33/步、策略学得会（训练侧完成率 0.43–0.48）；门槛升到 5 步变
-5.0/步，24 步内完成率掉到 0.27、最终 0.07；直接上 8 步变 3.125/步，续训 15 步内掉到 0.005。两次塌陷
-都是"学费涨价"，不是"天花板变低"——同一份权重在**训练配置下确定性推理**、8 步门槛的 SR 是
-**0.530**（`docs/evals/go2w_v1p8_1000_traincfg_bar8.md`）。分段价把前 3 步的价格钉在策略学得会的
-水平，同时给第 4–8 步保留梯度，总额封顶 40.625（仍是势函数，非占用奖励）。
-
-> 训练侧 `Metrics/robot_goal/success_rate` 在 8 步门槛下只有 0.001，而那 0.530 是确定性推理：差距来自
-> **探索噪声**（`mean_noise_std ≈ 0.62`，经低通滤波后仍让圈内速度在 0.25 m/s 上下抖）。也就是说
-> 训练时它几乎"成功不了"，能学的东西只有稠密信用——这正是分段价要保住的东西。
+**价格随门槛走，所以门槛必须手升（v1.8 rev 4）**：门槛从 3 升到 5，策略已经学会的那个行为的边际
+收入就从 8.33 掉到 5.0（−40 %）；升到 8 掉到 3.125（−62.5 %）。实测两次都是断崖而不是台阶：自动升档
+（rev 1）在 1100 轮把成功率从 0.43 打到 0.07；直接上 8 步（rev 2）15 轮内打到 0.005。而"该不该升档"
+这个判断在探索噪声下也读不出来（σ≈0.6 时 8 步驻留只有约 0.2 % 的采样能完成，见 §10.2）。所以
+**档位由人决定**：`GO2W_DWELL_STEPS=3/4/5/...` 设定训练门槛，每档跑完用确定性评测判一次，再决定是否
+升下一档；一次升 1 步（每步约 −20~25 %）比 3→5（−40 %）平缓得多。评测/Play 永远按 8 步打分。
 
 ### 9.5 终端经济学（设计意图）
 
@@ -664,7 +657,7 @@ price = 25/3（前 3 步）/ 25/8（第 4 步起）      （Go2W path-aware v1.8
 progress_along_path   +30      （25 m × 1.2）
 progress（直连）       +2.5
 heading_progress      +3        （180° 起步满额 π）
-goal_dwell_progress   +25      （Go2W path-aware v1.8 rev 3: +40.6，8 步全部走完）
+goal_dwell_progress   +25
 path_deviation        ~0        （1.5 m 内不罚）
 velocity_at_goal      -(慢速入圈)
 action_rate/lateral   ~-2
@@ -697,32 +690,30 @@ action_rate/lateral   ~-2
 `config/path_aware.py` 统一写入；legacy Go2W 任务才用默认 `speed_threshold=0.0` 关掉速度门）。超时那一步即使人在圈内**也不算成功**
 （`strict_success=True`），只记在 `metrics/in_goal_at_timeout`。
 
-**v1.8 训练期驻留课程：已关闭（rev 2/3，2026-12-05 实测）**。课程本身（`mdp/curriculums.py:dwell_steps_curriculum`，
-3 → 5 → 8 分档、按"当前门槛下最近约 2000 局触到门槛的比例 ≥ 0.50"升档）保留并有单测，但
-`Go2WNavigationEnvCfg_PathAwareV1p6` 不再注册它（`curriculum.dwell_steps_curriculum = None`），
-训练从第 1 步就用部署判据 **8 步**。`_PLAY` 依旧显式关掉，评测永远按 8 步打分
-（`eval_policy.py --goal_dwell_steps`）。
+**v1.8 训练期驻留门槛：手动分档（rev 4，2026-12-05）**。训练门槛由环境变量 `GO2W_DWELL_STEPS`
+给出（3 / 4 / 5 / …；不设 = 部署判据 8 步），写进 `commands.robot_goal.required_steps_at_goal`，
+`RobotNavigationGoalCommand._init_tracking_buffers` 读它；**Play / 评测永远按 8 步打分**，并且显式把这个
+字段置回 `None`，防止训练用的环境变量泄漏进评测。自动课程（`mdp/curriculums.py:dwell_steps_curriculum`，
+3 → 5 → 8、按 EMA 升档）保留代码与单测但**不注册**。
 
-关闭的三条依据：
+为什么改成手动：
 
-1. **门槛从来不是天花板**。用 3 步门槛训出来的 `model_1000`，8 步判据下 Play 评测 SR = **0.755**
-   （200 局，`docs/evals/go2w_v1p8_1000_dwell8_90s.md`），**训练配置**（噪声/推力全开）下确定性推理
-   SR = **0.530**（100 局，`docs/evals/go2w_v1p8_1000_traincfg_bar8.md`）。
-2. **升档是断崖，不是台阶**。`goal_dwell_progress` 每步付 `bonus / required_steps_at_goal`，3 → 5 直接把
-   驻留收入砍掉 40 %。实测第 1100 轮升档：`goal_dwell_progress` 0.16 → 0.08，成功率 24 步内从 0.43 掉到
-   0.27、到第 1336 轮 0.07，800 轮后仍停在"放弃"均衡（`time_out` 0.48、`base_contact` 0.39、
-   `mean_reward` −44）。
-3. **同一断崖在固定 8 步下再现**。直接按 8 步续训（rev 2），price 变成 3.125/步，训练侧成功率 15 步内
-   掉到 **0.005**、`time_out` 0.59、`mean_reward` −50。而同一 checkpoint 确定性推理是 0.530——差别是
-   **探索噪声**（`mean_noise_std ≈ 0.62`，滤波后圈内速度仍在 0.25 m/s 上下抖）：训练时它几乎成功不了，
-   唯一能学的就是稠密信用。rev 3 因此改的是**价**而不是门槛（§9.4 的 `shape_steps=3`）。
+1. **升档是价格断崖，不是难度台阶**。`goal_dwell_progress` 每步付 `bonus / required_steps_at_goal`：
+   3 → 5 是 8.33 → 5.0（−40 %），3 → 8 是 8.33 → 3.125（−62.5 %）。实测自动升档（rev 1）第 1100 轮：
+   `goal_dwell_progress` 0.16 → 0.08，成功率 24 步内 0.43 → 0.27、1336 轮 0.07，800 轮后仍在"放弃"
+   均衡；直接按 8 步续训（rev 2）15 步内掉到 **0.005**。升档时机由人决定，才能在一档站住之后再付这个价。
+2. **升档判据本身在噪声下读不出来**。σ≈0.6 时，"圈内速度 < 0.25 m/s"的单步存活概率约 0.46，连续 8 步
+   只有约 **0.2 %** 的采样能完成——不管平均策略多好，训练侧 `success_rate` 和 EMA 都趴在低位（同一份
+   权重确定性推理：训练配置 8 步 SR **0.530**、Play **0.755**）。所以"这一档学没学会"只能靠确定性评测判。
+3. 一档一档升（每步约 −20~25 %）比 3→5（−40 %）平缓得多，每一档都有机会被单独判定。
 
-若日后重新启用课程，至少要做到：stages 逐级 3→4→…→8、升档判据不只看达标比例、并加降档回退。
+判读流程：跑一档 → 停训 → `eval_policy.py` 在 Play 和训练配置下各评一次（固定 8 步判据）→ 满意才把
+`GO2W_DWELL_STEPS` 加 1 续训。
 
 > 历史背景（保留）：DreamWaQ 低层在低速段有**死区**（开环实测：指令 0.4 m/s 只走 0.014 m/s），
 > "到点后几乎不动"在动作空间里占很宽的一片，随机策略早期就能碰巧凑满 8 步并被强化；rl_sar 低层近似
 > 线性（0.4 → 0.33），把这个"白拿"的窗口关掉了，于是同等权重下 `goal_dwell_progress` 从第 25 轮起低
-> 2–3 倍。这个"发现变难"是真的，但解法不是降门槛。
+> 2–3 倍。
 
 ### 10.3 训练日志里的 success_rate 不能直接用
 
@@ -876,3 +867,4 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **v1.8-curriculum-fix** | （本次） | 修驻留课程的两个缺陷（第 1000 轮判读触发）。① **步长差一**：`at_goal_navigation` 在 `command_manager.compute` 之前执行、`_reset_idx` 夹在中间，所以回合重置时 `Metrics/robot_goal/dwell_run_max` 比实时的 `steps_at_goal` 慢一步——凑满门槛那一步没被记录，`dwell_run_frac_ema` 的上限被压到 `(bar-1)/bar`。实测第 1000 轮 EMA 只有 0.37 而 `early_termination` 已报 48 %，等效于要求 90 % 达标，第 1 档永远升不上去。改为在 `reset()` 里先取 `max(metric, steps_at_goal)` 再 `_resample`（后者会清零）。② `promote_frac` **0.60 → 0.50**（修正后 EMA 才等于达标比例）；③ 启动时那次全量 `env.reset()` 不再计入 `min_episodes`（`episode_length_buf > 0` 才计）。单测 71 条通过 |
 | **v1.8-curriculum-off** | （本次） | **驻留课程关闭**（`Go2WNavigationEnvCfg_PathAwareV1p6` 不再注册 `dwell_steps_curriculum`，训练直接从部署判据 8 步起步；term 代码与单测保留）。依据：① `model_1000` 在 8 步判据下 SR **0.755**（200 局，`docs/evals/go2w_v1p8_1000_dwell8_90s.md`），训练侧 0.47 是口径差（stairs 占比 0.25 vs 评测 13.5 %、训练开噪声与外推力）；② 第 1100 轮 3 → 5 升档把 `goal_dwell_progress` 收入砍 40 %，成功率 24 步内 0.43 → 0.27、1336 轮 0.07，800 轮后仍在"放弃"均衡（time_out 0.48 / base_contact 0.39 / mean_reward −44），继续训练无望。训练与评测自此同一口径。单测 71 条通过 |
 | **v1.8-dwell-price** | （本次） | **驻留势函数分段定价**（`goal_dwell_progress(shape_steps=3)`，Go2W path-aware 启用）：前 3 步每步 25/3，第 4 步起每步 25/8，3 步停住拿满 25、完整 8 步拿 40.625（默认 `shape_steps=None` 时价仍是 `bonus/required_steps`，B2W/legacy 不变）。依据：关闭课程后直接按 8 步续训（rev 2），price 3.125/步，训练侧成功率 15 步内 0.48 → **0.005**、`time_out` 0.59、`mean_reward` −50；而同一 checkpoint 在**训练配置**下确定性推理、8 步判据 SR = **0.530**（100 局，`docs/evals/go2w_v1p8_1000_traincfg_bar8.md`）。结论：8 步不是天花板，训练期塌陷来自探索噪声（`mean_noise_std ≈ 0.62`）让 1.5 s 驻留几乎不可能成功——此时唯一可学的信号就是稠密信用，而升门槛恰好把它砍了 62.5 %。单测 72 条通过 |
+| **v1.8-dwell-manual** | （本次） | **驻留奖励改回原样 + 门槛改为手动分档**（撤销 rev 3 的 `shape_steps` 分段定价：`goal_dwell_progress` 恢复为每步 `bonus / required_steps_at_goal`、每档总额 25）。新增 `RobotNavigationGoalCommandCfg.required_steps_at_goal`（`None` = 按 `GOAL_DWELL_TIME_S` 推出 8 步），训练任务从环境变量 `GO2W_DWELL_STEPS` 取值，`_PLAY` 显式置回 `None` 防泄漏。理由：自动课程（rev 1）在 1100 轮升 3 → 5 时把驻留收入砍 40 %、成功率 0.43 → 0.07；且升档判据在探索噪声下读不出来（σ≈0.6 时 8 步驻留采样完成率约 0.2 %，而确定性推理 SR 0.530 / Play 0.755）。改为一档一跑、每档用确定性评测判定后再升 1 步（每次约 −20~25 %）。单测 72 条通过 |

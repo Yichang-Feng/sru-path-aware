@@ -621,16 +621,25 @@ class Go2WNavigationEnvCfg_PathAwareV1p6(Go2WNavigationEnvCfg_Paper):
         gen.sub_terrains["pits"].proportion = 0.15
         self.scene.terrain.terrain_generator = gen
 
-        # v1.8 rev 3: keep the dwell potential's *marginal* price at the level the policy learned
-        # it at. `goal_dwell_progress` pays `bonus / required_steps_at_goal` per new dwell step, so
-        # raising the bar 3 -> 5 -> 8 quietly cut the credit for the first three steps from 8.33 to
-        # 5.0 to 3.125, and both raises collapsed the run (success 0.43 -> 0.07; and 0.005 within 15
-        # iterations when starting straight at 8). With `shape_steps=3` the first three steps are
-        # worth 25/3 each and the rest 25/8, so a 3-step stop still pays 25 and a full 8-step dwell
-        # pays 40.625. Measured: the same checkpoint scores SR 0.530 at the 8-step bar under the
-        # training config (deterministic), so 8 steps is reachable - what was missing was a usable
-        # credit signal while exploring.
-        self.rewards.goal_dwell_progress.params["shape_steps"] = 3
+        # v1.8 rev 4: the dwell bar is raised **by hand**. `GO2W_DWELL_STEPS=3` (or 4, 5, ...) sets
+        # the training bar; unset keeps the deployment bar (8 steps = 1.5 s). Two measurements put
+        # the decision back in our hands:
+        #
+        #  * automatic promotion is a price cut. `goal_dwell_progress` pays `bonus / required_steps`
+        #    per new dwell step, so 3 -> 5 takes 8.33 -> 5.0 and 3 -> 8 takes 8.33 -> 3.125. At the
+        #    1100th iteration of the resumed run that cut the income by 40 % and success fell 0.43 ->
+        #    0.07 within ~200 iterations; starting straight at 8 took it to 0.005 in 15.
+        #  * the promotion signal itself cannot be read under exploration noise. At sigma ~0.6 a
+        #    stopped robot has a per-step survival probability around 0.46 against the 0.25 m/s
+        #    gate, so an 8-step dwell completes in ~0.002 of sampled episodes - the EMA stays low no
+        #    matter how good the mean policy is (deterministic inference: 0.530 at the 8-step bar).
+        #
+        # So: run a stage, judge it with a deterministic evaluation (`eval_policy.py`, Play and the
+        # training config), and only then raise the bar. 3 -> 4 -> ... -> 8 in single steps, because
+        # each step is a 20-25 % price cut rather than 40 %.
+        _dwell_steps = os.environ.get("GO2W_DWELL_STEPS", "").strip()
+        if _dwell_steps:
+            self.commands.robot_goal.required_steps_at_goal = int(_dwell_steps)
 
         # v1.8 rev 2: the dwell curriculum stays OFF. It was added because the rl_sar low-level
         # tracks a low speed command linearly (0.4 m/s -> 0.33 m/s) instead of DreamWaQ's deadband
@@ -676,8 +685,10 @@ class Go2WNavigationEnvCfg_PathAwareV1p6_PLAY(Go2WNavigationEnvCfg_PathAwareV1p6
         self.commands.robot_goal.debug_vis = True
         self.episode_length_s = 60.0
         # Playback and evaluation always judge the FINAL dwell bar (8 steps). Training runs it too
-        # since v1.8 rev 2, but the assignment stays explicit: a future curriculum must not be able
-        # to lower the criterion every reported number is measured against.
+        # unless `GO2W_DWELL_STEPS` staged it lower, so the assignment stays explicit: a staged
+        # training run must never be able to lower the criterion every reported number is measured
+        # against, and a shell that still exports the variable must not leak into an evaluation.
+        self.commands.robot_goal.required_steps_at_goal = None
         self.curriculum.dwell_steps_curriculum = None
 
 
