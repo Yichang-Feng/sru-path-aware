@@ -823,6 +823,6 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | v1.7 | — | Go2W 低层 DreamWaQ → **rl_sar robot_lab**（Kp 20 / Kd 0.5、0.5/0.8/−1.5 @0.38 m）；楼梯步高放开到 0.15–0.20 m（B2W 保持 0.15–0.18）；深度空洞回放按实机重标定（`p_severe` 0.5 → 0.0、door 组重投影到 16°、`advance_every_steps=5`） |
 | v1.8 | — | 速度上限 1.0 → 1.5 回滚；`GO2W_NOISE_STD_FLOOR` 低噪声臂；楼梯宽度/高度手动分档；驻留自动课程**关闭**，改为 `GO2W_DWELL_STEPS` 手动分档；门槛统一 3 步（Go2W） |
 | v1.8-path-fix | `cfb160e` | stairs 瓦片不再生成坑；PRM free_mask 去掉绝对高度上限（有障碍掩码时）；A* 失败的直线兜底不再支付 progress |
-| **v1.8-rev9** | `a751512` | **删除 `distance_to_path` 观测**（policy 与 critic 各 −1 维：actor 2657 → 2656、critic 5794 → 5793；`path_length` 仍 80）。理由：实机上该量依赖 map↔odom 对齐，不可靠；路径几何已由 15+5 个机体系点提供。奖励/门控内部仍计算它，metric 仍记录。同时修掉 near query 的槽位偏差与 4 个 exporter 里重复的 `−5`：near token 改为 `[proprio 前 12 维 | 局部点 4 维]`（16 宽）。部署侧 `path_obs.py` / exporter / ROS 节点 / ONNX 同步（ONNX 需用新 checkpoint 重导出）。**旧 checkpoint 全部不兼容。** |
+| **v1.8-rev9** | `0857828` | **删除 `distance_to_path` 观测**（policy 与 critic 各 −1 维：actor 2657 → 2656、critic 5794 → 5793；`path_length` 仍 80）。理由：实机上该量依赖 map↔odom 对齐，不可靠；路径几何已由 15+5 个机体系点提供。奖励/门控内部仍计算它，metric 仍记录。同时修掉 near query 的槽位偏差与 4 个 exporter 里重复的 `−5`：near token 改为 `[proprio 前 12 维 | 局部点 4 维]`（16 宽）。部署侧 `path_obs.py` / exporter / ROS 节点 / ONNX 同步（ONNX 需用新 checkpoint 重导出）。**旧 checkpoint 全部不兼容。** |
 | — | `3a8de3a` | Play 按 3 步判成功（Go2W）；文档与测试同步 |
 | — | 本次 | 重写整理本文：删除过期状态与互相矛盾的口径，统一 B2W/Go2W 差异，修正参数速查（地形比例、相机、路径 dropout、驻留门槛按机器人分开） |
