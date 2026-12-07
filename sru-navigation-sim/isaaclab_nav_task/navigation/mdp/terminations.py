@@ -88,13 +88,63 @@ def time_out_navigation(
     return termination
 
 
+def _stair_tread_state(env: "ManagerBasedRLEnv", robot: Articulation) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-env: is the robot base over a walkable stair tread, and how high is it above it.
+
+    Reads the generator's `height_field_stair_mask` (treads only, walls excluded) and
+    `height_field_visual` (ground height), both populated by `terrains/patches.py`. The tile
+    indexing matches `goal_commands._get_terrain_indices`. Returns all-False / zero clearance when
+    the terrain has no stair mask (non-maze terrains, legacy tasks).
+    """
+    terrain = env.scene.terrain
+    mask = getattr(terrain, "_height_field_stair_mask", None)
+    height = getattr(terrain, "_height_field_visual", None)
+    device = robot.device
+    if mask is None or height is None:
+        return torch.zeros(robot.num_instances, dtype=torch.bool, device=device), torch.zeros(
+            robot.num_instances, device=device
+        )
+    cache = getattr(terrain, "_stair_mask_cache", None)
+    if cache is None or cache[0] != device:
+        cache = (device, mask.to(device).bool(), height.to(device).float())
+        terrain._stair_mask_cache = cache
+    _, mask_d, height_d = cache
+
+    gen = terrain.cfg.terrain_generator
+    levels = terrain.terrain_levels
+    types = terrain.terrain_types
+    if gen.curriculum:
+        tile = levels + types * gen.num_rows
+    else:
+        tile = levels * gen.num_cols + types
+    origin = terrain.terrain_origins[levels, types]
+    pos = robot.data.root_pos_w
+    cell_x = ((pos[:, 0] - origin[:, 0] + gen.size[0] / 2) / gen.horizontal_scale).long()
+    cell_y = ((pos[:, 1] - origin[:, 1] + gen.size[1] / 2) / gen.horizontal_scale).long()
+    cell_x = cell_x.clamp_(0, mask_d.shape[1] - 1)
+    cell_y = cell_y.clamp_(0, mask_d.shape[2] - 1)
+    on_tread = mask_d[tile, cell_x, cell_y]
+    ground_z = origin[:, 2] + height_d[tile, cell_x, cell_y] * gen.vertical_scale
+    return on_tread, pos[:, 2] - ground_z
+
+
 def illegal_contact_navigation(
     env: "ManagerBasedRLEnv",
     threshold: float,
     sensor_cfg: SceneEntityCfg,
     goal_cmd_name: str = "robot_goal",
+    stair_exempt_bodies: tuple[str, ...] = ("base",),
+    stair_clearance_m: float = 0.25,
 ) -> torch.Tensor:
-    """Terminate when the contact force on the sensor exceeds the force threshold."""
+    """Terminate when the contact force on the sensor exceeds the force threshold.
+
+    Bodies in `stair_exempt_bodies` (the chassis) are exempted while the robot is over a walkable
+    stair tread and still standing `stair_clearance_m` above it: scraping the belly on a step edge
+    is unavoidable for the current locomotion, and terminating there teaches the policy to stay
+    off stairs. Hips/thighs - the bodies that actually reach the 1.35 m stairwell walls - keep
+    terminating, and a collapsed base on the stairs (clearance below the threshold) still
+    terminates. Terrain without a stair mask behaves exactly as before.
+    """
     from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import RobotNavigationGoalCommand
 
     # extract the used quantities (to enable type-hinting)
@@ -102,9 +152,23 @@ def illegal_contact_navigation(
     net_contact_forces = contact_sensor.data.net_forces_w_history
     goal_cmd_generator: RobotNavigationGoalCommand = env.command_manager._terms[goal_cmd_name]
 
-    termination = torch.any(
-        torch.max(torch.norm(net_contact_forces[:, :, sensor_cfg.body_ids], dim=-1), dim=1)[0] > threshold, dim=1
-    )
+    body_ids = sensor_cfg.body_ids
+    if isinstance(body_ids, slice):
+        body_ids = list(range(len(contact_sensor.body_names)))[body_ids]
+    else:
+        body_ids = list(body_ids)
+    over = torch.max(torch.norm(net_contact_forces[:, :, body_ids], dim=-1), dim=1)[0] > threshold
+
+    body_names = getattr(contact_sensor, "body_names", None) or []
+    exempt_cols = [k for k, i in enumerate(body_ids) if body_names[i] in stair_exempt_bodies] if stair_exempt_bodies else []
+    if exempt_cols:
+        on_tread, clearance = _stair_tread_state(env, env.scene["robot"])
+        exempt = on_tread & (clearance > stair_clearance_m)
+        keep = [k for k in range(over.shape[1]) if k not in exempt_cols]
+        term_other = over[:, keep].any(dim=1) if keep else torch.zeros_like(exempt)
+        termination = term_other | (over[:, exempt_cols].any(dim=1) & ~exempt)
+    else:
+        termination = over.any(dim=1)
 
     env_ids = torch.where(termination)[0]
 

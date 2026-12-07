@@ -13,7 +13,7 @@
 |---|---|
 | 项目 | Go2W（双轮足）path-aware 导航 RL，IsaacLab + RSL-RL/MDPO，rl_sar 低层 |
 | 分支 / 远端 | `main`，`origin/main` = `c20898b`（2026-12-07） |
-| 正在跑 | `2026-12-07_10-42-04_go2w_v1p8_stairh010_bar3_obs16`，**从 0 训练**，0 → 3999 轮，约 16 h |
+| 正在跑 | `2026-12-07_12-00-42_go2w_v1p8_stairh010_bar3_obs16_r2`，**从 0 训练**，0 → 3999 轮，约 16 h |
 | 该 run 的设定 | 门槛 **3 步**、台阶 **0.10–0.12 m**、宽度 **1.35 m**、**默认高噪声**、**观测 16 维（无 `distance_to_path`）** |
 | 部署判据 | 目标 **0.8 m** 内、体速 **< 0.25 m/s**、连续 **3 步**（2026-12-07 起；部署时由定位硬停） |
 | 目前最好的旧模型 | `.../2026-12-05_19-43-46_go2w_v1p8_dwell4_vx15/model_3999.pt`（17 维观测，只能与旧代码配套） |
@@ -70,6 +70,9 @@ Play/评测现在统一按 **3 步**（B2W 仍是 8 步）。影响：**之前�
 
 1. **楼梯（P0）**：策略在楼梯入口冻结/犹豫。正在跑的低台阶训练就是为此——先确认"能不能学会爬"，
    再抬回 0.15–0.20 m。判定：同一 `--terrain_seed 7`、n=200 的纯楼梯 SR 是否明显高于 **0.225**。
+   工作区已加 **`base_contact` 踏面豁免**（v1.8-rev10，见 architecture §10.1）：base 仅在踏面格内
+   且离地 > 0.25 m 时豁免，hip/thigh 与塌陷姿态照旧终止。**尚未提交，且只对下一次新启动的训练
+   生效**——正在跑的进程加载的是旧代码。
 2. **驻留印记（P1，已搁置）**：训练门槛低于部署门槛时，策略会精确停在门槛步数（4 步档实测
    "停 4 步就走"，Play 最久驻留中位 7→3）。现在两边都对齐 3 步，暂时不追。
 3. **训练侧 `success_rate` 不能判能力（P1 纪律）**：它是含噪声的采样率。能力只看确定性评测；
@@ -83,15 +86,17 @@ Play/评测现在统一按 **3 步**（B2W 仍是 8 步）。影响：**之前�
 ## 3. 正在跑的训练与怎么判
 
 ```
-run : IsaacLab/logs/rsl_rl/go2w_navigation_mdpo_pathaware_v1p6/2026-12-07_10-42-04_go2w_v1p8_stairh010_bar3_obs16
+run : IsaacLab/logs/rsl_rl/go2w_navigation_mdpo_pathaware_v1p6/2026-12-07_12-00-42_go2w_v1p8_stairh010_bar3_obs16_r2
 参数: required_steps_at_goal=3, stair_step_height=[0.10, 0.12], stair_width_m=1.35, stair_num_steps=10
 观测: actor 2656 = proprio 16 + path 80 + depth 2560（2026-12-07 删掉 distance_to_path，见 architecture §14）
 噪声: v1.6 默认日程（0.67 → 0.55@2200 → 0.368@3600 → 0.25@5500），未设 GO2W_NOISE_STD_FLOOR
-日志: logs/train_stairh010_obs16.log
+日志: logs/train_stairh010_obs16_r2.log
 ```
 
-> 2026-12-07 10:03 启动的同配置旧 run（`..._scratch`）在 113 轮时被停掉：它用 17 维观测训练，
-> checkpoint 与当前代码不兼容。
+> 2026-12-07 的两个前身：10:03 的 `..._scratch` 在 113 轮被停掉（17 维观测，checkpoint 与
+> 当前代码不兼容）；10:42 的 `..._obs16` 跑到 204 轮时**随启动它的会话进程被清理而中止**
+> ——不是训练错误（日志停在半句、无 traceback、显存立即释放），之后用 `setsid nohup`
+> 重新拉起为 `_r2`。**长跑必须脱离会话进程**，否则会话结束时会一起被杀。
 
 - **前 1000 轮**只看趋势：`early_termination` 抬升、`base_contact` 下降、`mean_reward` 上升；
   不要拿绝对 SR 跟老模型比（从 0 起跑）。
@@ -105,7 +110,7 @@ run : IsaacLab/logs/rsl_rl/go2w_navigation_mdpo_pathaware_v1p6/2026-12-07_10-42-
 ```bash
 # 单元测试（改奖励/终止/势函数必须补断言，并验证新断言在旧实现上会失败）
 PYTHONPATH="$PWD/sru-navigation-learning:$PWD/sru-navigation-sim" \
-  ~/miniforge3/envs/sru-pathaware/bin/python -m pytest sru-navigation-sim/tests -q   # 80 条
+  ~/miniforge3/envs/sru-pathaware/bin/python -m pytest sru-navigation-sim/tests -q   # 88 条
 
 # 提交前自检（.githooks/pre-commit 也会跑）
 python3 scripts/check_arch_sync.py --staged

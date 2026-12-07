@@ -996,6 +996,66 @@ def test_door_crossing_scenarios_all_four_layouts():
     assert bool((sx > 0).any()) and bool((sx < 0).any())
 
 
+def test_v18_unplannable_episodes_are_resampled_and_capped():
+    """v1.8 - a reset whose A* cannot connect spawn->goal gets a new goal, keeping the spawn.
+
+    Measured 2026-12-07 under difficulty 0.5-1.0: the generator seals parts of a tile's free space
+    (stair platforms walled off, ground pockets between structures and the border, unbridged pit
+    regions), and the position masks encode obstacle clearance, not connectivity - 6.3 % of stairs
+    and 10.5 % of pits episodes were unplannable by construction. They received the straight
+    fallback and paid no progress, i.e. they taught nothing. `_resample_command` must re-draw the
+    goal for the failed envs only (never the spawn - an awkward but reachable spawn is a situation
+    the policy should learn, not one to sample away), stop at `A_STAR_RESAMPLE_TRIES`, and report
+    what is still left.
+    """
+    from types import SimpleNamespace
+
+    import torch
+
+    from isaaclab_nav_task.navigation.mdp.navigation import goal_commands as gc
+
+    def make_command():
+        cmd = gc.RobotNavigationGoalCommand.__new__(gc.RobotNavigationGoalCommand)
+        # `num_envs` / `device` are read-only properties that proxy the env.
+        cmd._env = SimpleNamespace(num_envs=5, device=torch.device("cpu"))
+        cmd.metrics = {"a_star_unplannable_frac": torch.zeros(5)}
+        cmd._initialize_position_sampling = lambda: None
+        cmd._reset_tracking_state = lambda ids: None
+        return cmd, []
+
+    # Attempt 1 fails envs 1 and 3; attempt 2 re-draws only their goals, 3 succeeds, 1 fails again.
+    cmd, calls = make_command()
+
+    def sample_and_place(ids, resample_spawn=True):
+        calls.append((ids.tolist(), resample_spawn))
+        fail = {1, 3} if len(calls) == 1 else ({1} if len(calls) == 2 else set())
+        return torch.tensor([i in fail for i in ids.tolist()], dtype=torch.bool)
+
+    cmd._sample_and_place = sample_and_place
+    cmd._resample_command(torch.arange(5))
+
+    assert calls == [
+        ([0, 1, 2, 3, 4], True),
+        ([1, 3], False),
+        ([1], False),
+    ], f"attempts must re-draw only the failing envs, and only their goal, got {calls}"
+    assert float(cmd.metrics["a_star_unplannable_frac"].sum()) == 0.0, (
+        "a retry that succeeds must leave the episode plannable"
+    )
+
+    # An env that keeps failing is retried exactly `A_STAR_RESAMPLE_TRIES` times, then flagged.
+    cmd, calls = make_command()
+    cmd._sample_and_place = lambda ids, resample_spawn=True: (
+        calls.append((ids.tolist(), resample_spawn)) or torch.ones(len(ids), dtype=torch.bool)
+    )
+    cmd._resample_command(torch.tensor([0, 2, 4]))
+
+    assert len(calls) == gc.A_STAR_RESAMPLE_TRIES, "the retry budget must be bounded"
+    assert cmd.metrics["a_star_unplannable_frac"].tolist() == [1.0, 0.0, 1.0, 0.0, 1.0], (
+        "only episodes that are still unplannable after the last try may be flagged"
+    )
+
+
 def test_long_stair_generator_matches_deployment_length():
     """v1.6 long stairs: 10 x 0.3 m tread (3 m run), 0.15-0.18 m steps, side walls."""
     from isaaclab_nav_task.terrains.hf_terrains_maze import StairGenerator
@@ -1017,7 +1077,7 @@ def test_long_stair_generator_matches_deployment_length():
     assert gen.wall_thickness == 8
     assert gen.cell_pixels - 2 * gen.wall_thickness == 14
     assert gen.platform_height == int(round(10 * 0.18 / 0.005)) == 360  # 1.8 m
-    heights, valid, platform = gen.generate(np.random.default_rng(0))
+    heights, valid, platform, stairs = gen.generate(np.random.default_rng(0))
     assert heights.shape == (90, 90)  # 3 x 3 cells of 30 px
     assert float(heights.max()) == pytest.approx(360.0)
     assert platform.any()
@@ -1025,13 +1085,17 @@ def test_long_stair_generator_matches_deployment_length():
     assert (~valid).any()
     assert float(heights[~valid].max()) == pytest.approx(float(gen.wall_top))
     assert gen.wall_top >= gen.platform_height
+    # The contact termination's tread mask: walkable tread only, never the side walls.
+    assert stairs.any()
+    assert not (stairs & ~valid).any()
 
     # The historical default is unchanged for every other task.
     default = StairGenerator(wall_height=300, vertical_scale=0.005)
     assert default.num_steps == 5 and default.cell_pixels == 20
     assert default.platform_height == 200  # 1.0 m
-    _, default_valid, _ = default.generate(np.random.default_rng(0))
+    _, default_valid, _, default_stairs = default.generate(np.random.default_rng(0))
     assert default_valid.all()  # no side walls by default
+    assert default_stairs.any() and not (default_stairs & ~default_valid).any()
 
 
 def test_narrow_door_generator_is_11cm_wide():

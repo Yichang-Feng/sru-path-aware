@@ -55,6 +55,25 @@ robot left, so brushing past the goal at speed counted as success after 4 s. Suc
 staying inside the radius for this long, with the counter reset on exit.
 """
 
+A_STAR_RESAMPLE_TRIES: int = 3
+"""How many times a reset re-draws the goal when A* cannot connect it to the spawn.
+
+The terrain generator can seal part of a tile's free space (a stair platform behind walls, a ground
+pocket between structures and the tile border, a pit region without a bridge), and the position
+masks encode obstacle clearance only - not connectivity. An episode whose endpoints land in two
+different components is unplannable by construction: it gets the straight fallback path and pays no
+progress (see `path_generator._v2_path_metrics`), so it teaches nothing and only wastes rollouts.
+Measured 2026-12-07 under difficulty 0.5-1.0: 6.3 % of stairs and 10.5 % of pits episodes were like
+this.
+
+A retry re-draws **only the goal** and keeps the spawn (and the robot's pose), so an awkward but
+reachable spawn position stays in the distribution - removing it would train the policy away from
+exactly the tight spots it needs to handle. Episodes whose *spawn* is sealed in a pocket cannot be
+fixed this way; they keep the straight fallback and are reported as
+`Metrics/robot_goal/a_star_unplannable_frac` (1.0 per such episode) so the terrain problem stays
+visible. Re-drawing is cheap: the PRM is shared per tile.
+"""
+
 DWELL_EMA_WINDOW_EPISODES: float = 2000.0
 """Approximate number of finished episodes the dwell-curriculum EMA averages over (v1.8).
 
@@ -558,6 +577,11 @@ class RobotNavigationGoalCommand(CommandTerm):
         # headroom *above* the bar is only measurable on the evaluation side, with
         # `eval_policy.py --no_dwell_termination`.
         self.metrics["dwell_run_max"] = torch.zeros(self.num_envs, device=self.device)
+        # 1 for an episode that was still unplannable after `A_STAR_RESAMPLE_TRIES` re-draws, i.e.
+        # whose goal or spawn sits in a part of the tile's free space no path reaches. Kept separate
+        # from `a_star_failed_frac` (which reflects the *final* rebuild and is 0 after a successful
+        # retry) so the terrain problem stays visible while it stops costing rollouts.
+        self.metrics["a_star_unplannable_frac"] = torch.zeros(self.num_envs, device=self.device)
 
     # =========================================================================
     # Command Interface
@@ -814,10 +838,17 @@ class RobotNavigationGoalCommand(CommandTerm):
         return goal_x, goal_y, zeros, spawn_x, spawn_y, zeros
 
     def _resample_command(self, env_ids: Sequence[int]):
-        """Sample new goal and spawn positions.
+        """Sample new goal and spawn positions, re-drawing the ones A* cannot connect.
 
         Goal positions use valid_mask (smaller padding, robot just needs to reach).
         Spawn positions use spawn_mask (larger padding for robot body clearance).
+
+        A* runs on the tile's roadmap, so it can only connect endpoints that lie in the same
+        connected component of that roadmap - and the masks encode obstacle clearance, not
+        connectivity. A reset whose path failed gets the goal re-drawn up to `A_STAR_RESAMPLE_TRIES`
+        attempts, with the spawn kept (see `_sample_and_place`); anything still unplannable keeps the
+        straight fallback (and pays no progress), exactly as before, and is reported by
+        `Metrics/robot_goal/a_star_unplannable_frac`.
         """
         self._initialize_position_sampling()
 
@@ -826,11 +857,53 @@ class RobotNavigationGoalCommand(CommandTerm):
         else:
             env_ids_tensor = torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
 
-        # Reset tracking
+        # Reset tracking once for the whole reset; a retry only re-places the robot, it must not
+        # re-open the episode's tracking state.
         self._reset_tracking_state(env_ids)
+
+        remaining = env_ids_tensor
+        for attempt in range(A_STAR_RESAMPLE_TRIES):
+            # The first draw places a whole episode; a retry keeps that spawn and only re-draws the
+            # goal (see `A_STAR_RESAMPLE_TRIES`), so a spawn in an awkward but reachable spot - the
+            # kind of situation the policy should learn to get out of - is not sampled away.
+            remaining = remaining[
+                self._sample_and_place(remaining, resample_spawn=(attempt == 0))
+            ]
+            if remaining.numel() == 0:
+                break
+
+        self.metrics["a_star_unplannable_frac"][env_ids_tensor] = 0.0
+        if remaining.numel() > 0:
+            self.metrics["a_star_unplannable_frac"][remaining] = 1.0
+
+    def _sample_and_place(
+        self, env_ids_tensor: torch.Tensor, resample_spawn: bool = True
+    ) -> torch.Tensor:
+        """Draw a goal (and optionally a spawn) for these envs, teleport, rebuild their paths.
+
+        `resample_spawn=False` keeps the spawn placed by the previous attempt and only draws a new
+        goal. That is what an A*-failure retry does: a spawn in a narrow gap between a structure and
+        the tile border is hard, but it is exactly the kind of place the policy should learn to get
+        out of, so it stays in the distribution; a goal inside a sealed-off pocket is replaced.
+
+        Returns a boolean mask over `env_ids_tensor`: True where A* could not connect the spawn to
+        the goal (the path is the straight fallback).
+
+        One exception: a door episode is *defined* by the two endpoints being on opposite sides of
+        the wall. A goal-only retry therefore mirrors the new goal across the wall from the kept
+        spawn instead of re-drawing the pair (`sample_door_crossing`), which would move the spawn.
+        """
+        # Tensor-indexing alias: every buffer write below must hit exactly these envs.
+        env_ids = env_ids_tensor
 
         # Get terrain indices
         terrain_indices = self._get_terrain_indices(env_ids_tensor)
+
+        # Terrain frame of each env's tile (world = tile origin + local metres).
+        terrain = self.env.scene.terrain
+        levels = terrain.terrain_levels[env_ids]
+        types = terrain.terrain_types[env_ids]
+        terrain_origins = terrain.terrain_origins[levels, types]
 
         # v1.5-F: a share of episodes draws its goal from the focus region (stair platform or gate
         # pocket) and its spawn from outside it, so the path *must* climb a staircase or squeeze
@@ -851,18 +924,23 @@ class RobotNavigationGoalCommand(CommandTerm):
         else:
             descent = None
 
-        # Sample goal positions (from valid_mask with smaller padding)
+        # Sample goal positions (from valid_mask with smaller padding). On a goal-only retry this
+        # is the only thing that moves.
         goal_x, goal_y, goal_z = self._position_sampler.sample(terrain_indices, focus)
-        # Sample spawn positions (from spawn_mask with larger padding for robot body)
-        spawn_x, spawn_y, spawn_z = self._position_sampler.sample_spawn(terrain_indices, focus)
         if descent is not None and bool(descent.any()):
             # Reverse the two sides: goal outside the platform, spawn on it.
             goal_x, goal_y, goal_z = self._position_sampler.sample_outside_focus(
                 terrain_indices, descent
             )
-            spawn_x, spawn_y, spawn_z = self._position_sampler.sample_on_focus(
-                terrain_indices, descent
-            )
+
+        # Sample spawn positions (from spawn_mask with larger padding for robot body). Skipped on a
+        # goal-only retry: the robot is already standing at this episode's spawn.
+        if resample_spawn:
+            spawn_x, spawn_y, spawn_z = self._position_sampler.sample_spawn(terrain_indices, focus)
+            if descent is not None and bool(descent.any()):
+                spawn_x, spawn_y, spawn_z = self._position_sampler.sample_on_focus(
+                    terrain_indices, descent
+                )
 
         # v1.6-D: narrow-door episodes. Random sampling put the endpoints on opposite sides of the
         # wall only ~half the time (17/30 measured), so in the rest the door was scenery and the
@@ -880,15 +958,16 @@ class RobotNavigationGoalCommand(CommandTerm):
                 goal_x = torch.where(door_env, d_goal_x, goal_x)
                 goal_y = torch.where(door_env, d_goal_y, goal_y)
                 goal_z = torch.where(door_env, d_goal_z, goal_z)
-                spawn_x = torch.where(door_env, d_spawn_x, spawn_x)
-                spawn_y = torch.where(door_env, d_spawn_y, spawn_y)
-                spawn_z = torch.where(door_env, d_spawn_z, spawn_z)
-
-        # Convert to world coordinates
-        terrain = self.env.scene.terrain
-        levels = terrain.terrain_levels[env_ids]
-        types = terrain.terrain_types[env_ids]
-        terrain_origins = terrain.terrain_origins[levels, types]
+                if resample_spawn:
+                    spawn_x = torch.where(door_env, d_spawn_x, spawn_x)
+                    spawn_y = torch.where(door_env, d_spawn_y, spawn_y)
+                    spawn_z = torch.where(door_env, d_spawn_z, spawn_z)
+                else:
+                    # Keep the spawn, so mirror the goal across the wall (the kept spawn's own side
+                    # is already drawn): the episode still crosses, on the opposite side.
+                    wall_x = self._door_centers[terrain_indices, 0]
+                    kept_local_x = self.spawn_position_world[env_ids, 0] - terrain_origins[:, 0]
+                    goal_x = torch.where(door_env, 2.0 * wall_x - kept_local_x, goal_x)
 
         # Update goal position
         self.goal_position_world[env_ids, 0] = terrain_origins[:, 0] + goal_x
@@ -896,35 +975,40 @@ class RobotNavigationGoalCommand(CommandTerm):
         height_offset = torch.rand(len(env_ids), device=self.device) * 0.6 + 0.2
         self.goal_position_world[env_ids, 2] = goal_z + height_offset
 
-        # Small spawn height offset to prevent clipping into terrain
-        # Note: The robot's default_root_state already includes standing height (~0.5m)
-        spawn_offset = 0.05
+        # Everything below is about the spawn, so a goal-only retry leaves it untouched: the robot
+        # stays where the episode placed it (same env origin, same yaw, same reference start).
+        if resample_spawn:
+            # Small spawn height offset to prevent clipping into terrain
+            # Note: The robot's default_root_state already includes standing height (~0.5m)
+            spawn_offset = 0.05
 
-        # Update spawn/env origin
-        terrain.env_origins[env_ids, 0] = terrain_origins[:, 0] + spawn_x
-        terrain.env_origins[env_ids, 1] = terrain_origins[:, 1] + spawn_y
-        terrain.env_origins[env_ids, 2] = spawn_z + spawn_offset
+            # Update spawn/env origin
+            terrain.env_origins[env_ids, 0] = terrain_origins[:, 0] + spawn_x
+            terrain.env_origins[env_ids, 1] = terrain_origins[:, 1] + spawn_y
+            terrain.env_origins[env_ids, 2] = spawn_z + spawn_offset
 
-        # Track spawn position
-        self.spawn_position_world[env_ids, 0] = terrain_origins[:, 0] + spawn_x
-        self.spawn_position_world[env_ids, 1] = terrain_origins[:, 1] + spawn_y
-        self.spawn_position_world[env_ids, 2] = spawn_z + spawn_offset
+            # Track spawn position
+            self.spawn_position_world[env_ids, 0] = terrain_origins[:, 0] + spawn_x
+            self.spawn_position_world[env_ids, 1] = terrain_origins[:, 1] + spawn_y
+            self.spawn_position_world[env_ids, 2] = spawn_z + spawn_offset
 
-        # Reset events run before the command manager in ManagerBasedRLEnv._reset_idx, so the robot
-        # was teleported to the *previous* episode's spawn above. Re-apply the root pose now that
-        # this episode's spawn is known; otherwise the reference path (which starts here) does not
-        # match where the robot actually is for this episode.
-        default_root_state = self.robot.data.default_root_state[env_ids_tensor]
-        root_pose = default_root_state[:, :7].clone()
-        root_pose[:, :3] = default_root_state[:, :3] + terrain.env_origins[env_ids_tensor]
-        yaw = (torch.rand((len(env_ids_tensor),), device=self.device) * 2.0 - 1.0) * math.pi
-        yaw_delta = math_utils.quat_from_euler_xyz(torch.zeros_like(yaw), torch.zeros_like(yaw), yaw)
-        root_pose[:, 3:7] = math_utils.quat_mul(default_root_state[:, 3:7], yaw_delta)
-        self.robot.write_root_pose_to_sim(root_pose, env_ids=env_ids_tensor)
-        self.robot.write_root_velocity_to_sim(
-            torch.zeros((len(env_ids_tensor), 6), device=self.device), env_ids=env_ids_tensor
-        )
-        self.previous_position[env_ids_tensor] = self.spawn_position_world[env_ids_tensor]
+            # Reset events run before the command manager in ManagerBasedRLEnv._reset_idx, so the
+            # robot was teleported to the *previous* episode's spawn above. Re-apply the root pose
+            # now that this episode's spawn is known; otherwise the reference path (which starts
+            # here) does not match where the robot actually is for this episode.
+            default_root_state = self.robot.data.default_root_state[env_ids_tensor]
+            root_pose = default_root_state[:, :7].clone()
+            root_pose[:, :3] = default_root_state[:, :3] + terrain.env_origins[env_ids_tensor]
+            yaw = (torch.rand((len(env_ids_tensor),), device=self.device) * 2.0 - 1.0) * math.pi
+            yaw_delta = math_utils.quat_from_euler_xyz(
+                torch.zeros_like(yaw), torch.zeros_like(yaw), yaw
+            )
+            root_pose[:, 3:7] = math_utils.quat_mul(default_root_state[:, 3:7], yaw_delta)
+            self.robot.write_root_pose_to_sim(root_pose, env_ids=env_ids_tensor)
+            self.robot.write_root_velocity_to_sim(
+                torch.zeros((len(env_ids_tensor), 6), device=self.device), env_ids=env_ids_tensor
+            )
+            self.previous_position[env_ids_tensor] = self.spawn_position_world[env_ids_tensor]
 
         # Rebuild the global path for these environments: spawn -> goal, on their terrain tile's PRM.
         # Indexing with env_ids_tensor (not the raw env_ids parameter) since MultiPath.rebuild needs
@@ -943,6 +1027,8 @@ class RobotNavigationGoalCommand(CommandTerm):
             self.spawn_position_world[env_ids] - self.goal_position_world[env_ids], dim=1
         )
         self.closest_distance_to_goal[env_ids] = self.initial_distance_to_goal[env_ids]
+
+        return self.paths_manager.a_star_failed[env_ids_tensor].clone()
 
     def _reset_tracking_state(self, env_ids: Sequence[int]):
         """Reset tracking state for specified environments."""

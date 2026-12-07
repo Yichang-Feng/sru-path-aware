@@ -48,10 +48,12 @@ class TerrainData:
         heights: Height field for rendering/physics (actual terrain heights).
         valid_mask: Boolean mask where True = valid for goals/spawns.
         platform_mask: Boolean mask where True = elevated platform (for curriculum).
+        stair_mask: Boolean mask where True = walkable stair tread (between the side walls).
     """
     heights: np.ndarray
     valid_mask: np.ndarray
     platform_mask: np.ndarray = field(default_factory=lambda: np.array([]))
+    stair_mask: np.ndarray = field(default_factory=lambda: np.array([]))
 
     @classmethod
     def create(cls, width: int, height: int) -> "TerrainData":
@@ -60,6 +62,7 @@ class TerrainData:
             heights=np.zeros((width, height), dtype=np.int16),
             valid_mask=np.ones((width, height), dtype=bool),  # Start all valid
             platform_mask=np.zeros((width, height), dtype=bool),
+            stair_mask=np.zeros((width, height), dtype=bool),
         )
 
     def set_obstacle(
@@ -438,14 +441,17 @@ class StairGenerator:
         # Keep the walls at least as tall as the platform top, so the staircase sits in a well.
         self.wall_top = max(int(self.wall_height), int(self.platform_height))
 
-    def generate(self, rng: np.random.Generator) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def generate(self, rng: np.random.Generator) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Generate a 3x3 stair/platform structure.
 
         Args:
             rng: Random number generator.
 
         Returns:
-            Tuple of (heights, valid_mask, platform_mask).
+            Tuple of (heights, valid_mask, platform_mask, stair_mask). `stair_mask` marks the
+            walkable stair treads only (the side walls are excluded); it is the geometry the
+            contact termination exempts the base from, because the locomotion cannot avoid
+            scraping its belly on the step edges.
         """
         layout = self.LAYOUTS[rng.integers(len(self.LAYOUTS))]
         cell_px = self.cell_pixels
@@ -458,6 +464,7 @@ class StairGenerator:
         # staircase is a wall and make every platform goal unreachable.
         valid_mask = np.ones((size, size), dtype=bool)
         platform_mask = np.zeros((size, size), dtype=bool)
+        stair_mask = np.zeros((size, size), dtype=bool)
 
         for gx, gy in layout["platforms"]:
             xs, xe = gx * cell_px, (gx + 1) * cell_px
@@ -470,6 +477,7 @@ class StairGenerator:
             xs, xe = gx * cell_px, (gx + 1) * cell_px
             ys, ye = gy * cell_px, (gy + 1) * cell_px
             heights[xs:xe, ys:ye] = self.templates[direction]
+            stair_mask[xs:xe, ys:ye] = True
 
         if self.side_walls:
             # Two walls along the lateral edges of each staircase run (deployment stairwell).
@@ -483,11 +491,14 @@ class StairGenerator:
                 valid[walls] = False
                 platform = platform_mask[xs:xe, ys:ye]
                 platform[walls] = False
+                treads = stair_mask[xs:xe, ys:ye]
+                treads[walls] = False
                 heights[xs:xe, ys:ye] = block
                 valid_mask[xs:xe, ys:ye] = valid
                 platform_mask[xs:xe, ys:ye] = platform
+                stair_mask[xs:xe, ys:ye] = treads
 
-        return heights, valid_mask, platform_mask
+        return heights, valid_mask, platform_mask, stair_mask
 
 
 # =============================================================================
@@ -645,6 +656,7 @@ def maze_terrain(difficulty: float, cfg: "hf_terrains_maze_cfg.HfMazeTerrainCfg"
         cfg.height_field_visual = torch.from_numpy(terrain.heights.copy()).unsqueeze(0)
         cfg.height_field_valid_mask = torch.from_numpy(terrain.valid_mask.copy()).unsqueeze(0)
         cfg.height_field_platform_mask = torch.from_numpy(terrain.platform_mask.copy()).unsqueeze(0)
+        cfg.height_field_stair_mask = torch.from_numpy(terrain.stair_mask.copy()).unsqueeze(0)
         cfg.height_field_spawn_mask = torch.from_numpy(spawn_mask.copy()).unsqueeze(0)
         cfg.height_field_obstacle_mask = torch.from_numpy(obstacle_mask).unsqueeze(0)
         cfg.height_field_focus_mask = torch.from_numpy(focus_mask).unsqueeze(0)
@@ -732,7 +744,7 @@ def _add_stairs(
 
             # Try placing stair structure at valid locations
             if x in x_locs and y in y_locs and rng.random() < stair_prob:
-                heights, valid, platform = stair_gen.generate(rng)
+                heights, valid, platform, stairs = stair_gen.generate(rng)
 
                 xs = x * cell_pixels
                 xe = min(terrain.heights.shape[0], xs + stair_size)
@@ -743,6 +755,7 @@ def _add_stairs(
                 terrain.heights[xs:xe, ys:ye] = heights[:sx, :sy]
                 terrain.valid_mask[xs:xe, ys:ye] = valid[:sx, :sy]
                 terrain.platform_mask[xs:xe, ys:ye] = platform[:sx, :sy]
+                terrain.stair_mask[xs:xe, ys:ye] = stairs[:sx, :sy]
 
                 # Mark the whole structure area as processed (it may span several maze cells).
                 for dx in range(span):

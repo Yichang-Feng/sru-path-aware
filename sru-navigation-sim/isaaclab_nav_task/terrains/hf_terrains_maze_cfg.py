@@ -47,6 +47,14 @@ class HfMazeTerrainCfg(HfTerrainBaseCfg):
     height_field_platform_mask: torch.Tensor = None
     """Boolean mask of platform positions for curriculum learning."""
 
+    height_field_stair_mask: torch.Tensor = None
+    """Boolean mask of walkable stair treads (side walls excluded).
+
+    Consumed by the contact termination: scraping the belly on a step edge is unavoidable for the
+    current locomotion, so the base is exempted there; hip/thigh contacts (the bodies that actually
+    reach the 1.35 m stairwell walls) still terminate.
+    """
+
     height_field_spawn_mask: torch.Tensor = None
     """Boolean mask of valid spawn positions (larger padding for robot body)."""
 

@@ -141,13 +141,14 @@ PYTHONPATH="$PWD/sru-navigation-learning:$PWD/sru-navigation-sim" \
 **Play 与评测共用同一网格**：`EVAL_TERRAIN_ROWS/COLS = 4×12 = 48` 块。按比例约为
 maze 14 / non_maze 10 / stairs 12 / pits 7 / doors 5 块（具体分配由生成器决定）。
 `eval_policy.py` 不再默认覆盖地形尺寸，`--terrain_rows/cols` 只作实验用。
+（Go2W PathAwareV2 的 Play 是例外：仍是 2×2 = 4 块。）
 
 **观察专用任务** `Isaac-Nav-MDPO-Go2W-PathAware-V1p6-Play-View-v0`：只保留
 `maze / stairs / doors`（比例各 1/3），网格 1 行 × 3 列并强制 `curriculum=True`，所以
 列 0 maze、列 1 stairs、列 2 doors 确定；3 个 env 各占一个瓦片；`descent_goal_prob=0.4`
 用来观察下楼。
 
-生成器在每个瓦片上产出五类数据（`terrains/patches.py`）：
+生成器在每个瓦片上产出六类数据（`terrains/patches.py`）：
 
 | 属性 | 含义 |
 |---|---|
@@ -156,6 +157,7 @@ maze 14 / non_maze 10 / stairs 12 / pits 7 / doors 5 块（具体分配由生成
 | `_height_field_obstacle_mask` | 生成器**实际放置**的障碍/坑，在任何 padding 之前快照；PRM 用 `~mask` 排除 |
 | `_height_field_focus_mask` | 需要特定行为才能到达的目标区（楼梯平台），供定点采样 |
 | `_height_field_door_points` | 门中心线两个节点 `(x, y)`；PRM 强制配对以穿过 1.1 m 门 |
+| `_height_field_stair_mask` | 可走楼梯**踏面**（两侧墙已剔除；无楼梯的瓦片全 False）；供 `base_contact` 的地形感知豁免读取（§10.1） |
 
 楼梯**踏面**自 v1.5 起记为 valid（它们本来就可走）；此前记 invalid 会让平台目标不可达。
 
@@ -299,6 +301,15 @@ progress = payable and advance > EPS (0.04) ? advance : 0
   等概率（直行穿过、门前转弯、门后转弯、Z 形），转弯与穿行方向逐回合随机。两端距墙
   3–6 m、横向偏移 3–6 m。坐标换算用 `PositionSampler.border_pixels`（用 PRM 原始 cell
   公式会让整扇门偏 0.1 m）。
+- **无解回合重采样**（v1.8，2026-12-07）：A* 只能在瓦片 roadmap 的**同一连通分量**内连线，
+  而 `valid_mask`/`spawn_mask` 只编码离障碍间距、不编码连通性。生成器在 0.5–1.0 难度下会封死
+  部分自由区（被墙围住的楼梯平台、结构与瓦片边界之间的地面口袋、无桥的坑区），实测 stairs
+  6.3 %、pits 10.5 % 的回合端点落在两个分量里——这种局只能拿直线兜底且不付 progress，训练
+  什么也学不到。`_resample_command` 现在对 `a_star_failed` 的 env **只重抽 goal**、保留 spawn
+  与机器人位姿（最多 `A_STAR_RESAMPLE_TRIES = 3` 次尝试），这样“出生在窄缝/死角”这类难局
+  不会被采样掉；门瓦片按已保留的 spawn 把 goal 镜像到墙的另一侧。仍无解的多半是 spawn 本身
+  落在封闭区，记在 `Metrics/robot_goal/a_star_unplannable_frac`，而 `a_star_failed_frac` 在
+  重抽成功后回到 0。
 
 ---
 
@@ -390,11 +401,15 @@ v1.1 曾讨论加 2 维（1.5 m 处路径的 cos/sin），**被否决**：部署
 链路（`navigation_se2_actions.py::process_actions`）：
 
 ```
-原始动作 a (3) → tanh(a) → + |v_base|·policy_bias(=0) → × policy_scaling
+原始动作 a (3) → tanh(a) → + |v_base|·policy_bias → × policy_scaling
               → 一阶低通 v ← α·v_prev + (1−α)·cmd，α ~ U(0.1, 0.6) 每 env 每维
               → (vx, vy, ω) 速度指令
               → 冻结低层策略（50 Hz）→ 关节位置（腿）+ 关节速度（轮）
 ```
+
+`policy_bias` 与 `policy_scaling` 在每回合 reset 时由 `randomize_action_scale` 重采样：scaling 再乘
+x U(0.8,1.2) / y U(0.6,1.0) / θ U(0.8,1.2)，bias ∈ ±0.1 / ±0.2 / ±0.1（乘以当前速度模后加到动作上）。
+下表的 `[1.5, 1.0, 1.0]` 是重采样前的名义上限，单个 env 的实际上限会被 scaling 缩放。
 
 | | 腿动作 scale | 轮动作 scale | 速度上限 `policy_scaling` |
 |---|---:|---:|---|
@@ -465,8 +480,9 @@ path (80 = 20 点 × 4) ──► PathEncoder(d_model=32, heads=4, max_len=20) �
 - 动作噪声是可学习的 `log_std`（不是状态相关），`init_noise_std = 1.0`，`log_std_min = −2.5`，
   上界由 §8.3 的日程移动。
 
-参数规模（实测，16 维 proprio）：每套 **3.78 M**，MDPO 两套共约 **7.56 M**。其中
-LSTM-SRU 约 2.67 M、MLP 约 0.56 M、跨注意力约 0.21 M、路径编码器约 0.026 M。
+参数规模（实测，16 维 proprio）：每套 **3.77 M**（3,774,423），MDPO 两套共约 **7.55 M**。
+其中 LSTM-SRU 约 2.68 M、MLP（两个首层投影 + actor/critic 输出头）约 0.89 M、跨注意力约 0.18 M、
+路径编码器约 0.026 M。
 
 ---
 
@@ -508,7 +524,7 @@ loss_i = PPO_loss_i + distill_coef · KL(π_i || π_j)
 
 | 日程 | 起点 | 中点 | 终点 | 作用 |
 |---|---|---|---|---|
-| 学习率 | 1e-3 @0 | — | 1e-4 @4000 | 余弦 |
+| 学习率 | 1e-3 @0 | — | 1e-4 @ `start_iter + max_iterations`（从零跑：B2W 4000、Go2W v1.6 6000） | 余弦 |
 | 熵系数 | 0.001 保持到 **400** | — | 0 @3000 | 余弦，span 2600 |
 | `log_std` 上界 | **−0.4** 保持到 **300** | −0.6 @2200 | −1.0 @3600 | 余弦；σ 0.67 → 0.55 → 0.37 |
 | `log_std` 续训尾段 | −1.0 保持到 **4000** | — | −1.386（σ 0.25）@**5500** | 4000→6000 续训启用；之后保持 |
@@ -650,12 +666,24 @@ action_rate/lateral   ~-2
 |---|---|---|---:|
 | `early_termination`（成功） | **True** | 连续 `required_steps_at_goal` 步在目标半径内且速度 < 0.25 m/s | 不罚 |
 | `time_out` | **True** | 达到回合上限（训练 450 步 / Play 300 步） | −50 |
-| `terrain_fall` | **True** | z < −2.0 m | 不罚（本任务**从不触发**） |
-| `base_contact` | False | base / hip / thigh 接触力 > 1.0 N | −50 |
-| `large_pitch_angle` | False | 俯仰 > 40° | −50 |
+| `terrain_fall` | **True** | z < −2.0 m（B2W / Go2W v1.6；Go2W PathAwareV2 沿用基类 −0.35 m） | 不罚 |
+| `base_contact` | False | base / hip / thigh 接触力 > 1.0 N；**base 在楼梯踏面上且离踏面 > 0.25 m 时豁免** | −50 |
+| `large_pitch_angle` | False | 俯仰或横滚 > 40° | −50 |
 
 `episode_termination` 读的是 `termination_manager.terminated`，**只包含 `time_out=False`
 的项**——所以“完成”和“超时”都不会被它额外扣钱，只有撞墙/侧翻会。
+
+**`base_contact` 的楼梯豁免（v1.8-rev10）**：当前 locomotion 上/下长楼梯时，底盘蹭台阶边缘
+不可避免（实测触力方向近垂直，52–3600 N），但这不是导航策略的错误；不豁免会把 `stairs`
+回合的 `base_contact` 推到 33–56 %，等于教策略“楼梯是禁区”。豁免条件同时满足两条才生效：
+
+1. 机器人所在格在 `_height_field_stair_mask` 内（只含可走踏面，两侧墙已剔除）；
+2. `root_z − 踏面高度 > 0.25 m`——仍在正常站立高度，塌在台阶上/侧翻（离地 ≤ 0.25 m）照样终止。
+
+豁免只作用于 **base**（`stair_exempt_bodies=("base",)`）：hip/thigh 一律终止，而楼梯 1.35 m
+走廊的蹭墙由 hip 接触检出（base 比走廊窄，本来就碰不到侧墙），所以不会漏掉蹭墙。没有楼梯
+掩码的地形（legacy、非 maze 管线）走原逻辑，行为不变。实现见
+`navigation/mdp/terminations.py::illegal_contact_navigation` / `_stair_tread_state`。
 
 ### 10.2 成功判据
 
@@ -714,7 +742,7 @@ action_rate/lateral   ~-2
             path 80 = 15 全局点 + 5 局部点（2 m, 0.4–2.0 m, raw log 距离）
 动作      : tanh → ×[1.5,1,1] → EMA(α~U(.1,.6)) → (vx,vy,ω)
 网络      : 图像 near/far 头组（2+2, 64）| 高度 跨注意力(64) | 路径 编码器(32, heads 4, max_len 20)
-            | LSTM-SRU 512 | MLP [512,256,128] | 每套 3.78 M
+            | LSTM-SRU 512 | MLP [512,256,128] | 每套 3.77 M
             B2W 与 Go2W v1.6：near/far + 路径 dropout p=0.2；Go2W PathAwareV2：单 query、dropout 0
 Go2W v1.6 : runner 与 B2W 完全相同（seed 60, 6000 it）| env 与 B2W 统一（地形/奖励/事件/90 s，
             仅 robot / low-level / contact bodies / 相机位姿不同）
@@ -777,7 +805,8 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
    可避开。
 8. **RSL-RL 的加载路径**：默认解析到 `~/sru-path-aware-official` 那份，工作区改动必须靠
    launcher 的 `PYTHONPATH` 才生效（跑测试同理）。
-9. **`terrain_fall` 从不触发**：这套地形掉不到 −2 m，所以“掉坑免费”的推理没有实际意义。
+9. **`terrain_fall` 在 B2W / Go2W v1.6 从不触发**：它们沿用 −2.0 m，而这套地形掉不到 −2 m；
+   Go2W PathAwareV2 沿用基类的 −0.35 m，坑里会触发。所以“掉坑免费”的推理只对前两者成立。
 10. **两套 MDPO 策略不共享参数**：eval 要分别看，`policy_idx` 选谁部署。
 11. **驻留门槛按机器人不同**：B2W 8 步、Go2W 3 步（§9.4）；跨口径的 SR 不能直接比较。
 12. **2026-12-07 之前的 checkpoint 全部不兼容**：它们是 17 维 proprio（含
@@ -823,3 +852,6 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | — | `3a8de3a` | Play 按 3 步判成功（Go2W）；文档与测试同步 |
 | **v1.8-rev9** | `0857828` | **删除 `distance_to_path` 观测**（policy 与 critic 各 −1 维：actor 2657 → 2656、critic 5794 → 5793；`path_length` 仍 80）。理由：实机上该量依赖 map↔odom 对齐，不可靠；路径几何已由 15+5 个机体系点提供。奖励/门控内部仍计算它，metric 仍记录。同时修掉 near query 的槽位偏差与 4 个 exporter 里重复的 `−5`：near token 改为 `[proprio 前 12 维 | 局部点 4 维]`（16 宽）。部署侧 `path_obs.py` / exporter / ROS 节点 / ONNX 同步（ONNX 需用新 checkpoint 重导出）。**旧 checkpoint 全部不兼容。** |
 | — | 本次 | 文档整理：按 v1.8 rev 9 同步 16 维观测 / 2656 / 5793；把 `agent_doing.md` 与 `v1p5_obstacle_plan.md` 归档到 `docs/archive/2026-12-07/`；删除过期状态与互相矛盾的口径，统一 B2W/Go2W 差异 |
+| — | 本次 | 复核修正：实测参数 3.77 M / 7.55 M 并补全模块拆分；`large_pitch_angle` 同时判横滚；LR 余弦按 `start_iter + max_iterations`；注明 Go2W PathAwareV2 的 `terrain_fall` 为 −0.35 m、Play 网格为 2×2；`policy_bias` 实为每回合重采样而非 0 |
+| — | 本次 | A* 失败的回合在 reset 时**只重抽 goal**、保留 spawn 与位姿（最多 `A_STAR_RESAMPLE_TRIES = 3` 次尝试），新增 `Metrics/robot_goal/a_star_unplannable_frac`。理由：0.5–1.0 难度下实测 stairs 6.3 % / pits 10.5 % 的回合端点落在瓦片自由空间的两个连通分量里，只能拿直线兜底且不付 progress，纯浪费 rollout 且可能教“忽略 path”；不重抽 spawn 是为了不把“出生在死角”这类难局采样掉。见 §4.7 |
+| **v1.8-rev10** | — | 生成器新增 `height_field_stair_mask`（可走踏面，剔除两侧墙）；`base_contact` 对 **base** 做地形感知豁免：仅当 base 位于踏面格内且 `root_z − 踏面 > 0.25 m` 时不终止，hip/thigh 与塌陷姿态仍终止，无掩码地形行为不变。理由：上楼蹭台阶边缘不可避免，stairs 回合 33–56 % 因 base_contact 重置，等于教“楼梯禁区”；侧墙蹭碰由 hip 检出，豁免 base 不漏检。见 §3.1、§10.1 |
