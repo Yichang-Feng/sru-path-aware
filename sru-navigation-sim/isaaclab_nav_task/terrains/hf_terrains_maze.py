@@ -614,7 +614,7 @@ def maze_terrain(difficulty: float, cfg: "hf_terrains_maze_cfg.HfMazeTerrainCfg"
     # v1.5-F: goal regions that force a behaviour to reach. Today that is the stair platform (the
     # path has to climb). v1.6 adds the narrow-door tile; its goal/spawn are sampled on opposite
     # sides by chance, and the PRM's stored door-centerline nodes make the 1.0-1.1 m opening
-    # reachable (pure random sampling cannot thread it: docs/specs/v1p5_obstacle_plan.md section 0.5).
+    # reachable (pure random sampling cannot thread it: docs/archive/2026-12-07/v1p5_obstacle_plan.md section 0.5).
     focus_mask = terrain.platform_mask.copy()
 
     # v1.5: snapshot the generator's own obstacle mask *before* any height-transition or safety

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stage 0 blocking measurements for the B2W path-aware redesign.
 
-Runs the blocking measurements M1-M5 (see `docs/specs/agent_doing.md`, section 3) and writes a
+Runs the blocking measurements M1-M5 (see `docs/archive/2026-12-07/agent_doing.md`, section 3) and writes a
 markdown report. This script only *measures* - it never changes a training config and never
 writes training code.
 

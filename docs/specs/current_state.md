@@ -12,11 +12,11 @@
 | 项 | 值 |
 |---|---|
 | 项目 | Go2W（双轮足）path-aware 导航 RL，IsaacLab + RSL-RL/MDPO，rl_sar 低层 |
-| 分支 / 远端 | `main`，`origin/main` = `6eaf305`（2026-12-07） |
+| 分支 / 远端 | `main`，`origin/main` = `c20898b`（2026-12-07） |
 | 正在跑 | `2026-12-07_10-42-04_go2w_v1p8_stairh010_bar3_obs16`，**从 0 训练**，0 → 3999 轮，约 16 h |
 | 该 run 的设定 | 门槛 **3 步**、台阶 **0.10–0.12 m**、宽度 **1.35 m**、**默认高噪声**、**观测 16 维（无 `distance_to_path`）** |
 | 部署判据 | 目标 **0.8 m** 内、体速 **< 0.25 m/s**、连续 **3 步**（2026-12-07 起；部署时由定位硬停） |
-| 目前最好的旧模型 | `.../2026-12-05_19-43-46_go2w_v1p8_dwell4_vx15/model_3999.pt` |
+| 目前最好的旧模型 | `.../2026-12-05_19-43-46_go2w_v1p8_dwell4_vx15/model_3999.pt`（17 维观测，只能与旧代码配套） |
 | 最大未解问题 | **上楼梯**：路径已修好，策略仍在楼梯前 5–6 m 冻结 |
 
 ---
@@ -60,9 +60,9 @@ maze/pits 的自由空间**一格没变**。
 
 ### 1.4 判据改为 3 步（commit `3a8de3a`）
 
-部署时由**定位直接判定到点并停输出**，8 步（1.5 s）驻留不再是要学的能力。训练与 Play/评测现在
-统一按 **3 步**。影响：**之前所有 SR 都是 8 步口径，换成 3 步会整体上移，不能跨口径比较**；
-需要旧口径时 `eval_policy.py --goal_dwell_steps 8`。
+部署时由**定位直接判定到点并停输出**，8 步（1.5 s）驻留不再是要学的能力。Go2W 的训练与
+Play/评测现在统一按 **3 步**（B2W 仍是 8 步）。影响：**之前所有 SR 都是 8 步口径，换成 3 步
+会整体上移，不能跨口径比较**；需要旧口径时 `eval_policy.py --goal_dwell_steps 8`。
 
 ---
 
@@ -105,7 +105,7 @@ run : IsaacLab/logs/rsl_rl/go2w_navigation_mdpo_pathaware_v1p6/2026-12-07_10-42-
 ```bash
 # 单元测试（改奖励/终止/势函数必须补断言，并验证新断言在旧实现上会失败）
 PYTHONPATH="$PWD/sru-navigation-learning:$PWD/sru-navigation-sim" \
-  ~/miniforge3/envs/sru-pathaware/bin/python -m pytest sru-navigation-sim/tests -q   # 79 条
+  ~/miniforge3/envs/sru-pathaware/bin/python -m pytest sru-navigation-sim/tests -q   # 80 条
 
 # 提交前自检（.githooks/pre-commit 也会跑）
 python3 scripts/check_arch_sync.py --staged

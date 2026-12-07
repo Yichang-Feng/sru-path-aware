@@ -147,7 +147,7 @@ class Prm:
         self.obstacle_mask = None if obstacle is None else obstacle[tile_id]
         # v1.6 narrow doors: two centerline nodes stored by the terrain generator. The PRM adds
         # them so a 1.0-1.1 m opening is reachable; pure random sampling cannot thread it at the
-        # default node density (docs/specs/v1p5_obstacle_plan.md section 0.5).
+        # default node density (docs/archive/2026-12-07/v1p5_obstacle_plan.md section 0.5).
         door = getattr(env.scene.terrain, "_height_field_door_points", None)
         self.door_points = None if door is None else door[tile_id]
 

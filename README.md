@@ -84,8 +84,8 @@ Go2W（本工作区新增的 path-aware 任务）：
 
 - `Isaac-Nav-PPO-B2W-v0`、`Isaac-Nav-MDPO-B2W-v0` 及对应 `*-Play-v0` / `*-Dev-v0`
 - `Isaac-Nav-PPO-Go2W-PathAware-v0`、`Isaac-Nav-MDPO-Go2W-PathAware-v0` 及对应 `*-Play-v0` / `*-Dev-v0`
-  —— **2026-11-25 起这两个 ID 指向 path-aware v2**（与 B2W 同一层：v2 路径管线、米数进度、1.5 s 驻留、
-  90 s horizon、2697/5834 维观测）。旧的 60 维任务仍可通过 Phase/NoCurriculum ID 访问，行为不变
+  —— **2026-11-25 起这两个 ID 指向 path-aware v2**（与 B2W 同一层：v2 路径管线、米数进度、驻留判定
+  （B2W 8 步 / Go2W 3 步）、90 s horizon、actor 2656 / critic 5793 维观测）。旧的 60 维任务仍可通过 Phase/NoCurriculum ID 访问，行为不变
 - `Isaac-Nav-PPO-Go2W-PathAware-NoCurriculum-v0` 与 `Isaac-Nav-PPO-Go2W-PathAware-NoCurriculum-Play-v0`（论文对齐）
 
 GUI 回放时的坐标系（`robot_goal` 的 debug 可视化，`*-Play-*` 任务默认开启）：
@@ -125,12 +125,12 @@ B2W 全部任务与 Go2W 的 `*-PathAware-*` 任务现在共用同一层实现
 | 路径类别 | `[0.60, 0.25, 0.05, 0.10]` |
 | 可行性判据 | 度量 0.31 m（实测机身半宽 + 0.05），不是 PRM 的 0.4 m 膨胀 |
 | 进度奖励 | 米数制 + 限速追踪 + 三档支付门（1.2/m），直连进度 0.15/m |
-| 到达判定 | 连续驻留 1.5 s（离开清零），一次性 +25；超时按当步位置判成功 |
+| 到达判定 | 连续驻留（离开清零），一次性 +25：B2W 8 步、Go2W 3 步；超时按当步位置判成功 |
 | horizon | 90 s（`Episode_Reward/*` 的还原系数变成 ×90） |
-| 观测 | 2697 / 5834（全局路径 60 + 局部 6 m 路径 60 + `distance_to_path` 1） |
+| 观测 | actor 2656 = 本体 16 + 路径 80 + 深度 2560；critic 5793（另加时间与高度扫描）。路径 80 = 全局 15×4 + 局部 5×4（前 2 m） |
 | 训练 | MDPO：LR cosine→1e-4、熵退火到 0、`log_std_max` 0.1→−0.6→−1.0 移动墙 |
 
-完整规格见 `docs/specs/agent_doing.md`；M1–M5 实测、实施取舍、17+2 项单测与基线重评见 `docs/reports/phase0_baseline_report.md`。
+完整规格见 `docs/archive/2026-12-07/agent_doing.md`（已归档）；当前系统状态以 `docs/specs/architecture.md` 为准。M1–M5 实测、实施取舍、17+2 项单测与基线重评见 `docs/reports/phase0_baseline_report.md`。
 
 两个运行前提（都在这台机器上踩过）：
 

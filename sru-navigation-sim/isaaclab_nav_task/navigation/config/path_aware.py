@@ -7,7 +7,7 @@
 
 Why this module exists
 ----------------------
-The redesign in `docs/specs/agent_doing.md` changes six things at once (path pipeline, progress
+The redesign in `docs/archive/2026-12-07/agent_doing.md` changes six things at once (path pipeline, progress
 accounting, reward balance, goal dwell, horizon, observations). Applying them by hand to each
 task is exactly how the two robots drifted apart before: the R2B2W/Go2W configs are separate
 files, and a change made in one silently missing from the other is invisible until a run is
@@ -48,7 +48,7 @@ from isaaclab_nav_task.navigation.mdp.custom_noise import DeltaTransformPathNois
 # path keeps most of the raw roadmap nodes and reads as a zigzag in playback. 0.20 -> 0.05 keeps a
 # little of that robustness. `infeasible` stays at 0.10: it is the only source of "the path is drawn
 # into a wall", which is what teaches the robot not to trust a blocked segment
-# (`docs/specs/v1p5_obstacle_plan.md` section 0.3). `mildly_non_optimal` is unchanged - smooth but
+# (`docs/archive/2026-12-07/v1p5_obstacle_plan.md` section 0.3). `mildly_non_optimal` is unchanged - smooth but
 # still longer than optimal.
 DEFAULT_PATH_CATEGORY_WEIGHTS = [0.60, 0.25, 0.05, 0.10]
 DEFAULT_SEG_PADDING_M = 0.31
@@ -79,7 +79,7 @@ GOAL_STOP_SPEED_MPS: float = 0.25
 # staircase. Without this the axis simply does not exist in the training distribution: v1p4's eval
 # had 190/200 flat paths, and every episode whose path climbed failed
 # (docs/reports/v1p4_freeze_diagnosis_2026-11-30.md). The narrow-door half of F is blocked on the
-# planner - see docs/specs/v1p5_obstacle_plan.md section 0.5.
+# planner - see docs/archive/2026-12-07/v1p5_obstacle_plan.md section 0.5.
 FOCUS_GOAL_PROB: float = 0.2
 
 # v1.6-D: share of narrow-door episodes forced through the opening. The door tile's wall spans the

@@ -2,7 +2,7 @@
 
 > 本文描述**当前代码是什么**，不是设计意图。权威顺序：**代码 > 本文 > `current_state.md`**。
 > 进度与待办见 [`current_state.md`](current_state.md)；`docs/reports/` 是历史诊断（本地、不提交）；
-> `agent_doing.md` 与 `v1p5_obstacle_plan.md` 是已完成的设计稿，只在追溯推导时参考。
+> 已完成的设计稿已归档到 [`../archive/2026-12-07/`](../archive/2026-12-07/)，只在追溯推导时参考。
 > 本文与代码冲突时以代码为准，并把本文改对。维护规则见 §0，变更记录见 §14。
 
 ---
@@ -26,7 +26,7 @@ python3 scripts/check_arch_sync.py --staged
 ```
 
 `.githooks/pre-commit` 会执行同一个检查；确实与文档无关（纯注释、格式化）时用
-`ARCH_SKIP=1 git commit ...`。单测（当前 **79 条**）：
+`ARCH_SKIP=1 git commit ...`。单测（当前 **80 条**）：
 
 ```bash
 PYTHONPATH="$PWD/sru-navigation-learning:$PWD/sru-navigation-sim" \
@@ -44,7 +44,7 @@ PYTHONPATH="$PWD/sru-navigation-learning:$PWD/sru-navigation-sim" \
                                             │ 15 个全局点 + 5 个局部点（机体系）
 ┌───────────────────────────────────────────▼───────────────────────────────────────┐
 │ 跟踪层（本仓库训练的 RL 策略，5 Hz）                                               │
-│  观测 [proprio 17 | path 80 | depth 2560] → ActorCriticSRU → 动作 (vx, vy, ω)      │
+│  观测 [proprio 16 | path 80 | depth 2560] → ActorCriticSRU → 动作 (vx, vy, ω)      │
 └───────────────────────────────────────────┬───────────────────────────────────────┘
                                             │ 速度指令（tanh、缩放、一阶低通）
 ┌───────────────────────────────────────────▼───────────────────────────────────────┐
@@ -435,10 +435,10 @@ B2W 一直是 `[1.5, 1.0, 1.0]`。
 
 ```
                         ┌── depth (64,5,8) ──► NearFarCrossAttentionFuseModule  [actor]
-proprio (17) ───────────┤                        far: 2 头, query = MLP(proprio 17)
-local path (5×4) ───────┤                        near: 2 头, query = MLP([proprio12, d_path, wp])
+proprio (16) ───────────┤                        far: 2 头, query = MLP(proprio 16)
+local path (5×4) ───────┤                        near: 2 头, query = MLP([proprio12, wp])
                         ├── height (64,7,7) ─► CrossAttentionFuseModule(64→64, heads=4, info=proprio)  [critic]
-                        └── 融合后: actor 17+64=81 / critic 17+64+64=145
+                        └── 融合后: actor 16+64=80 / critic 16+64+64=144
                                        │
                                   MemorySRU (LSTM-SRU, hidden 512, 1 层)      ← 时序记忆
                                        │ 512
@@ -465,8 +465,8 @@ path (80 = 20 点 × 4) ──► PathEncoder(d_model=32, heads=4, max_len=20) �
 - 动作噪声是可学习的 `log_std`（不是状态相关），`init_noise_std = 1.0`，`log_std_min = −2.5`，
   上界由 §8.3 的日程移动。
 
-参数规模（实测）：每套 **3.785 M**，MDPO 两套共约 **7.57 M**。其中 LSTM-SRU 2.68 M、
-MLP 约 0.56 M、跨注意力约 0.21 M、路径编码器约 0.026 M。
+参数规模（实测，16 维 proprio）：每套 **3.78 M**，MDPO 两套共约 **7.56 M**。其中
+LSTM-SRU 约 2.67 M、MLP 约 0.56 M、跨注意力约 0.21 M、路径编码器约 0.026 M。
 
 ---
 
@@ -710,11 +710,11 @@ action_rate/lateral   ~-2
 相机      : B2W 与 Go2W v1.6 共用 RealSense D435 deploy，64×40，~89.5°×58.6°，16° 下俯 + 3.5° 横滚，
             离地 0.498 m，深度 0.15–10 m（B2W offset z −0.252，Go2W +0.098）
 高度扫描  : 10×10 m @ 0.2 m (51×51) → 64×7×7，仅 critic
-观测      : actor 2657 = 17 + 80 + 2560 | critic 5794 = 17 + 80 + 1 + 3136 + 2560
+观测      : actor 2656 = 16 + 80 + 2560 | critic 5793 = 16 + 80 + 1 + 3136 + 2560
             path 80 = 15 全局点 + 5 局部点（2 m, 0.4–2.0 m, raw log 距离）
 动作      : tanh → ×[1.5,1,1] → EMA(α~U(.1,.6)) → (vx,vy,ω)
 网络      : 图像 near/far 头组（2+2, 64）| 高度 跨注意力(64) | 路径 编码器(32, heads 4, max_len 20)
-            | LSTM-SRU 512 | MLP [512,256,128] | 每套 3.785 M
+            | LSTM-SRU 512 | MLP [512,256,128] | 每套 3.78 M
             B2W 与 Go2W v1.6：near/far + 路径 dropout p=0.2；Go2W PathAwareV2：单 query、dropout 0
 Go2W v1.6 : runner 与 B2W 完全相同（seed 60, 6000 it）| env 与 B2W 统一（地形/奖励/事件/90 s，
             仅 robot / low-level / contact bodies / 相机位姿不同）
@@ -780,12 +780,9 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 9. **`terrain_fall` 从不触发**：这套地形掉不到 −2 m，所以“掉坑免费”的推理没有实际意义。
 10. **两套 MDPO 策略不共享参数**：eval 要分别看，`policy_idx` 选谁部署。
 11. **驻留门槛按机器人不同**：B2W 8 步、Go2W 3 步（§9.4）；跨口径的 SR 不能直接比较。
-12. ~~**`distance_to_path_index` 与实际布局不一致**~~ **（v1.8 rev 9 已由删除该观测解决）**：
-    v1.6–v1.8 早期 `ActorCriticSRU` 用 `proprio_dim − 5 = 12` 取 `distance_to_path`，而它在
-    槽 16；结果 near query 的“距离”槽位读到 `target_position.x`，路径 dropout 置零的也是
-    `target_position.x`。`distance_to_path` 从观测中删除后，这个槽位与它的 4 份 exporter 副本
-    一起消失，near token 变成 `[proprio 前 12 维 | 局部点 4 维]`（§5.2）。
-    **所有 2026-12-07 之前的 checkpoint 都是 17 维 proprio，与新代码不兼容。**
+12. **2026-12-07 之前的 checkpoint 全部不兼容**：它们是 17 维 proprio（含
+    `distance_to_path`），当前代码是 16 维；旧 run 不能续训，也不能直接评测。该观测与
+    near query 槽位偏差已在 v1.8 rev 9 一并删除（§5.2、§14）。
 
 ---
 
@@ -823,6 +820,6 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | v1.7 | — | Go2W 低层 DreamWaQ → **rl_sar robot_lab**（Kp 20 / Kd 0.5、0.5/0.8/−1.5 @0.38 m）；楼梯步高放开到 0.15–0.20 m（B2W 保持 0.15–0.18）；深度空洞回放按实机重标定（`p_severe` 0.5 → 0.0、door 组重投影到 16°、`advance_every_steps=5`） |
 | v1.8 | — | 速度上限 1.0 → 1.5 回滚；`GO2W_NOISE_STD_FLOOR` 低噪声臂；楼梯宽度/高度手动分档；驻留自动课程**关闭**，改为 `GO2W_DWELL_STEPS` 手动分档；门槛统一 3 步（Go2W） |
 | v1.8-path-fix | `cfb160e` | stairs 瓦片不再生成坑；PRM free_mask 去掉绝对高度上限（有障碍掩码时）；A* 失败的直线兜底不再支付 progress |
-| **v1.8-rev9** | `0857828` | **删除 `distance_to_path` 观测**（policy 与 critic 各 −1 维：actor 2657 → 2656、critic 5794 → 5793；`path_length` 仍 80）。理由：实机上该量依赖 map↔odom 对齐，不可靠；路径几何已由 15+5 个机体系点提供。奖励/门控内部仍计算它，metric 仍记录。同时修掉 near query 的槽位偏差与 4 个 exporter 里重复的 `−5`：near token 改为 `[proprio 前 12 维 | 局部点 4 维]`（16 宽）。部署侧 `path_obs.py` / exporter / ROS 节点 / ONNX 同步（ONNX 需用新 checkpoint 重导出）。**旧 checkpoint 全部不兼容。** |
 | — | `3a8de3a` | Play 按 3 步判成功（Go2W）；文档与测试同步 |
-| — | 本次 | 重写整理本文：删除过期状态与互相矛盾的口径，统一 B2W/Go2W 差异，修正参数速查（地形比例、相机、路径 dropout、驻留门槛按机器人分开） |
+| **v1.8-rev9** | `0857828` | **删除 `distance_to_path` 观测**（policy 与 critic 各 −1 维：actor 2657 → 2656、critic 5794 → 5793；`path_length` 仍 80）。理由：实机上该量依赖 map↔odom 对齐，不可靠；路径几何已由 15+5 个机体系点提供。奖励/门控内部仍计算它，metric 仍记录。同时修掉 near query 的槽位偏差与 4 个 exporter 里重复的 `−5`：near token 改为 `[proprio 前 12 维 | 局部点 4 维]`（16 宽）。部署侧 `path_obs.py` / exporter / ROS 节点 / ONNX 同步（ONNX 需用新 checkpoint 重导出）。**旧 checkpoint 全部不兼容。** |
+| — | 本次 | 文档整理：按 v1.8 rev 9 同步 16 维观测 / 2656 / 5793；把 `agent_doing.md` 与 `v1p5_obstacle_plan.md` 归档到 `docs/archive/2026-12-07/`；删除过期状态与互相矛盾的口径，统一 B2W/Go2W 差异 |

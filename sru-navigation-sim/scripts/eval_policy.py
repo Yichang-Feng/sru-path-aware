@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Evaluate a navigation checkpoint episode-by-episode and report SR / SPL by terrain type.
 
-Stage 0.5 of `docs/specs/agent_doing.md`: the acceptance baseline. The training logs report a rolling
+Stage 0.5 of `docs/archive/2026-12-07/agent_doing.md`: the acceptance baseline. The training logs report a rolling
 success rate produced by a *different* termination rule (latched "ever touched the goal"), so any
 comparison against the old `Metrics/robot_goal/success_rate` is meaningless after the switch to
 continuous dwell. This script measures the policy under the rules the environment is configured

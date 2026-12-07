@@ -7,7 +7,7 @@
 
 ```
 docs/
-├── specs/          活文档 + 已完成的设计稿（"要做什么、现在是什么样"）
+├── specs/          活文档（当前系统状态与接手说明；设计稿已归档）
 ├── ops/            操作手册、逐档训练策略（"怎么跑、怎么判"）
 ├── reports/        分析 / 诊断（"发生了什么、为什么"）—— 2026-12-07 起只留本地，不提交
 ├── evals/          评测输出（.md 摘要 + .json 逐回合）—— 支撑数字
@@ -26,14 +26,15 @@ docs/
 | 某一轮为什么失败 | `reports/`（本地） |
 | 某个数字的出处 | `evals/` |
 
-## specs/ —— 活文档与设计稿
+## specs/ —— 活文档
 
 | 文件 | 内容 | 状态 |
 |---|---|---|
 | [architecture.md](specs/architecture.md) | 系统架构：时序、场景、路径管线、观测/动作、网络、算法、奖励、终止、参数速查、已知的坑 | **当前状态**；改代码必须同步并追加 §14 |
 | [current_state.md](specs/current_state.md) | 交接说明：当前进度、正在跑的 run、已排除的假设、命令、纪律 | **当前**，随每个阶段更新 |
-| [v1p5_obstacle_plan.md](specs/v1p5_obstacle_plan.md) | v1.5 设计稿：障碍物掩码、楼梯落点、静止罚、窄门阻断、A* 回归 | 已完成；代码与 architecture 仍引用其推导 |
-| [agent_doing.md](specs/agent_doing.md) | B2W path-aware v2 重设计规格（Stage 0–G） | 历史设计稿；仍被代码注释引用为 v2 管线的出处 |
+
+已完成的设计稿（`agent_doing.md`、`v1p5_obstacle_plan.md`）已移到
+[`archive/2026-12-07/`](archive/2026-12-07/)，不再在 `specs/` 里维护。
 
 ## ops/ —— 怎么跑、怎么判
 

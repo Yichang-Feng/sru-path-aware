@@ -439,7 +439,7 @@ class Go2WNavigationEnvCfg_PathAwareNoCurriculum(Go2WNavigationEnvCfg_Phase4):
 
 
 # =============================================================================
-# Path-aware v2 (docs/specs/agent_doing.md) - the same layer the B2W task trains with
+# Path-aware v2 (docs/archive/2026-12-07/agent_doing.md) - the same layer the B2W task trains with
 # =============================================================================
 
 

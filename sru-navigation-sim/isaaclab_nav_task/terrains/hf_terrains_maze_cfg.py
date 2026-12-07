@@ -156,7 +156,7 @@ class HfMazeTerrainCfg(HfTerrainBaseCfg):
     """Generate a narrow-door tile: a full-width wall with one door opening (v1.6).
 
     The deployment doorway is 1.00-1.10 m. The current PRM cannot thread 1.0-1.2 m doors by pure
-    random node sampling (docs/specs/v1p5_obstacle_plan.md section 0.5), so the generator also
+    random node sampling (docs/archive/2026-12-07/v1p5_obstacle_plan.md section 0.5), so the generator also
     stores the two door-centerline node positions in `height_field_door_points`; the PRM adds them
     and connects them through the opening.
     """
