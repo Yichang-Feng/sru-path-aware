@@ -686,7 +686,7 @@ Stage G（4000 iter 全量）→ 1500 中期 / 4000 验收
 > 其余章节（路径管线算法、三档门、进度记账、Stage 划分）保持不变。
 >
 > 依据：`docs/reports/b2w_pathfix_v1_final_report.md`（v1 全量分析）、
-> `docs/reports/v1p1_p0_diagnosis.md`（P0 诊断 D1–D8）、`docs/specs/v1p1_next_plan.md`（裁决）。
+> `docs/reports/v1p1_p0_diagnosis.md`（P0 诊断 D1–D8）、`docs/archive/2026-12-07/v1p1_next_plan.md`（裁决）。
 > 代码基线：commit `31540fa`（v1.1 P1 全部补丁）。
 
 ---

@@ -2,6 +2,8 @@
 
 B2W 双轮足机器人的 path-aware 导航 RL 工作区（IsaacLab + rsl_rl/MDPO）。
 `docs/specs/architecture.md` 是**当前系统状态**的唯一描述；`docs/reports/` 是每一轮失败的分析。
+**接手新会话 / compact 之后先读 `docs/specs/current_state.md`**（进度、正在跑的 run、下一步、命令）；
+`docs/README.md` 是文档索引，`docs/archive/` 里的东西不要再据此行动。
 
 ## 1. 改代码必须同步架构文档（强制）
 
