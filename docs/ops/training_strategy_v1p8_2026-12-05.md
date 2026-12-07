@@ -232,7 +232,8 @@ PYTHONPATH="$ROOT/sru-navigation-learning:$ROOT/sru-navigation-sim" \
   依据：路径修好后（`invalid_frac` 0.64 → 0.21）三个模型的纯楼梯仍是 0.225 / 0.185 / 0.180，
   失败集中在楼梯前 5–6 m 的超时冻结，说明卡在爬升技能本身。先用低台阶确认"能不能学出爬升"，
   再手动抬回 0.15–0.20 m。
-- 起点 `model_3999`，目标 4999（1000 轮）。
+- **从 0 开始训练**（`--run_name go2w_v1p8_stairh010_bar3_scratch`，0 → 3999 轮）。不在旧 checkpoint 上续训：
+  门槛和地形同时改了，续训会把"旧地形上学会的楼梯回避"带进来；从 0 起跑才能测出这套地形本身能不能学会。
 - 判定：同一 `--terrain_seed 7`、n=200 的纯楼梯 SR 是否明显高于 0.225；混合 Play 不低于 0.845；
   `Metrics/a_star_failed_frac` 应为 0。
 - Play 评测不受影响：`_PLAY` 把宽度钉回 1.35 m、步高钉回 0.15–0.20 m。
