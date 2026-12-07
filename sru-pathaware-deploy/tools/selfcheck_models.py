@@ -3,7 +3,7 @@
 
 Loads the two exported ONNX models and drives them exactly the way the ROS node does:
 
-    synthetic route -> PathObsBuilder -> obs(2657) -> policy.onnx -> tanh * [1.5, 1.0, 1.0]
+    synthetic route -> PathObsBuilder -> obs(2656) -> policy.onnx -> tanh * [1.5, 1.0, 1.0]
 
 Also sanity-checks the depth encoder (raw 40x64 metres -> 2560 features) and that the action is
 finite and inside the tanh envelope. Use this to validate a freshly exported model on a laptop
@@ -93,7 +93,6 @@ def main() -> None:
         obs = assemble_policy_obs(
             proprio12,
             goal_vector(goal, position, quat),
-            path_step.distance_to_path,
             path_step.target_path,
             path_step.target_path_local,
             features.reshape(-1),

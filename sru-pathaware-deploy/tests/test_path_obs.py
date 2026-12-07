@@ -306,31 +306,30 @@ def test_goal_vector_handles_the_origin():
 
 
 def test_assemble_policy_obs_layout():
-    # `proprio` is the 12-dim block: lin vel, ang vel, gravity, last action. The goal (4) and
-    # the path distance (1) complete the 17 proprio values.
+    # `proprio` is the 12-dim block: lin vel, ang vel, gravity, last action. The goal (4) completes
+    # the 16 proprio values. `distance_to_path` is not part of the observation (removed 2026-12-07).
     proprio = np.arange(12, dtype=np.float64)
     goal = np.array([1.0, 2.0, 3.0, 4.0])
     path = np.arange(60, dtype=np.float64)
     local = np.arange(20, dtype=np.float64) + 60.0
     depth = np.arange(2560, dtype=np.float64)
-    obs = assemble_policy_obs(proprio, goal, 0.42, path, local, depth)
+    obs = assemble_policy_obs(proprio, goal, path, local, depth)
 
     assert obs.shape == (OBS_DIM,) and obs.dtype == np.float32
     np.testing.assert_allclose(obs[:12], proprio)
     np.testing.assert_allclose(obs[12:16], goal)
-    assert obs[16] == pytest.approx(np.float32(0.42))
-    np.testing.assert_allclose(obs[17:77], path)
-    np.testing.assert_allclose(obs[77:97], local)
-    np.testing.assert_allclose(obs[97:], depth)
+    np.testing.assert_allclose(obs[16:76], path)
+    np.testing.assert_allclose(obs[76:96], local)
+    np.testing.assert_allclose(obs[96:], depth)
 
 
 def test_assemble_policy_obs_rejects_wrong_sizes():
     path = np.zeros(60)
     local = np.zeros(20)
     with pytest.raises(ValueError):
-        assemble_policy_obs(np.zeros(12), np.zeros(4), 0.0, path[:-1], local, np.zeros(2560))
+        assemble_policy_obs(np.zeros(12), np.zeros(4), path[:-1], local, np.zeros(2560))
     with pytest.raises(ValueError):
-        assemble_policy_obs(np.zeros(12), np.zeros(4), 0.0, path, local[:-1], np.zeros(2560))
+        assemble_policy_obs(np.zeros(12), np.zeros(4), path, local[:-1], np.zeros(2560))
 
 
 def test_builder_initialises_s_track_from_the_first_projection():

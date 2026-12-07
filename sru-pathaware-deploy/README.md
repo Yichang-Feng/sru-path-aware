@@ -38,7 +38,7 @@ sru-pathaware-deploy/
 point，必要时按楼梯缩短。path-aware 策略的观测是**整条路径**：
 
 ```
-policy obs 2657 = [proprio 17][path 80][depth 2560]
+policy obs 2656 = [proprio 16][path 80][depth 2560]
 path 80         = [target_path 60 | target_path_local 20]
 ```
 
@@ -54,10 +54,13 @@ path 80         = [target_path 60 | target_path_local 20]
 | 7–9 | `projected_gravity` | 3 | odom 四元数 |
 | 10–12 | `last_action` | 3 | **上一步 tanh 之前的原始动作** |
 | 13–16 | `target_position` | 4 | `goal_vector()`：方向 + `log(d+1)`，不归一化 |
-| 17 | `distance_to_path` | 1 | 到粗糙 15 点折线的 3D 距离 |
-| 18–77 | `target_path` | 60 | 15 点全局路径 × (方向xyz, 行内归一化 log 距离) |
-| 78–97 | `target_path_local` | 20 | `s_track` 起 0.4/0.8/1.2/1.6/2.0 m，5 点，**raw `log(d+1)`**（不做行归一化） |
-| 98–2657 | `depth_image` | 2560 | VAE 编码：`1×1×40×64` → `1×64×5×8` 展平 |
+| 17–76 | `target_path` | 60 | 15 点全局路径 × (方向xyz, 行内归一化 log 距离) |
+| 77–96 | `target_path_local` | 20 | `s_track` 起 0.4/0.8/1.2/1.6/2.0 m，5 点，**raw `log(d+1)`**（不做行归一化） |
+| 97–2656 | `depth_image` | 2560 | VAE 编码：`1×1×40×64` → `1×64×5×8` 展平 |
+
+> `distance_to_path`（机器人到折线的 3D 偏移）**不在观测里**：2026-12-07 起策略不再消费它，
+> 因为实机上这个数只和 map↔odom 对齐一样好。`PathStep.distance_to_path` 仍然计算，仅作诊断
+> 打印，不进入观测。
 
 必须保持的约定：
 
@@ -99,7 +102,7 @@ cd ~/sru-path-aware
 
 - `export_policy.py` 直接用 b2w 训练常量实例化 `ActorCriticSRU` 并 `strict=True` 加载，
   维度不一致会在这里报错；导出后用 onnxruntime 跑一次零输入。
-  接口：`obs (1,2657)`、`h_in/c_in (1,1,512)` → `actions (1,3)`、`h_out/c_out`。
+  接口：`obs (1,2656)`、`h_in/c_in (1,1,512)` → `actions (1,3)`、`h_out/c_out`。
   v1.6 的 `near_far_attention=True`、`local_path_points=5` 会一起导出（局部 5 个点同时作为
   图像注意力的 near query）。
   输出是 **pre-tanh** 动作，节点再做 `tanh(a)*[1.5,1.0,1.0]`。
@@ -116,7 +119,7 @@ cd ~/sru-path-aware
 ~/miniforge3/envs/sru-pathaware/bin/python sru-pathaware-deploy/tools/selfcheck_models.py
 ```
 
-它把 `path_obs` + 两个 ONNX 串起来跑 12 步：编码 → 2657 维 → 策略 → tanh 缩放，检查动作
+它把 `path_obs` + 两个 ONNX 串起来跑 12 步：编码 → 2656 维 → 策略 → tanh 缩放，检查动作
 有限、在 tanh 包络内，并打印 `s_track` / `d_path` / cmd。
 
 ## 4. 编译与接入 sru-local

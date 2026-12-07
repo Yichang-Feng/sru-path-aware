@@ -209,7 +209,22 @@ def load_node_module():
 
 
 def make_node(node_module, **overrides):
+    import pytest
+
     node = node_module.PathAwareController()
+    # The shipped ONNX is an artifact of the checkpoint it was exported from. After an observation
+    # change it lags `path_obs` until it is re-exported; skip the node-level tests rather than
+    # report a state-machine regression that is really a stale model file.
+    if str(DEPLOY_DIR) not in sys.path:
+        sys.path.insert(0, str(DEPLOY_DIR))
+    import path_obs
+
+    obs_dim = int(node.policy_session.get_inputs()[0].shape[-1])
+    if obs_dim != path_obs.OBS_DIM:
+        pytest.skip(
+            f"models/policy.onnx expects {obs_dim} observations but path_obs emits "
+            f"{path_obs.OBS_DIM}; re-export from a checkpoint trained after 2026-12-07"
+        )
     for key, value in overrides.items():
         setattr(node, key, value)
     return node

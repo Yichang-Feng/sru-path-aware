@@ -645,11 +645,11 @@ def test_b2w_and_go2w_get_identical_v2_layers():
         assert cfg.scene.terrain.terrain_generator.curriculum is False
         assert cfg.scene.terrain.max_init_terrain_level == 10
 
-        # Observation layout: distance_to_path belongs to the proprioceptive block (before
-        # target_path), target_path_local extends the path block (after target_path).
+        # Observation layout: no `distance_to_path` (removed 2026-12-07); target_path_local
+        # extends the path block (right after target_path).
         for group in (cfg.observations.policy, cfg.observations.critic):
             names = _obs_term_names(group)
-            assert names.index("distance_to_path") == names.index("target_path") - 1
+            assert "distance_to_path" not in names
             assert names.index("target_path_local") == names.index("target_path") + 1
 
         # The path-aware reward set, not each robot's legacy one.

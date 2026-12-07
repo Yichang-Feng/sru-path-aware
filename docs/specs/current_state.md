@@ -13,8 +13,8 @@
 |---|---|
 | 项目 | Go2W（双轮足）path-aware 导航 RL，IsaacLab + RSL-RL/MDPO，rl_sar 低层 |
 | 分支 / 远端 | `main`，`origin/main` = `6eaf305`（2026-12-07） |
-| 正在跑 | `2026-12-07_10-03-27_go2w_v1p8_stairh010_bar3_scratch`，**从 0 训练**，0 → 3999 轮，约 16 h |
-| 该 run 的设定 | 门槛 **3 步**、台阶 **0.10–0.12 m**、宽度 **1.35 m**、**默认高噪声** |
+| 正在跑 | `2026-12-07_10-42-04_go2w_v1p8_stairh010_bar3_obs16`，**从 0 训练**，0 → 3999 轮，约 16 h |
+| 该 run 的设定 | 门槛 **3 步**、台阶 **0.10–0.12 m**、宽度 **1.35 m**、**默认高噪声**、**观测 16 维（无 `distance_to_path`）** |
 | 部署判据 | 目标 **0.8 m** 内、体速 **< 0.25 m/s**、连续 **3 步**（2026-12-07 起；部署时由定位硬停） |
 | 目前最好的旧模型 | `.../2026-12-05_19-43-46_go2w_v1p8_dwell4_vx15/model_3999.pt` |
 | 最大未解问题 | **上楼梯**：路径已修好，策略仍在楼梯前 5–6 m 冻结 |
@@ -83,10 +83,15 @@ maze/pits 的自由空间**一格没变**。
 ## 3. 正在跑的训练与怎么判
 
 ```
-run : IsaacLab/logs/rsl_rl/go2w_navigation_mdpo_pathaware_v1p6/2026-12-07_10-03-27_go2w_v1p8_stairh010_bar3_scratch
+run : IsaacLab/logs/rsl_rl/go2w_navigation_mdpo_pathaware_v1p6/2026-12-07_10-42-04_go2w_v1p8_stairh010_bar3_obs16
 参数: required_steps_at_goal=3, stair_step_height=[0.10, 0.12], stair_width_m=1.35, stair_num_steps=10
+观测: actor 2656 = proprio 16 + path 80 + depth 2560（2026-12-07 删掉 distance_to_path，见 architecture §14）
 噪声: v1.6 默认日程（0.67 → 0.55@2200 → 0.368@3600 → 0.25@5500），未设 GO2W_NOISE_STD_FLOOR
+日志: logs/train_stairh010_obs16.log
 ```
+
+> 2026-12-07 10:03 启动的同配置旧 run（`..._scratch`）在 113 轮时被停掉：它用 17 维观测训练，
+> checkpoint 与当前代码不兼容。
 
 - **前 1000 轮**只看趋势：`early_termination` 抬升、`base_contact` 下降、`mean_reward` 上升；
   不要拿绝对 SR 跟老模型比（从 0 起跑）。
@@ -141,7 +146,7 @@ DISPLAY=:1 XAUTHORITY=/run/user/1001/gdm/Xauthority CONDA_ENV_DIR="$ENV_DIR" \
 - **不要并发起第二个 Isaac 仿真**：24 GB 卡，1046 envs 占 13.6–15.7 GB，先启动的会被搞死。
 - **续训会产生多个 `events.out.tfevents.*`**：分析时取 mtime 最新或合并，否则读到续训前的旧曲线。
 - **`--terrain_seed` 不能完全复现瓦片**：只播全局 RNG 不够，跨组横比必须按分档看。
-- **Play 仍随机化低通 α**（U[0.4, 0.9]），同一模型两次不完全一样。
+- **Play 仍随机化低通 α**（B2W/Go2W v1.6 均为 U[0.1, 0.6]），同一模型两次不完全一样。
 - **改代码必须同 commit 更新 `architecture.md` 并在 §14 追加一行**（见 `CLAUDE.md` §1）。
 - **`docs/reports/` 不提交**（已在 `.gitignore`）。
 

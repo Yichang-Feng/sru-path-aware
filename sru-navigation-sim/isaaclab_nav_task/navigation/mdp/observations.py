@@ -568,17 +568,6 @@ def generated_path_local_reshaped(
     return path
 
 
-def distance_to_path(env: ManagerBasedRLEnv, command_name: str = "robot_goal") -> torch.Tensor:
-    """Perpendicular distance from the robot to its planned path, `(num_envs, 1)`.
-
-    Read from the single per-step cache filled by the goal command - calling
-    `MultiPath.get_all_path_metrics` again here would consume the progress accounting of that step.
-    """
-    goal_cmd_generator: RobotNavigationGoalCommand = env.command_manager._terms[command_name]
-    distance, _ = goal_cmd_generator.get_path_metrics()
-    return distance.unsqueeze(-1)
-
-
 def time_normalized(env: ManagerBasedRLEnv, command_name: str = "robot_goal") -> torch.Tensor:
     """Time normalized to the maximum episode length.
 

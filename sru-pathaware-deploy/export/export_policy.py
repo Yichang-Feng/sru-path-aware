@@ -7,7 +7,7 @@ silently mis-slicing the observation on the robot.
 
 The exported interface (see `ActorCriticSRU.export_onnx`):
 
-    inputs : obs (1, 2657), h_in (1, 1, 512), c_in (1, 1, 512)
+    inputs : obs (1, 2656), h_in (1, 1, 512), c_in (1, 1, 512)
     outputs: actions (1, 3), h_out (1, 1, 512), c_out (1, 1, 512)
 
 `actions` are the raw pre-tanh policy outputs: the node applies ``tanh(a) * [1.5, 1.0, 1.0]``.
@@ -35,10 +35,11 @@ DEFAULT_CHECKPOINT = (
 # Must match `B2WNavMDPORunnerCfg.policy` in
 # sru-navigation-sim/isaaclab_nav_task/navigation/config/b2w/agents/rsl_rl_cfg.py (v1.6 layout),
 # cross-checked against the checkpoint: `attn_path_net.pos_encoding.pe (20, 32)` fixes
-# path_length = 20 * 4 = 80, and `attn_image_net.info_proj.0.weight (128, 17)` fixes the near
-# query at 12 proprio + 1 + 4 local = 17, i.e. 5 local points.
-NUM_ACTOR_OBS = 2657  # 17 proprio + 80 path + 2560 depth
-NUM_CRITIC_OBS = 5794  # 17 + 80 + 1 time + 3136 height + 2560 depth
+# path_length = 20 * 4 = 80, and `attn_image_net.info_proj.0.weight (128, 16)` fixes the near
+# query at 12 proprio + 4 local = 16, i.e. 5 local points and no `distance_to_path` slot
+# (removed from the observation on 2026-12-07).
+NUM_ACTOR_OBS = 2656  # 16 proprio + 80 path + 2560 depth
+NUM_CRITIC_OBS = 5793  # 16 + 80 + 1 time + 3136 height + 2560 depth
 NUM_ACTIONS = 3
 ACTOR_HIDDEN_DIMS = [512, 256, 128]
 CRITIC_HIDDEN_DIMS = [512, 256, 128]
@@ -146,7 +147,6 @@ def main() -> None:
             "projected_gravity:3",
             "last_action:3",
             "target_position:4",
-            "distance_to_path:1",
             "target_path:60",
             "target_path_local:20",
             "depth_image:2560",

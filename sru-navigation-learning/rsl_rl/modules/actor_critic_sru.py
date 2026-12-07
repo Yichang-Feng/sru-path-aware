@@ -140,9 +140,14 @@ class ActorCriticSRU(nn.Module):
             num_actor_obs - self.num_image_features * self.num_cameras - path_length
         )
         # Observation layout contract: [vel 3, ang_vel 3, gravity 3, last_action 3,
-        # distance_to_path 1, target_position 4]. The last five proprioceptive slots are the goal
-        # command; the one immediately before them is `distance_to_path`.
-        self.distance_to_path_index = self.actor_proprioceptive_input_dim - 5
+        # target_position 4]. The goal command is the last four proprioceptive slots, and the near
+        # query hands the attention everything before it plus one local path point:
+        # `[prefix (proprio - 4) | local point direction xyz + log(1+d)]`, which is exactly
+        # `actor_proprioceptive_input_dim` wide, like the goal query it shares `info_proj` with.
+        # (`distance_to_path` used to sit between the goal and the path block and made this token
+        # 17 wide; it was removed 2026-12-07 - see docs/specs/architecture.md section 14.)
+        self.goal_block_width = 4
+        self.near_info_prefix_dim = self.actor_proprioceptive_input_dim - self.goal_block_width
         self.critic_proprioceptive_input_dim = (
             num_critic_obs - self.num_height_features - self.num_image_features * self.num_cameras - 1 - path_length
         )
@@ -382,19 +387,16 @@ class ActorCriticSRU(nn.Module):
 
         # Batched attention (process all timesteps at once)
         if self.near_far_attention:
-            # Near query token layout is slot-aligned with the goal query that `info_proj` was
-            # trained on: [proprio 0:12 | distance_to_path | local point direction xyz | local
-            # log(1 + d)]. The goal direction/log-distance slots are replaced, the rest is kept.
+            # The near query is slot-aligned with the goal query that `info_proj` was trained on:
+            # [proprio before the goal | local point direction xyz | local log(1 + d)]. The goal
+            # slots are replaced by the point, and the result is `actor_proprioceptive_input_dim`
+            # wide - `prefix` is `proprio - 4`, never the whole proprio block.
             local_path = path_obs.reshape(-1, self.path_length)[:, -self.local_path_length :]
             local_path = local_path.reshape(-1, self.local_path_points, self.path_input_dim)
-            prefix = other_obs[:, : self.distance_to_path_index]
-            distance_to_path = other_obs[
-                :, self.distance_to_path_index : self.distance_to_path_index + 1
-            ]
+            prefix = other_obs[:, : self.near_info_prefix_dim]
             near_info = torch.cat(
                 [
                     prefix.unsqueeze(1).expand(-1, self.local_path_points, -1),
-                    distance_to_path.unsqueeze(1).expand(-1, self.local_path_points, -1),
                     local_path,
                 ],
                 dim=-1,
@@ -426,9 +428,9 @@ class ActorCriticSRU(nn.Module):
 
         The mask is applied to the *observation* rather than inside attention: the rollout then
         stores the exact input the policy acted on, and PPO's recomputation needs no extra mask
-        bookkeeping. Global path and `distance_to_path` are zeroed; the local path is replaced by
-        fixed forward anchors so the image near query stays in-distribution instead of collapsing
-        into a body-only query; the goal command (the last four proprioceptive slots) is untouched.
+        bookkeeping. The global path is zeroed; the local path is replaced by fixed forward
+        anchors so the image near query stays in-distribution instead of collapsing into a
+        body-only query; the proprioceptive block (including the goal command) is untouched.
 
         Args:
             observations: `(N, num_actor_obs)` policy observation.
@@ -450,7 +452,6 @@ class ActorCriticSRU(nn.Module):
         if self.local_path_length > 0:
             fallback = self.local_path_fallback.to(observations.device, observations.dtype)
             masked[..., local_start:path_end] = fallback
-        masked[..., self.distance_to_path_index] = 0.0
 
         drop = mask.reshape(-1, 1).to(device=observations.device, dtype=torch.bool)
         return torch.where(drop, masked, observations)
@@ -830,11 +831,12 @@ class _ActorCriticSRUExporterSingleCam(nn.Module):
         if self.near_far_attention:
             local_path = path_obs.reshape(-1, self.path_length)[:, -self.local_path_length :]
             local_path = local_path.reshape(-1, self.local_path_points, self.path_input_dim)
-            d_index = self.actor_proprioceptive_input_dim - 5
+            # Near query = [proprio before the goal block | this local point]; the token must stay
+            # `actor_proprioceptive_input_dim` wide (it shares `info_proj` with the goal query).
+            prefix = other_obs[:, : self.actor_proprioceptive_input_dim - 4]
             near_info = torch.cat(
                 [
-                    other_obs[:, :d_index].unsqueeze(1).expand(-1, self.local_path_points, -1),
-                    other_obs[:, d_index : d_index + 1].unsqueeze(1).expand(-1, self.local_path_points, -1),
+                    prefix.unsqueeze(1).expand(-1, self.local_path_points, -1),
                     local_path,
                 ],
                 dim=-1,
@@ -960,11 +962,12 @@ class _ActorCriticSRUExporterDualCam(nn.Module):
         if self.near_far_attention:
             local_path = path_obs.reshape(-1, self.path_length)[:, -self.local_path_length :]
             local_path = local_path.reshape(-1, self.local_path_points, self.path_input_dim)
-            d_index = self.actor_proprioceptive_input_dim - 5
+            # Near query = [proprio before the goal block | this local point]; the token must stay
+            # `actor_proprioceptive_input_dim` wide (it shares `info_proj` with the goal query).
+            prefix = other_obs[:, : self.actor_proprioceptive_input_dim - 4]
             near_info = torch.cat(
                 [
-                    other_obs[:, :d_index].unsqueeze(1).expand(-1, self.local_path_points, -1),
-                    other_obs[:, d_index : d_index + 1].unsqueeze(1).expand(-1, self.local_path_points, -1),
+                    prefix.unsqueeze(1).expand(-1, self.local_path_points, -1),
                     local_path,
                 ],
                 dim=-1,
@@ -1215,11 +1218,12 @@ class _ActorCriticSRUONNXExporterSingleCam(nn.Module):
         if self.near_far_attention:
             local_path = path_obs.reshape(-1, self.path_length)[:, -self.local_path_length :]
             local_path = local_path.reshape(-1, self.local_path_points, self.path_input_dim)
-            d_index = self.actor_proprioceptive_input_dim - 5
+            # Near query = [proprio before the goal block | this local point]; the token must stay
+            # `actor_proprioceptive_input_dim` wide (it shares `info_proj` with the goal query).
+            prefix = other_obs[:, : self.actor_proprioceptive_input_dim - 4]
             near_info = torch.cat(
                 [
-                    other_obs[:, :d_index].unsqueeze(1).expand(-1, self.local_path_points, -1),
-                    other_obs[:, d_index : d_index + 1].unsqueeze(1).expand(-1, self.local_path_points, -1),
+                    prefix.unsqueeze(1).expand(-1, self.local_path_points, -1),
                     local_path,
                 ],
                 dim=-1,
@@ -1323,11 +1327,12 @@ class _ActorCriticSRUONNXExporterDualCam(nn.Module):
         if self.near_far_attention:
             local_path = path_obs.reshape(-1, self.path_length)[:, -self.local_path_length :]
             local_path = local_path.reshape(-1, self.local_path_points, self.path_input_dim)
-            d_index = self.actor_proprioceptive_input_dim - 5
+            # Near query = [proprio before the goal block | this local point]; the token must stay
+            # `actor_proprioceptive_input_dim` wide (it shares `info_proj` with the goal query).
+            prefix = other_obs[:, : self.actor_proprioceptive_input_dim - 4]
             near_info = torch.cat(
                 [
-                    other_obs[:, :d_index].unsqueeze(1).expand(-1, self.local_path_points, -1),
-                    other_obs[:, d_index : d_index + 1].unsqueeze(1).expand(-1, self.local_path_points, -1),
+                    prefix.unsqueeze(1).expand(-1, self.local_path_points, -1),
                     local_path,
                 ],
                 dim=-1,

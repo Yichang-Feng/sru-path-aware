@@ -50,7 +50,7 @@ RULES: tuple[tuple[str, str], ...] = (
     ("rsl_rl/modules/actor_critic_sru.py", "§7 网络"),
     ("rsl_rl/algorithms/mdpo.py", "§8 算法"),
     ("rsl_rl/algorithms/ppo.py", "§8 算法"),
-    ("rsl_rl/runners/", "§8 算法、§9.4 奖励平移"),
+    ("rsl_rl/runners/", "§8 算法、§8.4 奖励平移"),
     ("terrains/", "§3 地形"),
 )
 FALLBACK = "§11 参数速查（并确认 §14 变更记录）"

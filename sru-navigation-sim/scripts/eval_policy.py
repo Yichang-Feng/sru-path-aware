@@ -230,9 +230,9 @@ parser.add_argument(
     default="none",
     help=(
         "Remove the path from the actor's observation the same way training-time path dropout does: "
-        "global path and distance_to_path zeroed, the 5 local points replaced by the fixed forward "
-        "anchors. Use it to ask how much the policy relies on the path (e.g. whether it drives into "
-        "an obstacle because the planned path crosses it)."
+        "global path zeroed, the local points replaced by the fixed forward anchors. Use it to ask "
+        "how much the policy relies on the path (e.g. whether it drives into an obstacle because "
+        "the planned path crosses it)."
     ),
 )
 AppLauncher.add_app_launcher_args(parser)
@@ -1035,17 +1035,32 @@ def main():
 
     if args_cli.ablate_path == "zero":
         _orig_policy = policy
-        _anchors = torch.log1p(torch.tensor([0.4, 0.8, 1.2, 1.6, 2.0], dtype=torch.float32))
+        _ac = (
+            (runner.alg.actor_critic_2 if args_cli.policy_idx == 2 else runner.alg.actor_critic_1)
+            if runner.is_mdpo
+            else runner.alg.actor_critic
+        )
+        # Derive the slices from the model instead of hardcoding them: the path block sits directly
+        # before the depth features, and its last `local_path_length` floats are the local window.
+        # (The old hardcoded 12/17:97 assumed a 17-slot proprio block and went stale when
+        # `distance_to_path` was removed on 2026-12-07.)
+        _path_end = _ac.num_actor_obs - _ac.num_image_features * _ac.num_cameras
+        _path_start = _path_end - _ac.path_length
+        _local_start = _path_end - _ac.local_path_length
+        _n_local = _ac.local_path_points
+        _anchors = torch.log1p(
+            torch.arange(1, _n_local + 1, dtype=torch.float32) * _ac.local_path_horizon_m / max(_n_local, 1)
+        )
 
         def policy(obs_tensor, _orig=_orig_policy):
-            """Training-dropout-equivalent path removal: 17:97 = 80 path dims ([g 15 | l 5] x 4)."""
+            """Training-dropout-equivalent path removal: global path zeroed, local = forward anchors."""
             out = obs_tensor.clone()
-            out[:, 12] = 0.0
-            out[:, 17:77] = 0.0
-            local = out[:, 77:97].view(-1, 5, 4)
-            local.zero_()
-            local[:, :, 0] = 1.0
-            local[:, :, 3] = _anchors.to(out.device)
+            out[:, _path_start:_local_start] = 0.0
+            if _n_local > 0:
+                local = out[:, _local_start:_path_end].view(-1, _n_local, 4)
+                local.zero_()
+                local[:, :, 0] = 1.0
+                local[:, :, 3] = _anchors.to(out.device)
             return _orig(out)
 
         print("[eval] path ablation: zero (dropout-equivalent, local = forward anchors)", flush=True)
@@ -1077,10 +1092,12 @@ def main():
         def patched_image_forward(img, info, near_info=None):
             info = info.clone()
             if query_dir["v"] is not None:
-                # Layout: 12 = distance_to_path, 13:16 = goal direction, 16 = log(1 + distance).
-                info[:, 13:16] = query_dir["v"]
+                # The goal block is the last four proprioceptive slots: direction xyz then
+                # log(1 + distance). Indexing from the end keeps this correct across layouts
+                # (`distance_to_path` was removed from the observation on 2026-12-07).
+                info[:, -4:-1] = query_dir["v"]
                 if not args_cli.query_keep_distance:
-                    info[:, 16] = math.log(lookahead + 1.0)
+                    info[:, -1] = math.log(lookahead + 1.0)
             if near_info is None:
                 return orig_forward(img, info)
             return orig_forward(img, info, near_info)

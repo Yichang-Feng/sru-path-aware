@@ -27,9 +27,9 @@ What it does
   the robot is also slower than 0.25 m/s inside an 0.8 m radius; timeout success judged on the
   timeout step itself
 * horizon -> 90 s (the reward-log normaliser changes with it: `Episode_Reward/* x 90`)
-* observations -> `distance_to_path` (1) and a 2 m local path (5 points, 20 dims) join the global
-  path (60), for both the policy and the critic group; the local points are also the image
-  cross-attention's near query (v1.6)
+* observations -> a 2 m local path (5 points, 20 dims) joins the global path (60), for both the
+  policy and the critic group; the local points are also the image cross-attention's near query
+  (v1.6). `distance_to_path` was an observation until v1.8 rev 9; it is reward/gating state only now.
 """
 
 from __future__ import annotations
@@ -209,12 +209,12 @@ def apply_path_aware_v2(
             noise=DeltaTransformPathNoiseCfg(rotation=0.05, translation=0.15, noise_prob=0.1, remove_dist=False),
         )
 
-    def distance_term():
-        return ObsTerm(func=mdp.distance_to_path, params={"command_name": "robot_goal"})
-
+    # v1.8 rev 9 (2026-12-07): `distance_to_path` is **not** an observation any more. It is the 3D
+    # offset of the base from the planned polyline, and on the robot that number is only as good as
+    # the map<->odom alignment (a frame offset showed up as a ~3 m "off path" verdict right after
+    # latching a path). Everything the policy needs about the route is in the 15 global + 5 local
+    # points, which are already expressed in the body frame. The reward and the path gating still
+    # compute the distance internally (`Metrics/robot_goal/distance_to_path` is still logged) -
+    # only its 1-dim observation slot is gone. Proprioceptive block: 3+3+3+3+4 = 16.
     for group in (env_cfg.observations.policy, env_cfg.observations.critic):
-        insert_obs_terms(
-            group,
-            before={"distance_to_path": distance_term()},
-            after={"target_path_local": local_path_term()},
-        )
+        insert_obs_terms(group, after={"target_path_local": local_path_term()})

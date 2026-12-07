@@ -136,12 +136,14 @@ def forward(model, obs: torch.Tensor, patch: dict | None = None, reset: bool = T
         local = path[:, -model.local_path_length :].reshape(
             -1, model.local_path_points, model.path_input_dim
         )
-        prefix = proprio[:, : model.distance_to_path_index]
-        d_path = proprio[:, model.distance_to_path_index : model.distance_to_path_index + 1]
+        # Same near token as `ActorCriticSRU.process_actor_input`: the proprio prefix before the
+        # goal block plus this local point. (`distance_to_path` is not an observation any more;
+        # this probe's v1.5 checkpoint keeps it as the last proprio slot, but the branch below is
+        # only reached with near/far attention, which a v1.5 checkpoint does not have.)
+        prefix = proprio[:, : model.near_info_prefix_dim]
         near_info = torch.cat(
             [
                 prefix.unsqueeze(1).expand(-1, model.local_path_points, -1),
-                d_path.unsqueeze(1).expand(-1, model.local_path_points, -1),
                 local,
             ],
             dim=-1,
