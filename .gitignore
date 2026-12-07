@@ -17,3 +17,6 @@ videos/
 
 # Research papers (keep locally, not in git)
 *.pdf
+
+# Analysis reports stay local (2026-12-07)
+docs/reports/

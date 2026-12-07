@@ -667,7 +667,7 @@ pay  = delta / dt                         （再乘 dt 抵消）
 （rev 1）在 1100 轮把成功率从 0.43 打到 0.07；直接上 8 步（rev 2）15 轮内打到 0.005。而"该不该升档"
 这个判断在探索噪声下也读不出来（σ≈0.6 时 8 步驻留只有约 0.2 % 的采样能完成，见 §10.2）。所以
 **档位由人决定**：`GO2W_DWELL_STEPS=3/4/5/...` 设定训练门槛，每档跑完用确定性评测判一次，再决定是否
-升下一档；一次升 1 步（每步约 −20~25 %）比 3→5（−40 %）平缓得多。评测/Play 永远按 8 步打分。
+升下一档；一次升 1 步（每步约 −20~25 %）比 3→5（−40 %）平缓得多。评测/Play 从 rev 8 起按 **3 步**打分。
 
 ### 9.5 终端经济学（设计意图）
 
@@ -704,7 +704,7 @@ action_rate/lateral   ~-2
 
 | term | `time_out` | 触发 | 价格 |
 |---|---|---:|---:|
-| `early_termination`（成功） | **True** | 连续 8 步在 0.8 m 内**且速度 < 0.25 m/s** | 不罚 |
+| `early_termination`（成功） | **True** | 连续 `required_steps_at_goal` 步（当前 **3**，rev 8）在 0.8 m 内**且速度 < 0.25 m/s** | 不罚 |
 | `time_out` | **True** | 450 步 | −50 |
 | `terrain_fall` | **True** | z < −2.0 m | 不罚（本任务**从不触发**） |
 | `base_contact` | False | base/hip/thigh 接触力 > 1.0 | −50 |
@@ -715,7 +715,7 @@ action_rate/lateral   ~-2
 
 ### 10.2 成功判据
 
-连续 **8 步**（1.5 s）在目标 **0.8 m** 内，**且每一步都必须慢于 0.25 m/s**，离开或超速即计数归零
+连续 **`required_steps_at_goal` 步**（当前 **3 步 = 0.6 s**，rev 8；此前为 8 步 = 1.5 s）在目标 **0.8 m** 内，**且每一步都必须慢于 0.25 m/s**，离开或超速即计数归零
 （`at_goal_navigation(reset_on_exit=True, speed_threshold=GOAL_STOP_SPEED_MPS)`，由
 `config/path_aware.py` 统一写入；legacy Go2W 任务才用默认 `speed_threshold=0.0` 关掉速度门）。超时那一步即使人在圈内**也不算成功**
 （`strict_success=True`），只记在 `metrics/in_goal_at_timeout`。
@@ -739,6 +739,12 @@ action_rate/lateral   ~-2
 
 判读流程：跑一档 → 停训 → `eval_policy.py` 在 Play 和训练配置下各评一次（固定 8 步判据）→ 满意才把
 `GO2W_DWELL_STEPS` 加 1 续训。完整操作手册与判定线见 `docs/ops/training_strategy_v1p8_2026-12-05.md`。
+
+**rev 8（2026-12-07）：门槛降到 3 步，训练与评测同一口径。** 部署时"是否到点"由**定位直接判定并停止
+输出**，不再需要策略自己"停稳 1.5 s"，所以 8 步驻留被搁置：训练用 `GO2W_DWELL_STEPS=3`，`_PLAY` 也把
+`required_steps_at_goal` 显式置为 **3**（`eval_policy.py --goal_dwell_steps 8` 仍可临时回到旧口径）。
+已知代价：门槛与部署门槛不一致时，策略会精确停在门槛步数（4 步档实测"停 4 步就走"，Play 最久驻留
+中位从 7 掉到 3），所以这一版把两边都对齐到 3。
 
 > 历史背景（保留）：DreamWaQ 低层在低速段有**死区**（开环实测：指令 0.4 m/s 只走 0.014 m/s），
 > "到点后几乎不动"在动作空间里占很宽的一片，随机策略早期就能碰巧凑满 8 步并被强化；rl_sar 低层近似
@@ -904,3 +910,4 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **v1.8-stair-width** | （本次） | Go2W v1.6 楼梯宽度支持手动分档：训练任务 `__post_init__` 读 `GO2W_STAIR_WIDTH=<米>` 覆盖 `stairs_cfg.stair_width_m`，`_PLAY` 在最后强制回 1.35 m（防止课程阶段的宽楼梯泄漏进评测）。动机（2026-12-06）：纯楼梯评测 `model_3999` SR 0.220、58 % 超时（超时局 50 % 的步数在原地不动），加宽到 2.0 m 后超时降到 24 % 但早终止从 20 % 升到 46 %、SR 仅 0.299——窄走廊放大了"停在楼梯前"，而爬升技能本身不足。计划先在 2.0 m 学会爬升、再窄回 1.35 m。新增单测 `test_v18_stair_width_is_staged_by_hand_and_never_leaks_into_eval` |
 | **v1.8-stairs-path-fix** | （本次） | 三个与"楼梯上不去 / 路径穿墙"直接相关的修复（2026-12-07，Isaac Play 观察驱动）。① **stairs 瓦片不再生成坑**：`_add_stairs` 的散落障碍改为 `is_pit=False`（`make_random_obstacle` 默认 15 % 概率出负障碍，实测 20/20 个 stairs 瓦片带坑，最深 −2.25 m，一个离平台 0.1 m）。② **PRM free_mask 去掉绝对高度上限**：`[0, PLATFORM_MAX=205]`（1.025 m）是按 5 级×0.2 m 台阶写的，Go2W v1.6 平台在 1.55–1.98 m，实测 100 % 平台格 + 74 % 踏面格被判成非自由 → PRM 不撒点，目标节点被 `is_traversable` 用一条长直线弦连到下层节点、stairs `invalid_frac` 0.64。有 `_height_field_obstacle_mask` 时只用"高度 ≥ GROUND_MIN 且非障碍"，无掩码的老环境保留旧上限。③ **A* 失败的直线兜底不再支付 progress**：`a_star_failed` 原来只是指标，现在 `_v2_path_metrics` 在它为真时把 progress 置 0，避免奖励"沿穿墙直线前进"（观察到的直接撞墙/走下高台）。新增单测 `test_v18_ten_step_stair_platform_is_free_and_reachable`、`test_v18_stairs_tiles_never_get_pits`、`test_v18_a_star_failure_path_pays_no_progress`（三条均在旧实现上验证失败），共 77 条通过 |
 | **v1.8-stair-height** | （本次） | Go2W v1.6 台阶高度支持手动分档：训练任务读 `GO2W_STAIR_STEP_MIN` / `GO2W_STAIR_STEP_MAX` 覆盖 `stairs_cfg.stair_step_height_min/max`，`_PLAY` 在最后把宽度钉回 1.35 m、步高钉回 0.15–0.20 m（防泄漏）。用途（2026-12-07）：路径侧修好后三个模型纯楼梯仍是 0.180–0.225，说明卡在爬升技能本身；先用 0.10–0.12 m 低台阶确认能否学出爬升，再抬回部署高度。宽度不加宽、噪声不动。新增单测 `test_v18_stair_height_is_staged_by_hand_and_never_leaks_into_eval`（已在旧实现上验证失败），共 78 条通过 |
+| **v1.8-dwell3-play** | （本次） | **门槛统一降到 3 步**：训练用 `GO2W_DWELL_STEPS=3`，`_PLAY` 把 `required_steps_at_goal` 从 `None`（=8 步）改为显式 **3**，Play/评测从此按 3 步判成功（`eval_policy.py --goal_dwell_steps 8` 仍可回到旧口径）。依据（2026-12-07）：部署时由定位直接判定到点并停止输出，8 步驻留不再是要学的能力；而训练门槛低于部署门槛会让策略精确停在门槛步数（4 步档实测"停 4 步就走"），所以训练与评测必须同一口径。更新 `test_v18_dwell_bar_is_staged_by_hand_and_never_leaks_into_eval`，新增 `test_v18_play_judges_the_three_step_bar`，共 79 条通过 |

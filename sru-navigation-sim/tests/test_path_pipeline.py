@@ -1792,7 +1792,7 @@ def test_v18_dwell_curriculum_raises_the_bar_only_after_the_policy_meets_it():
 
 
 def test_v18_dwell_bar_is_staged_by_hand_and_never_leaks_into_eval(monkeypatch):
-    """v1.8 rev 4 - `GO2W_DWELL_STEPS` sets the training bar by hand; Play always judges 8 steps.
+    """v1.8 rev 4 - `GO2W_DWELL_STEPS` sets the training bar by hand; Play judges 3 steps (rev 8).
 
     Automatic promotion was measured to be a price cut, not a difficulty step: `goal_dwell_progress`
     pays `bonus / required_steps_at_goal` per new dwell step, so 3 -> 5 takes 8.33 -> 5.0 and the
@@ -1823,8 +1823,8 @@ def test_v18_dwell_bar_is_staged_by_hand_and_never_leaks_into_eval(monkeypatch):
     )
 
     play = Go2WNavigationEnvCfg_PathAwareV1p6_PLAY()
-    assert play.commands.robot_goal.required_steps_at_goal is None, (
-        "a staged training bar must never leak into evaluation, even with the variable still exported"
+    assert play.commands.robot_goal.required_steps_at_goal == 3, (
+        "evaluation judges the 3-step bar (rev 8); a staged training bar must not leak into it"
     )
     assert play.curriculum.dwell_steps_curriculum is None
 
@@ -2051,3 +2051,19 @@ def test_v18_stair_height_is_staged_by_hand_and_never_leaks_into_eval(monkeypatc
     assert play_stairs.stair_step_height_max == pytest.approx(0.20), (
         "a staged training height must never leak into evaluation"
     )
+
+
+def test_v18_play_judges_the_three_step_bar(monkeypatch):
+    """v1.8 rev 8 - Play/Eval judge 3 steps; deployment hard-stops on localization.
+
+    The 8-step (1.5 s) dwell was a stand-in for "the robot really arrived". Deployment stops the
+    policy from the localization estimate instead, so the bar is parked at 3 steps in both training
+    and evaluation. A shell that still exports `GO2W_DWELL_STEPS` must not leak into Play.
+    """
+    from isaaclab_nav_task.navigation.config.go2w.navigation_env_cfg import (
+        Go2WNavigationEnvCfg_PathAwareV1p6_PLAY,
+    )
+
+    monkeypatch.setenv("GO2W_DWELL_STEPS", "6")
+    play = Go2WNavigationEnvCfg_PathAwareV1p6_PLAY()
+    assert play.commands.robot_goal.required_steps_at_goal == 3

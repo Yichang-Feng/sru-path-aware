@@ -702,11 +702,12 @@ class Go2WNavigationEnvCfg_PathAwareV1p6_PLAY(Go2WNavigationEnvCfg_PathAwareV1p6
         self.events.push_robot = None
         self.commands.robot_goal.debug_vis = True
         self.episode_length_s = 60.0
-        # Playback and evaluation always judge the FINAL dwell bar (8 steps). Training runs it too
-        # unless `GO2W_DWELL_STEPS` staged it lower, so the assignment stays explicit: a staged
-        # training run must never be able to lower the criterion every reported number is measured
-        # against, and a shell that still exports the variable must not leak into an evaluation.
-        self.commands.robot_goal.required_steps_at_goal = None
+        # Playback and evaluation judge the 3-step bar (2026-12-07). Deployment hard-stops on the
+        # localization estimate of "arrived", so the policy is no longer asked to hold an 8-step
+        # (1.5 s) dwell; training runs the same 3 steps (`GO2W_DWELL_STEPS=3`). The assignment stays
+        # explicit: a shell that still exports `GO2W_DWELL_STEPS` must not leak into an evaluation.
+        # `--goal_dwell_steps` on `eval_policy.py` overrides it when an older bar is needed.
+        self.commands.robot_goal.required_steps_at_goal = 3
         self.curriculum.dwell_steps_curriculum = None
         # A staged training shell must not leak an easier staircase into evaluation: width and step
         # height are pinned back to the deployment geometry.
