@@ -5,6 +5,9 @@
 
 """RSL-RL agent configurations for Go2W navigation tasks (SRU-Odin 5-Phase Curriculum)."""
 
+import math
+import os
+
 from isaaclab.utils import configclass
 
 from isaaclab_nav_task.navigation.config.rl_cfg import (
@@ -88,6 +91,28 @@ class Go2WNavMDPORunnerPathAwareV1p6Cfg(B2WNavMDPORunnerCfg):
     wandb_project = "isaaclab_nav_go2w"
     experiment_name = "go2w_navigation_mdpo_pathaware_v1p6"
     max_iterations = 6000
+
+    def __post_init__(self):
+        super().__post_init__()
+        # v1.8 rev 5 (2026-12-06): low-noise arm for the stairs. v1.6's ceiling bottoms out at
+        # sigma 0.25 (ln 0.25 = -1.3863) and holds there from iteration 5500. `GO2W_NOISE_STD_FLOOR`
+        # lowers that floor — and `log_std_max_final`, which is the value a resumed run at an
+        # iteration past `log_std_anneal_end` actually sees — to the given std, e.g. 0.15.
+        #
+        # Why: the action noise is added to all three velocity dimensions in pre-tanh units with
+        # `policy_scaling = [1.5, 1.0, 1.0]`, so a sigma of 0.25-0.37 is 0.25-0.37 m/s of lateral
+        # command and rad/s of yaw command per step. On the 1.35 m staircase the 1 N
+        # `base_contact` termination (base + .*hip + .*thigh) fires on the first brush with a side
+        # wall, so under the v1.6 schedule stair attempts are sampled almost only as failures and
+        # the policy learns to avoid the staircase instead of learning to climb it. Unset = v1.6
+        # exactly (no behavioural change for every existing run).
+        _std_floor = os.environ.get("GO2W_NOISE_STD_FLOOR", "").strip()
+        if _std_floor:
+            _log_floor = math.log(max(float(_std_floor), 1e-6))
+            self.policy.log_std_max = _log_floor  # the actor's first rollout, before update() moves the wall
+            self.algorithm.log_std_max_final = _log_floor
+            self.algorithm.log_std_tail_max = _log_floor
+            self.algorithm.log_std_tail_start = 0  # tail disabled; the main schedule holds the floor
 
 
 @configclass

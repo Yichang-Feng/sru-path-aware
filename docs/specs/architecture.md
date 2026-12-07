@@ -148,6 +148,17 @@ door_width_m / door_wall_thickness_m`，默认 5 / 20 / 0.2 / 0.2 / false / 0 / 
   0.25 m 较困难；旧的开环探针（`scripts/probe_go2w_v1p6_stairs_lowlevel.py`，恒定 vx、不修正
   朝向）会把"上台阶时机身偏航、几级后斜着蹭侧墙"误判成"只能上第一步"，因此低估了能力。
   `_sample_stair_step_height` 在 `max ≤ 0.20` 时改为在 `[min, max]` 均匀采样（避免空的陡峭区间）；
+- **2026-12-06：楼梯宽度可手动分档**（`GO2W_STAIR_WIDTH`，训练任务读取；`_PLAY` 强制回 1.35 m）。
+  1.35 m 净宽在 PRM 的 4 格（0.4 m）padding 下只剩约 0.55 m 的可规划宽度；纯楼梯评测 1.35 m
+  时 SR 0.220、58 % 超时（超时局冻结比例 0.5），加到 2.0 m 超时降到 24 % 但早终止升到 46 %、
+  SR 仅 0.299。宽度课程的做法是先在 2.0 m 学会爬升，再手动窄回 1.35 m。
+- **2026-12-07：台阶高度可手动分档**（`GO2W_STAIR_STEP_MIN` / `GO2W_STAIR_STEP_MAX`，训练任务读取；
+  `_PLAY` 强制回部署几何 0.15–0.20 m，宽度同时钉回 1.35 m）。用途：先用 0.10–0.12 m 的低台阶
+  确认策略能否学出爬升步态，再手动抬回部署高度。宽度不加宽。
+- **2026-12-07：stairs 瓦片不再放坑**。`_add_stairs` 的散落障碍走 `make_random_obstacle`，
+  后者默认有 15% 概率生成**负障碍（坑）**；实测 **20/20** 个 stairs 瓦片都带坑
+  （最深 −2.25 m），其中一个离平台边缘只有 0.1 m。现在 `is_pit=False`，stairs 瓦片只留墙/柱。
+  坑属于 `pits` 子地形。
 - 新增 `doors` 子地形（proportion 0.10）：整面墙 + **1.1 m 门洞**；生成器把门中心线两个节点写进
   `height_field_door_points`，PRM 强制配对——纯随机采样无法穿 1.0–1.2 m 的门（v1.5 方案 §0.5）；
 - 比例调整为 maze .30 / non_maze .20 / stairs .25 / pits .15 / doors .10。
@@ -253,11 +264,18 @@ B2W 与 Go2W 的 path-aware 任务（V2 / V1p6）都用 `path_pipeline = "v2"`�
 
 ### 4.2 生成
 
-1. **free_mask**：`[GROUND_MIN, PLATFORM_MAX] = [0, 205]`（高度单位，×0.005 = 0~1.025 m）
-   **再减去生成器的障碍物掩码** `~_height_field_obstacle_mask`。
-   台阶踏面（40/80/120/160）与抬高平台（200）都在高度带里——v1.1 之前用的是
-   `ground(0–10) | platform(195–205)`，把整条台阶从可通行集里剔掉了，导致 stairs 瓦片的
-   invalid 段数高达 8.14（修复后 0.95）。
+1. **free_mask**：高度下界 `GROUND_MIN = 0`（排除坑），**再减去生成器的障碍物掩码**
+   `~_height_field_obstacle_mask`；**有掩码时不再施加绝对高度上限**。
+   v1.1 用的是 `[0, PLATFORM_MAX = 205]`（0–1.025 m），那是按 **5 级 × 0.2 m** 的台阶写的。
+   Go2W v1.6 是 **10 级 × 0.15–0.20 m**，平台在 **1.55–1.98 m（309–396 单位）**：实测
+   **100% 的平台格、74% 的踏面格**都在 `PLATFORM_MAX` 之上（2026-12-07）。后果是上层踏面和
+   整个平台不在 free 空间、PRM 不在那里撒点；`reset_start_goal` 把**目标点本身**插成节点后，用
+   `is_traversable`（只查高度差与 padding，**不查 free 空间**）把它连到最近的几个下层节点——
+   于是一条**长直线弦**从平台穿过整条楼梯落到底部（观感就是"路径一条直线穿过去"；实测旧数据里
+   规划长度中位数是直线距离的 1.36 倍，只有 9.5 % 退化成纯直线，多数是"下段正常 + 上段一条弦"）。
+   同时这些格 clearance = 0、`segment_passable` 全判无效（stairs 的 `invalid_frac` 0.64 正是这条）。这套地形的楼梯**本来就比墙高**（2.0 m vs 1.5 m），
+   绝对上限不可能对，生成器的障碍掩码才是权威（v1.5 的理由）。没有掩码的老环境仍走
+   `[0, PLATFORM_MAX]` 兜底。
    **v1.5 修掉的漏洞**：单靠高度判据时，障碍物（`1.5 m × U(0.5,1.5) = 0.75–2.25 m`）
    里 **≤1.025 m 的那约 18% 对规划是"自由"的**，clearance / 噪声幅度 / pinch / 阻塞事件落点
    全按"这里空着"处理，路径可以被推着穿过低障碍物。现在 `terrains/patches.py` 在
@@ -270,6 +288,10 @@ B2W 与 Go2W 的 path-aware 任务（V2 / V1p6）都用 `path_pipeline = "v2"`�
    `noise_clearance_frac = 0.5`，5 次重采样拒绝），**端点锁定**。
 6. **阻塞事件**：`block_prob` 0.15 → 0.30 线性爬升（2000 轮），在路径中段注入一段不可行的局部段。
 7. **稠密化**：沿平滑后折线重采样成 64 个点，供进度记账使用。
+8. **A* 失败 = 直线兜底，不产生信用**：`GlobalPath.a_star_failed` 原来只作为
+   `Metrics/a_star_failed_frac` 暴露出来。v1.8 起 `_v2_path_metrics` 在该标志为真时把 progress
+   支付置 0——否则策略会被奖励"沿一条穿墙/掉平台的直线前进"，而策略本身没有识别坏路径的能力
+   （2026-12-07 观察：直线穿墙时直接撞墙、直接走下高台）。
 
 ### 4.3 可通行性判定
 
@@ -566,6 +588,14 @@ anneal start 从 600 提前到 300。从零训练时熵奖励会把 `log_std` �
 `ln(0.25) = −1.386` @5500 并保持。只改尾段，0→3600 的主日程不变；Go2W PathAwareV2 把
 `log_std_tail_start` 置 0（关闭）。
 
+**v1.8 低噪声臂（2026-12-06，`GO2W_NOISE_STD_FLOOR`）**：Go2W v1.6 runner 支持用环境变量把
+**墙的下限**改成任意 σ（写进 `log_std_max_final` 与 `log_std_tail_max`，并关闭尾段）。
+`log_std` 在采样前是硬夹取（`actor_critic_sru.py` 里 `clamp(log_std, max=log_std_max)` 再 `exp`），
+所以续训的第一个 iteration 就生效。动机：动作噪声加在三个速度维的 pre-tanh 单位上、
+`policy_scaling = [1.5, 1.0, 1.0]`，σ 0.25–0.37 就是每步 0.25–0.37 m/s 的侧向指令和 rad/s 的偏航指令；
+1.35 m 楼梯两侧有墙、`base_contact` 在 base/hip/thigh 上 1 N 就终止，噪声下一次蹭墙就结束回合，
+楼梯样本因此几乎只以失败被采样，策略学到的是"别上楼梯"。不设该变量时与 v1.6 逐字相同。
+
 ### 8.4 奖励平移
 
 `reward_shifting_value = 0.05`：MDPO runner 在算 GAE 前给每一步奖励 `+0.05`，
@@ -770,11 +800,13 @@ Go2W v1.6 : runner 与 B2W 完全相同（seed 60, 6000 it）| env 与 B2W 完�
 深度空洞  : real-mask replay（actor-only，VAE 前；p_active .7，stairs .6，severe 0；5374 帧，
             door 组按 0°→16° 重投影；1 帧/秒 = advance_every_steps 5）
 楼梯      : Go2W v1.6 stairs 10×0.30 m 踏面、步高 0.15–0.20 m、平台 1.5–2.0 m、净宽 1.35 m、
-            两侧墙（B2W 仍为 0.15–0.18 m）；doors 1.1 m 门洞（PRM 门节点）
+            两侧墙（GO2W_STAIR_WIDTH 可临时加宽，GO2W_STAIR_STEP_MIN/_MAX 可临时降低台阶，
+            v1.8 rev 6/7；Play 强制回 1.35 m + 0.15–0.20 m）（B2W 仍为 0.15–0.18 m）；doors 1.1 m 门洞（PRM 门节点）
 低层      : Go2W = rl_sar robot_lab（Kp 20 / Kd 0.5，0.5/0.8/−1.5 @0.38 m）| B2W = policy_b2w_new_2.pt
 算法      : MDPO ×2, distill 0.02 | PPO clip .2 / value clip 5.0 | γ .999 / λ .95
             LR 1e-3→1e-4 (cosine) | entropy .001→0 (hold 400, span 2600)
             σ 上界 −0.4（保持到 300）→ −0.6 @2200 → −1.0 @3600 → −1.386 @5500（续训尾段）
+            Go2W 可用 GO2W_NOISE_STD_FLOOR=<σ> 把 3600 之后的下限改为 ln σ（v1.8 rev 5）
 路径      : 类别 [.60,.25,.05,.10] | padding 0.31 m | 门 0.8/1.2/max(1.6,·)
             记账 SYNC 1.0 m/步, CONT_TOL 0.5, PAY_CAP 1.5
 训练规模  : 1046 envs ≈ 13.6 GB 显存（24 GB 卡上不要并发第二个 sim）
@@ -868,3 +900,7 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **v1.8-curriculum-off** | （本次） | **驻留课程关闭**（`Go2WNavigationEnvCfg_PathAwareV1p6` 不再注册 `dwell_steps_curriculum`，训练直接从部署判据 8 步起步；term 代码与单测保留）。依据：① `model_1000` 在 8 步判据下 SR **0.755**（200 局，`docs/evals/go2w_v1p8_1000_dwell8_90s.md`），训练侧 0.47 是口径差（stairs 占比 0.25 vs 评测 13.5 %、训练开噪声与外推力）；② 第 1100 轮 3 → 5 升档把 `goal_dwell_progress` 收入砍 40 %，成功率 24 步内 0.43 → 0.27、1336 轮 0.07，800 轮后仍在"放弃"均衡（time_out 0.48 / base_contact 0.39 / mean_reward −44），继续训练无望。训练与评测自此同一口径。单测 71 条通过 |
 | **v1.8-dwell-price** | （本次） | **驻留势函数分段定价**（`goal_dwell_progress(shape_steps=3)`，Go2W path-aware 启用）：前 3 步每步 25/3，第 4 步起每步 25/8，3 步停住拿满 25、完整 8 步拿 40.625（默认 `shape_steps=None` 时价仍是 `bonus/required_steps`，B2W/legacy 不变）。依据：关闭课程后直接按 8 步续训（rev 2），price 3.125/步，训练侧成功率 15 步内 0.48 → **0.005**、`time_out` 0.59、`mean_reward` −50；而同一 checkpoint 在**训练配置**下确定性推理、8 步判据 SR = **0.530**（100 局，`docs/evals/go2w_v1p8_1000_traincfg_bar8.md`）。结论：8 步不是天花板，训练期塌陷来自探索噪声（`mean_noise_std ≈ 0.62`）让 1.5 s 驻留几乎不可能成功——此时唯一可学的信号就是稠密信用，而升门槛恰好把它砍了 62.5 %。单测 72 条通过 |
 | **v1.8-dwell-manual** | （本次） | **驻留奖励改回原样 + 门槛改为手动分档**（撤销 rev 3 的 `shape_steps` 分段定价：`goal_dwell_progress` 恢复为每步 `bonus / required_steps_at_goal`、每档总额 25）。新增 `RobotNavigationGoalCommandCfg.required_steps_at_goal`（`None` = 按 `GOAL_DWELL_TIME_S` 推出 8 步），训练任务从环境变量 `GO2W_DWELL_STEPS` 取值，`_PLAY` 显式置回 `None` 防泄漏。理由：自动课程（rev 1）在 1100 轮升 3 → 5 时把驻留收入砍 40 %、成功率 0.43 → 0.07；且升档判据在探索噪声下读不出来（σ≈0.6 时 8 步驻留采样完成率约 0.2 %，而确定性推理 SR 0.530 / Play 0.755）。改为一档一跑、每档用确定性评测判定后再升 1 步（每次约 −20~25 %）。单测 72 条通过 |
+| **v1.8-noise-floor** | （本次） | Go2W v1.6 runner 新增 `GO2W_NOISE_STD_FLOOR=<σ>`：把 `log_std_max_final` 与 `log_std_tail_max` 设为 `ln σ`、关闭续训尾段，即从当前 iteration 起把动作噪声墙压到该 σ（`log_std` 在采样前硬夹取，续训第一步就生效）；不设时与 v1.6 逐字相同。动机（2026-12-06）：动作噪声加在三个速度维的 pre-tanh 单位上、`policy_scaling=[1.5,1,1]`，σ 0.25–0.37 等于每步 0.25–0.37 m/s 侧向与 rad/s 偏航；1.35 m 楼梯两侧有墙，`base_contact`（base/hip/thigh，1 N）一蹭就终止，楼梯样本几乎只以失败被采样，策略学成"回避楼梯"而非"爬楼梯"。因此不能拿当前策略的楼梯 SR 当能力上限，需在低噪声下重训后再评。新增单测 `test_v18_noise_floor_override_lowers_the_ceiling` |
+| **v1.8-stair-width** | （本次） | Go2W v1.6 楼梯宽度支持手动分档：训练任务 `__post_init__` 读 `GO2W_STAIR_WIDTH=<米>` 覆盖 `stairs_cfg.stair_width_m`，`_PLAY` 在最后强制回 1.35 m（防止课程阶段的宽楼梯泄漏进评测）。动机（2026-12-06）：纯楼梯评测 `model_3999` SR 0.220、58 % 超时（超时局 50 % 的步数在原地不动），加宽到 2.0 m 后超时降到 24 % 但早终止从 20 % 升到 46 %、SR 仅 0.299——窄走廊放大了"停在楼梯前"，而爬升技能本身不足。计划先在 2.0 m 学会爬升、再窄回 1.35 m。新增单测 `test_v18_stair_width_is_staged_by_hand_and_never_leaks_into_eval` |
+| **v1.8-stairs-path-fix** | （本次） | 三个与"楼梯上不去 / 路径穿墙"直接相关的修复（2026-12-07，Isaac Play 观察驱动）。① **stairs 瓦片不再生成坑**：`_add_stairs` 的散落障碍改为 `is_pit=False`（`make_random_obstacle` 默认 15 % 概率出负障碍，实测 20/20 个 stairs 瓦片带坑，最深 −2.25 m，一个离平台 0.1 m）。② **PRM free_mask 去掉绝对高度上限**：`[0, PLATFORM_MAX=205]`（1.025 m）是按 5 级×0.2 m 台阶写的，Go2W v1.6 平台在 1.55–1.98 m，实测 100 % 平台格 + 74 % 踏面格被判成非自由 → PRM 不撒点，目标节点被 `is_traversable` 用一条长直线弦连到下层节点、stairs `invalid_frac` 0.64。有 `_height_field_obstacle_mask` 时只用"高度 ≥ GROUND_MIN 且非障碍"，无掩码的老环境保留旧上限。③ **A* 失败的直线兜底不再支付 progress**：`a_star_failed` 原来只是指标，现在 `_v2_path_metrics` 在它为真时把 progress 置 0，避免奖励"沿穿墙直线前进"（观察到的直接撞墙/走下高台）。新增单测 `test_v18_ten_step_stair_platform_is_free_and_reachable`、`test_v18_stairs_tiles_never_get_pits`、`test_v18_a_star_failure_path_pays_no_progress`（三条均在旧实现上验证失败），共 77 条通过 |
+| **v1.8-stair-height** | （本次） | Go2W v1.6 台阶高度支持手动分档：训练任务读 `GO2W_STAIR_STEP_MIN` / `GO2W_STAIR_STEP_MAX` 覆盖 `stairs_cfg.stair_step_height_min/max`，`_PLAY` 在最后把宽度钉回 1.35 m、步高钉回 0.15–0.20 m（防泄漏）。用途（2026-12-07）：路径侧修好后三个模型纯楼梯仍是 0.180–0.225，说明卡在爬升技能本身；先用 0.10–0.12 m 低台阶确认能否学出爬升，再抬回部署高度。宽度不加宽、噪声不动。新增单测 `test_v18_stair_height_is_staged_by_hand_and_never_leaks_into_eval`（已在旧实现上验证失败），共 78 条通过 |

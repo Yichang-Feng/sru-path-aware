@@ -183,17 +183,24 @@ class Prm:
     def compute_free_mask(self):
         """Mark cells that are valid ground or walkable elevation (i.e. safe to route through).
 
-        The range is `[GROUND_MIN, PLATFORM_MAX]` rather than `ground OR platform`: a staircase's
-        treads sit at 40/80/120/160 height units, so the old `(0..10) | (195..205)` union left every
-        riser and tread between the two bands **outside the free mask**. The clearance map is built
-        from this mask, so on a stairs tile the whole flight had clearance 0, every path segment
-        crossing it was flagged impassable (`seg_passable = False` on ~58% of segments, see
-        `docs/reports/v1p1_p0_diagnosis.md` D3) and the payment gate widened to 1.6 m right where the robot
-        must stay exact. Walls sit at 300 units and pits below 0, so a single upper bound at
-        `PLATFORM_MAX` still excludes both.
+        The lower bound is `GROUND_MIN`: pits are negative and must never be routed through. The
+        **upper** bound used to be `PLATFORM_MAX` (1.025 m), which is exactly the 5-step staircase
+        (`STAIRS.NUM_STEPS * STEP_HEIGHT_METERS = 1.0 m`) the constant was written for. Go2W v1.6
+        runs a 10-step 0.15-0.20 m staircase, so its platform sits at **1.55-1.98 m** - above the
+        ceiling - and the top half of every flight plus the whole platform fell outside the free
+        mask. Measured on the real terrain (2026-12-07): 100 % of platform cells and 74 % of the
+        walkable stair cells were non-free, so the roadmap had no nodes there, A* could not connect
+        the ground to a platform goal, and the pipeline fell back to a straight start->goal segment
+        (the "straight line through the staircase" in the viewer); every segment above 1.025 m also
+        reported clearance 0 and was marked invalid/relaxed.
+
+        When the terrain generator's obstacle mask is available it is the authority on what is a
+        wall/pillar/pit (see the v1.5 note below), so no absolute height ceiling is applied: this
+        task's stairways are legitimately taller than its walls (2.0 m vs 1.5 m). The height band
+        survives only as a fallback for environments without the mask.
         """
         h = self.height_map
-        free = (h >= THRESHOLDS.GROUND_MIN) & (h <= THRESHOLDS.PLATFORM_MAX)
+        free = h >= THRESHOLDS.GROUND_MIN
         # v1.5: subtract the obstacles the generator actually placed. The height range above is a
         # *walkable height* test, and obstacle heights (1.5 m x U(0.5, 1.5) = 0.75-2.25 m) overlap
         # it: the ~18% below 1.025 m used to read as free space, so clearance, the noise amplitude,
@@ -201,6 +208,8 @@ class Prm:
         obstacle = getattr(self, "obstacle_mask", None)
         if obstacle is not None:
             free = free & ~obstacle.to(free.device).bool()
+        else:
+            free = free & (h <= THRESHOLDS.PLATFORM_MAX)
         self.free_mask = free
 
     def compute_padding_mask(self):

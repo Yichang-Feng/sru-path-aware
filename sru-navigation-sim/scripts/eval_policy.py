@@ -57,6 +57,17 @@ parser.add_argument(
     ),
 )
 parser.add_argument(
+    "--terrain_only",
+    type=str,
+    default=None,
+    help=(
+        "Keep only this sub-terrain (e.g. 'stairs') and give it proportion 1.0. A 200-episode "
+        "evaluation then yields ~200 episodes of that terrain instead of the 7-25 a mixed grid "
+        "produces, which is what a per-terrain verdict needs. Unknown names are rejected with the "
+        "list of available keys."
+    ),
+)
+parser.add_argument(
     "--goal_dwell_steps",
     type=int,
     default=None,
@@ -77,6 +88,16 @@ parser.add_argument(
         "readout of the dwell headroom: with the term active an episode ends the moment the streak "
         "reaches the required count, so the reported longest run saturates at that count no matter "
         "how long the robot could actually hold the goal. Success rates are meaningless in this mode."
+    ),
+)
+parser.add_argument(
+    "--no_base_contact",
+    action="store_true",
+    default=False,
+    help=(
+        "Disable the base/hip/thigh contact termination. Use it to separate 'the policy refuses to "
+        "try' from 'the first wall brush ends the episode' on stairs and in narrow passages. Falls "
+        "and timeouts still end episodes, so success remains meaningful."
     ),
 )
 parser.add_argument("--out", type=str, default=None, help="Markdown report path.")
@@ -843,6 +864,16 @@ def main():
             if torch.cuda.is_available():
                 torch.cuda.manual_seed_all(args_cli.terrain_seed)
             print(f"[eval] terrain seed pinned to {args_cli.terrain_seed}", flush=True)
+        if args_cli.terrain_only:
+            gen = env_cfg.scene.terrain.terrain_generator
+            keep = args_cli.terrain_only
+            if keep not in gen.sub_terrains:
+                raise SystemExit(
+                    f"--terrain_only={keep!r}: available sub-terrains are {sorted(gen.sub_terrains)}"
+                )
+            gen.sub_terrains = {keep: gen.sub_terrains[keep]}
+            gen.sub_terrains[keep].proportion = 1.0
+            print(f"[eval] terrain restricted to {keep!r} (every tile)", flush=True)
     if args_cli.no_debug_vis:
         for term_cfg in env_cfg.commands.__dict__.values():
             if getattr(term_cfg, "debug_vis", False):
@@ -871,6 +902,17 @@ def main():
         _et.func = _no_termination
         _et.params = {}
         print("[eval] success termination disabled: max_dwell_run uncapped, SR meaningless", flush=True)
+
+    if args_cli.no_base_contact:
+        # A leg brushing a side wall is not a fall, but with this term active the first 1 N contact
+        # on base/hip/thigh ends the episode - including in Play. Turning it off is the direct test
+        # of whether the stair failures are "refuses to try" or "terminated at the first brush".
+        _bc = getattr(env_cfg.terminations, "base_contact", None)
+        if _bc is None:
+            parser.error("--no_base_contact: this task has no base_contact term")
+        _bc.func = _no_termination
+        _bc.params = {}
+        print("[eval] base/hip/thigh contact termination disabled (falls and timeouts still end episodes)", flush=True)
 
     if args_cli.legacy_env and args_cli.v15_layout:
         parser.error("--legacy_env and --v15_layout are mutually exclusive")

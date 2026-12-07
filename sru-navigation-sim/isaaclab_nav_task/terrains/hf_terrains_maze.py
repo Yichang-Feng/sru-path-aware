@@ -755,7 +755,12 @@ def _add_stairs(
                 )
                 # Check if area is clear before placing
                 if terrain.valid_mask[xs + 1:xe - 1, ys + 1:ye - 1].all():
-                    obs = make_random_obstacle(rng, cell_pixels, wall_height)
+                    # v1.8: stairs tiles carry walls/pillars only. `is_pit=False` is explicit because
+                    # `make_random_obstacle` otherwise picks a pit 15 % of the time
+                    # (`OBSTACLES.DEFAULT_PIT_PROB`), which put a 0.75-2.25 m deep hole into a tile
+                    # whose point is the staircase - measured 20/20 tiles, one pit 0.1 m from the
+                    # platform edge (2026-12-07). Pits belong to the `pits` sub-terrain.
+                    obs = make_random_obstacle(rng, cell_pixels, wall_height, is_pit=False)
                     terrain.heights[xs:xe, ys:ye] = obs[:xe - xs, :ye - ys]
                     terrain.valid_mask[xs:xe, ys:ye] = False
 

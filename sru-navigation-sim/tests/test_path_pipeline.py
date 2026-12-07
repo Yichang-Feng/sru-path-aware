@@ -287,6 +287,7 @@ def make_multi_path(points, seg_passable=None, gate=0.8):
     mp.s_reward = torch.zeros(1)
     mp._last_idx_glob = None
     mp._last_advance = None
+    mp.a_star_failed = torch.zeros(1, dtype=torch.bool)
     mp._world_points = np.asarray(points, dtype=np.float64)
     return mp
 
@@ -1457,6 +1458,36 @@ def test_v16_log_std_tail_reaches_sigma_025_at_5500():
     assert fake.current_log_std_max == pytest.approx(-1.3862943611198906)
 
 
+def test_v18_noise_floor_override_lowers_the_ceiling(monkeypatch):
+    """`GO2W_NOISE_STD_FLOOR` lowers the v1.6 floor; unset leaves the v1.6 schedule untouched.
+
+    The resumed low-noise arm must see the new ceiling at its very first iteration (the floor is
+    also `log_std_max_final`, which is what the main schedule holds past iteration 3600), and the
+    tail must be disabled so it cannot ramp back to sigma 0.25.
+    """
+    import math
+
+    from isaaclab_nav_task.navigation.config.go2w.agents.rsl_rl_cfg import (
+        Go2WNavMDPORunnerPathAwareV1p6Cfg,
+    )
+
+    monkeypatch.delenv("GO2W_NOISE_STD_FLOOR", raising=False)
+    base = Go2WNavMDPORunnerPathAwareV1p6Cfg()
+    assert base.algorithm.log_std_max_final == pytest.approx(-1.0)
+    assert base.algorithm.log_std_tail_max == pytest.approx(math.log(0.25))
+    assert base.algorithm.log_std_tail_start == 4000
+    assert base.algorithm.log_std_tail_end == 5500
+
+    monkeypatch.setenv("GO2W_NOISE_STD_FLOOR", "0.15")
+    low = Go2WNavMDPORunnerPathAwareV1p6Cfg()
+    assert low.policy.log_std_max == pytest.approx(math.log(0.15))
+    assert low.algorithm.log_std_max_final == pytest.approx(math.log(0.15))
+    assert low.algorithm.log_std_tail_max == pytest.approx(math.log(0.15))
+    assert low.algorithm.log_std_tail_start == 0
+    assert low.algorithm.log_std_max_initial == base.algorithm.log_std_max_initial
+    assert low.algorithm.log_std_anneal_start == base.algorithm.log_std_anneal_start
+
+
 # ---------------------------------------------------------------------------
 # v1.4: the dwell must pay for stopping, not for being there
 # ---------------------------------------------------------------------------
@@ -1811,6 +1842,37 @@ def test_v18_dwell_bar_is_staged_by_hand_and_never_leaks_into_eval(monkeypatch):
     )
 
 
+def test_v18_stair_width_is_staged_by_hand_and_never_leaks_into_eval(monkeypatch):
+    """v1.8 rev 6 - `GO2W_STAIR_WIDTH` widens the training staircase; Play always judges 1.35 m.
+
+    The 1.35 m corridor is the deployment width, but with the PRM's 4-cell (0.4 m) padding it
+    leaves only ~0.55 m of padded-free width. The measured stairs-only SR is 0.22, and 58 % of
+    episodes time out with the robot frozen ~5.4 m short; widening to 2.0 m moves the failures
+    from stalls to falls without solving them. A wider staircase first lets the policy learn a
+    climbing gait, then the width is narrowed back to deployment by hand - exactly the same
+    staging discipline as the dwell bar.
+    """
+    from isaaclab_nav_task.navigation.config.go2w.navigation_env_cfg import (
+        Go2WNavigationEnvCfg_PathAwareV1p6,
+        Go2WNavigationEnvCfg_PathAwareV1p6_PLAY,
+    )
+
+    monkeypatch.delenv("GO2W_STAIR_WIDTH", raising=False)
+    train = Go2WNavigationEnvCfg_PathAwareV1p6()
+    stairs = train.scene.terrain.terrain_generator.sub_terrains["stairs"]
+    assert stairs.stair_width_m == pytest.approx(1.35)
+
+    monkeypatch.setenv("GO2W_STAIR_WIDTH", "2.0")
+    wide = Go2WNavigationEnvCfg_PathAwareV1p6()
+    stairs = wide.scene.terrain.terrain_generator.sub_terrains["stairs"]
+    assert stairs.stair_width_m == pytest.approx(2.0)
+
+    play = Go2WNavigationEnvCfg_PathAwareV1p6_PLAY()
+    play_stairs = play.scene.terrain.terrain_generator.sub_terrains["stairs"]
+    assert play_stairs.stair_width_m == pytest.approx(1.35), (
+        "a staged training width must never leak into evaluation"
+    )
+
 
 def test_v18_dwell_streak_includes_the_step_that_completes_it():
     """The streak must count the terminating step, or the promotion fraction caps at (bar-1)/bar.
@@ -1835,4 +1897,157 @@ def test_v18_dwell_streak_includes_the_step_that_completes_it():
     )
     assert "episode_length_buf[env_ids] > 0" in src, (
         "the startup `env.reset()` has not run a step and must not count toward `min_episodes`"
+    )
+
+
+def ten_step_stair_height_map(n: int = 200, x0: int = 60, y0: int = 40, y1: int = 160) -> np.ndarray:
+    """Go2W v1.6 stairs: 10 rises of 0.2 m (40 units) on 0.3 m treads, platform at 2.0 m (400).
+
+    Corridor walls sit at 300 units (1.5 m) - deliberately *below* the platform, because that is the
+    real geometry: the stairway tops out higher than the walls beside it.
+    """
+    h = np.zeros((n, n), dtype=np.int16)
+    h[:, :y0] = WALL
+    h[:, y1:] = WALL
+    for k in range(10):
+        h[x0 + 3 * k : x0 + 3 * (k + 1), :] = 40 * (k + 1)
+    h[x0 + 30 :, :] = 400
+    return h
+
+
+def make_prm_with_obstacle_mask(height_map: np.ndarray, obstacle_mask: np.ndarray) -> Prm:
+    """`make_prm_from_height_map`, but with the generator's obstacle mask (the real code path)."""
+    prm = make_prm_from_height_map(height_map)
+    prm.obstacle_mask = torch.from_numpy(obstacle_mask.astype(bool))
+    prm.compute_free_mask()
+    prm._free_np = prm.free_mask.numpy()
+    prm.compute_clearance_map()
+    return prm
+
+
+def test_v18_ten_step_stair_platform_is_free_and_reachable():
+    """v1.8 - a 10-step Go2W staircase tops out at 1.55-1.98 m, above `PLATFORM_MAX` (1.025 m).
+
+    The free mask used to cap every tile at `THRESHOLDS.PLATFORM_MAX`, which is the height of the
+    *5-step* staircase the constant was written for. On the real Go2W terrain 100 % of platform
+    cells and 74 % of the walkable stair cells therefore fell outside the free mask (2026-12-07):
+    the roadmap sampled no nodes above 1.025 m, A* could not connect the ground to a platform goal,
+    `GlobalPath` fell back to a straight start->goal segment (the "straight line through the
+    staircase" seen in the viewer) and every segment up there was flagged invalid/relaxed (the
+    stairs `invalid_frac` of 0.64). With the generator's obstacle mask present the mask is the
+    authority on what blocks, so no absolute height ceiling may be applied.
+    """
+    h = ten_step_stair_height_map()
+    prm = make_prm_with_obstacle_mask(h, obstacle_mask=(h == WALL))
+
+    platform = (h == 400)[30:180, 50:150]
+    assert platform.any()
+    assert prm._free_np[30:180, 50:150][platform].all(), (
+        "every platform cell must be free - the platform is walkable, only walls block"
+    )
+    assert prm.clearance_at((120, 100)) > 0.3, (
+        f"platform clearance was {prm.clearance_at((120, 100)):.2f} m"
+    )
+    # The whole flight, ground -> platform, must be passable for the 0.31 m body radius.
+    assert prm.segment_passable(np.array([20.0, 100.0, 0.0]), np.array([160.0, 100.0, 0.0]), 0.31)
+
+
+def test_v18_stairs_tiles_never_get_pits():
+    """v1.8 - `_add_stairs` used `make_random_obstacle`, which picks a pit 15 % of the time.
+
+    Result on the real generator: 20/20 stairs tiles contained a 0.75-2.25 m deep hole, one of them
+    0.1 m from the platform edge (2026-12-07). A stairs tile is for the staircase; pits belong to
+    the `pits` sub-terrain.
+    """
+    from isaaclab_nav_task.terrains.hf_terrains_maze import StairGenerator, TerrainData, _add_stairs
+
+    cfg = SimpleNamespace(grid_size=(15, 15), center_clear_half_cells=0)
+    gen = StairGenerator(
+        wall_height=300,
+        vertical_scale=0.005,
+        num_steps=10,
+        cell_pixels=30,
+        step_height=0.18,
+        side_walls=True,
+        stair_width_m=1.35,
+        horizontal_scale=0.1,
+    )
+    for seed in range(20):
+        terrain = TerrainData.create(300, 300)
+        _add_stairs(
+            np.random.default_rng(seed),
+            terrain,
+            cfg,
+            difficulty=0.8,
+            wall_height=300,
+            cell_pixels=20,
+            stair_gen=gen,
+        )
+        assert int((terrain.heights < 0).sum()) == 0, (
+            f"seed {seed}: stairs tile contains a pit ({int((terrain.heights < 0).sum())} cells)"
+        )
+
+
+def test_v18_a_star_failure_path_pays_no_progress():
+    """v1.8 - when A* cannot connect spawn and goal the path is a straight fallback.
+
+    Following that line is exactly what walks the robot into a wall or off a stair platform, and the
+    policy has no way to tell the fallback from a real plan. Measured 2026-12-07: on stairs tiles the
+    free mask cut every walkable cell above 1.025 m, so A* failed constantly and the "path" was a
+    straight line through the staircase. Such a path may not pay progress at all.
+    """
+    points = straight_points(length_m=20.0)
+
+    def walk(mp, a_star_failed: bool) -> float:
+        """Ten 0.3 m steps (the tracker's sync rate is 1 m/step, so a single 3 m jump pays nothing)."""
+        mp.a_star_failed[:] = a_star_failed
+        place(mp, 0.0)
+        mp._v2_path_metrics()
+        total = 0.0
+        for k in range(1, 11):
+            place(mp, 0.3 * k)
+            _, paid = mp._v2_path_metrics()
+            total += float(paid)
+        return total
+
+    assert walk(make_multi_path(points), False) == pytest.approx(3.0, abs=0.2), (
+        "the walk must pay on a real path"
+    )
+    assert walk(make_multi_path(points), True) == pytest.approx(0.0), (
+        "a straight fallback path must not pay progress"
+    )
+
+
+def test_v18_stair_height_is_staged_by_hand_and_never_leaks_into_eval(monkeypatch):
+    """v1.8 rev 7 - the step height can be lowered for training, but Play keeps 0.15-0.20 m.
+
+    Deployment has 0.15-0.20 m steps. Training can start on a lower band (`GO2W_STAIR_STEP_MIN` /
+    `_MAX`, e.g. 0.10-0.12 m) to find out whether the policy can learn a climbing gait at all; the
+    width stays at deployment (1.35 m). A staged shell must not make the evaluation staircase
+    easier than the one the robot will meet.
+    """
+    from isaaclab_nav_task.navigation.config.go2w.navigation_env_cfg import (
+        Go2WNavigationEnvCfg_PathAwareV1p6,
+        Go2WNavigationEnvCfg_PathAwareV1p6_PLAY,
+    )
+
+    monkeypatch.delenv("GO2W_STAIR_STEP_MIN", raising=False)
+    monkeypatch.delenv("GO2W_STAIR_STEP_MAX", raising=False)
+    stairs = Go2WNavigationEnvCfg_PathAwareV1p6().scene.terrain.terrain_generator.sub_terrains["stairs"]
+    assert stairs.stair_step_height_min == pytest.approx(0.15)
+    assert stairs.stair_step_height_max == pytest.approx(0.20)
+
+    monkeypatch.setenv("GO2W_STAIR_STEP_MIN", "0.10")
+    monkeypatch.setenv("GO2W_STAIR_STEP_MAX", "0.12")
+    easy = Go2WNavigationEnvCfg_PathAwareV1p6().scene.terrain.terrain_generator.sub_terrains["stairs"]
+    assert easy.stair_step_height_min == pytest.approx(0.10)
+    assert easy.stair_step_height_max == pytest.approx(0.12)
+    assert easy.stair_width_m == pytest.approx(1.35), "height staging must not widen the corridor"
+
+    play_stairs = (
+        Go2WNavigationEnvCfg_PathAwareV1p6_PLAY().scene.terrain.terrain_generator.sub_terrains["stairs"]
+    )
+    assert play_stairs.stair_step_height_min == pytest.approx(0.15)
+    assert play_stairs.stair_step_height_max == pytest.approx(0.20), (
+        "a staged training height must never leak into evaluation"
     )

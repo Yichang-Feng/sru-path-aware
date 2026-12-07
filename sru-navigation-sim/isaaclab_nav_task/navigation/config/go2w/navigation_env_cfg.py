@@ -600,6 +600,24 @@ class Go2WNavigationEnvCfg_PathAwareV1p6(Go2WNavigationEnvCfg_Paper):
             stairs_cfg.stair_side_walls = True
             stairs_cfg.stair_width_m = 1.35
             stairs_cfg.center_clear_half_cells = 0
+            # v1.8 rev 6: manual stair-width staging (`GO2W_STAIR_WIDTH`). The 1.35 m corridor with
+            # a 0.31 m path padding leaves only ~0.55 m of padded-free width, so the policy often
+            # stalls at the stairs base instead of climbing; a wider staircase first lets it learn
+            # a climbing gait, then the width is narrowed back to deployment by hand. Unset = 1.35.
+            _stair_width = os.environ.get("GO2W_STAIR_WIDTH", "").strip()
+            if _stair_width:
+                stairs_cfg.stair_width_m = float(_stair_width)
+            # v1.8 rev 7: manual stair-**height** staging (`GO2W_STAIR_STEP_MIN` / `_MAX`).
+            # 0.15-0.20 m is the deployment geometry; training can start on a lower band (e.g.
+            # 0.10-0.12 m) to find out whether the policy can learn a climbing gait at all before
+            # the height is raised back by hand. Width stays at deployment (1.35 m) unless
+            # `GO2W_STAIR_WIDTH` says otherwise. Unset = 0.15-0.20 m.
+            _step_min = os.environ.get("GO2W_STAIR_STEP_MIN", "").strip()
+            if _step_min:
+                stairs_cfg.stair_step_height_min = float(_step_min)
+            _step_max = os.environ.get("GO2W_STAIR_STEP_MAX", "").strip()
+            if _step_max:
+                stairs_cfg.stair_step_height_max = float(_step_max)
         # v1.6 narrow-door tile: one full-width wall with a ~1.1 m opening. The terrain stores the
         # door-centerline nodes and the PRM pairs them (it cannot thread 1.0-1.2 m by random
         # sampling alone). Rebalance proportions to stay at 1.0.
@@ -690,6 +708,13 @@ class Go2WNavigationEnvCfg_PathAwareV1p6_PLAY(Go2WNavigationEnvCfg_PathAwareV1p6
         # against, and a shell that still exports the variable must not leak into an evaluation.
         self.commands.robot_goal.required_steps_at_goal = None
         self.curriculum.dwell_steps_curriculum = None
+        # A staged training shell must not leak an easier staircase into evaluation: width and step
+        # height are pinned back to the deployment geometry.
+        _play_stairs = self.scene.terrain.terrain_generator.sub_terrains.get("stairs")
+        if _play_stairs is not None:
+            _play_stairs.stair_width_m = 1.35
+            _play_stairs.stair_step_height_min = 0.15
+            _play_stairs.stair_step_height_max = 0.20
 
 
 @configclass

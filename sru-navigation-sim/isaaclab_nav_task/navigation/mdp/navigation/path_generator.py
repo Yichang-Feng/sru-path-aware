@@ -483,7 +483,13 @@ class MultiPath:
         s_track_new = self.s_track + torch.clamp(s_glob - self.s_track, min=-rate, max=rate)
 
         gate = self.seg_gate.gather(1, idx_glob.unsqueeze(1)).squeeze(1)
-        payable = ((s_glob - s_track_new).abs() <= cont_tol) & (d_glob <= gate)
+        # v1.8: a path A* could not build is the straight spawn->goal fallback. Following it drives
+        # the robot into a wall or off a ledge, and the policy has no depth-free way to tell a bad
+        # path from a good one (measured 2026-12-07: on stairs tiles A* failed so often that the
+        # returned paths were straight lines through the staircase). It may not pay progress.
+        payable = (
+            ((s_glob - s_track_new).abs() <= cont_tol) & (d_glob <= gate) & ~self.a_star_failed
+        )
 
         advance = torch.clamp(s_track_new - self.s_reward, min=0.0, max=pay_cap)
         progress = torch.where(payable & (advance > eps), advance, torch.zeros_like(advance))

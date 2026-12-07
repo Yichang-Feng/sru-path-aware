@@ -39,6 +39,37 @@ parser.add_argument(
 )
 parser.add_argument("--steps", type=int, default=75)  # 15 s at 5 Hz
 parser.add_argument("--speeds", type=float, nargs="+", default=[0.6, 0.8, 1.0, 1.2])
+parser.add_argument(
+    "--action_noise",
+    type=float,
+    nargs="+",
+    default=[0.0],
+    help="Per-step command noise std in raw pre-tanh action units (the policy's exploration units). "
+    "The nav policy trains with sigma 0.67 -> 0.25, so 0.25 / 0.5 bracket its range. 0.0 = clean.",
+)
+parser.add_argument(
+    "--repeats",
+    type=int,
+    default=1,
+    help="Repeat each (staircase, direction, speed, noise) cell this many times; with noise the "
+    "repeats are what turn the probe into a success FRACTION instead of a single draw.",
+)
+parser.add_argument(
+    "--yaw_offsets_deg",
+    type=float,
+    nargs="+",
+    default=[0.0],
+    help="Heading offsets (deg) relative to the staircase axis. The 2026-12-04 report warns that an "
+    "open-loop constant-vx probe with a fixed heading can read 'body yawed on the risers, slides "
+    "along the side wall' as 'cannot climb the first step', so sweep this before blaming the stairs.",
+)
+parser.add_argument(
+    "--directions",
+    nargs="+",
+    default=["up", "down"],
+    choices=["up", "down"],
+    help="Which directions to probe (descending is known-good at every speed; 'up' is the question).",
+)
 parser.add_argument("--staircases", type=int, default=2)
 parser.add_argument("--stair_num_steps", type=int, default=None)
 parser.add_argument("--stair_cell_pixels", type=int, default=None)
@@ -223,7 +254,7 @@ def place(env, env_id: int, world, z: float, yaw: float):
     robot.write_root_velocity_to_sim(torch.zeros(1, 6, device=env.device), ids)
 
 
-def run_command(env, env_id: int, act_base: torch.Tensor, steps: int):
+def run_command(env, env_id: int, act_base: torch.Tensor, steps: int, action_noise: float = 0.0):
     robot = env.scene["robot"]
     z0 = float(robot.data.root_pos_w[env_id, 2])
     p0 = robot.data.root_pos_w[env_id, :2].clone()
@@ -232,6 +263,11 @@ def run_command(env, env_id: int, act_base: torch.Tensor, steps: int):
     prev = p0.clone()
     for _ in range(steps):
         act = act_base.repeat(env.num_envs, 1).to(env.device)
+        # v1.8 rev 5: per-step command noise, in the SAME units the policy's exploration noise lives
+        # in (raw pre-tanh action, std = exp(log_std)). The nav policy's sigma decays 0.67 -> 0.25,
+        # so 0.25 and 0.5 bracket the range it actually trains at.
+        if action_noise > 0.0:
+            act = act + action_noise * torch.randn_like(act)
         env.step(act)
         z = float(robot.data.root_pos_w[env_id, 2])
         p = robot.data.root_pos_w[env_id, :2].clone()
@@ -319,34 +355,42 @@ def main():
         yaw_down = math.atan2(-dy, -dx)
         z_plat = float(H[tile][px, py] * v_scale) + 0.5
 
-        for direction in ("up", "down"):
+        for direction in args_cli.directions:
             for vx in args_cli.speeds:
-                if direction == "up":
-                    place(env, env_id, (wx, wy), 0.5, yaw_up)
-                else:
-                    place(env, env_id, (wx2, wy2), z_plat, yaw_down)
-                zero = torch.zeros(env.num_envs, 3, device=env.device)
-                for _ in range(10):
-                    env.step(zero)
-                act = command(vx)
-                rec = run_command(env, env_id, act, args_cli.steps)
-                rec.update(
-                    {
-                        "tile": tile,
-                        "direction": direction,
-                        "vx_cmd": vx,
-                        "platform_h": sc["platform_h"],
-                        "climbed": rec["dz_max"] >= 0.8,
-                        "descended": rec["dz_net"] <= -0.8,
-                    }
-                )
-                results.append(rec)
-                print(
-                    f"[stairs-probe] tile {tile} {direction:4s} vx={vx:.1f}: dz_net={rec['dz_net']:+.2f} "
-                    f"dz_max={rec['dz_max']:+.2f} z_min={rec['z_min']:+.2f} traveled={rec['traveled']:.1f} "
-                    f"stuck={rec['stuck']}",
-                    flush=True,
-                )
+                for noise in args_cli.action_noise:
+                    for yaw_off in args_cli.yaw_offsets_deg:
+                        for rep in range(args_cli.repeats):
+                            yaw_shift = math.radians(yaw_off)
+                            if direction == "up":
+                                place(env, env_id, (wx, wy), 0.5, yaw_up + yaw_shift)
+                            else:
+                                place(env, env_id, (wx2, wy2), z_plat, yaw_down + yaw_shift)
+                            zero = torch.zeros(env.num_envs, 3, device=env.device)
+                            for _ in range(10):
+                                env.step(zero)
+                            act = command(vx)
+                            rec = run_command(env, env_id, act, args_cli.steps, noise)
+                            rec.update(
+                                {
+                                    "tile": tile,
+                                    "direction": direction,
+                                    "vx_cmd": vx,
+                                    "action_noise": noise,
+                                    "yaw_offset_deg": yaw_off,
+                                    "rep": rep,
+                                    "platform_h": sc["platform_h"],
+                                    "climbed": rec["dz_max"] >= 0.8,
+                                    "descended": rec["dz_net"] <= -0.8,
+                                }
+                            )
+                            results.append(rec)
+                            print(
+                                f"[stairs-probe] tile {tile} {direction:4s} vx={vx:.1f} noise={noise:.2f} "
+                                f"yaw={yaw_off:+.1f} rep={rep}: dz_net={rec['dz_net']:+.2f} "
+                                f"dz_max={rec['dz_max']:+.2f} z_min={rec['z_min']:+.2f} "
+                                f"traveled={rec['traveled']:.1f} stuck={rec['stuck']}",
+                                flush=True,
+                            )
 
     out = {"task": args_cli.task, "staircases": staircases, "results": results}
     os.makedirs(os.path.dirname(args_cli.out), exist_ok=True)
