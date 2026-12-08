@@ -233,14 +233,18 @@ Phase/Paper 等旧任务仍是 `"legacy"`，两者不要混。
    无掩码的旧环境仍用 `[0, PLATFORM_MAX]` 兜底。掩码在任何 padding 之前快照。
 2. **PRM**：每瓦片 `N = 3000` 个自由样本，`k = 11` 近邻，`padding = 4` 格（0.4 m），
    边的高度差上限 50 单位 = **0.25 m**；门瓦片额外加入门中心线节点并强制配对。
-3. **A***（optimal 类）或 **GBFS**（其它类）。
+3. **A***（optimal 类）或 **GBFS**（其它类）。PRM 是**稀疏随机图**：窄走廊（1.35 m 楼梯井、
+   maze 缝）里可能断连，所以 PRM A* 失败后先跑一次**网格 A* 兜底**（见第 8 条），再决定是否直线兜底。
 4. **视线平滑**：反复用直线替换子段，只要直线仍然 `segment_passable`。
 5. **v2 噪声**：在**稀疏点**上加与间隙自适应的高斯噪声（`noise_max_m = 0.35`，
    `noise_clearance_frac = 0.5`，5 次重采样拒绝），**端点锁定**。
 6. **阻塞事件**：`block_prob` 0.15 → 0.30 线性爬升（2000 轮），在路径中段注入一段不可行局部段。
 7. **稠密化**：沿平滑后折线重采样成 64 个点，供进度记账与局部路径使用。
-8. **A* 失败 = 直线兜底，不产生信用**：`_v2_path_metrics` 在 `a_star_failed` 为真时把
-   progress 支付置 0，避免奖励“沿一条穿墙/掉平台的直线前进”（该直线曾让策略直接撞墙或走下高台）。
+8. **A* 失败的处理（v1.8-rev12）**：PRM A* 失败后，先在 0.1 m 自由格上跑 8 邻接 A*
+   （要求 `free_mask & ~padding_mask`、到障碍的 clearance ≥ `seg_padding_m = 0.31 m`、相邻格高度差
+   ≤ `max_height_diff`），把格子连通但 PRM 断连的回合救回来，`a_star_failed` 置 False，
+   `a_star_grid_fallback` 置 True。只有网格也断连（spawn 真的在封闭口袋）才退回直线；
+   `_v2_path_metrics` 在 `a_star_failed` 为真时把 progress 支付置 0，避免奖励“沿穿墙/掉平台的直线前进”。
 
 ### 4.3 可通行性判定
 
@@ -301,15 +305,15 @@ progress = payable and advance > EPS (0.04) ? advance : 0
   等概率（直行穿过、门前转弯、门后转弯、Z 形），转弯与穿行方向逐回合随机。两端距墙
   3–6 m、横向偏移 3–6 m。坐标换算用 `PositionSampler.border_pixels`（用 PRM 原始 cell
   公式会让整扇门偏 0.1 m）。
-- **无解回合重采样**（v1.8，2026-12-07）：A* 只能在瓦片 roadmap 的**同一连通分量**内连线，
+- **无解回合重采样**（v1.8，2026-12-07）：PRM 的 A* 只能在瓦片 roadmap 的**同一连通分量**内连线，
   而 `valid_mask`/`spawn_mask` 只编码离障碍间距、不编码连通性。生成器在 0.5–1.0 难度下会封死
   部分自由区（被墙围住的楼梯平台、结构与瓦片边界之间的地面口袋、无桥的坑区），实测 stairs
   6.3 %、pits 10.5 % 的回合端点落在两个分量里——这种局只能拿直线兜底且不付 progress，训练
   什么也学不到。`_resample_command` 现在对 `a_star_failed` 的 env **只重抽 goal**、保留 spawn
   与机器人位姿（最多 `A_STAR_RESAMPLE_TRIES = 3` 次尝试），这样“出生在窄缝/死角”这类难局
-  不会被采样掉；门瓦片按已保留的 spawn 把 goal 镜像到墙的另一侧。仍无解的多半是 spawn 本身
-  落在封闭区，记在 `Metrics/robot_goal/a_star_unplannable_frac`，而 `a_star_failed_frac` 在
-  重抽成功后回到 0。
+  不会被采样掉；门瓦片按已保留的 spawn 把 goal 镜像到墙的另一侧。v1.8-rev12 起，PRM A* 失败会先
+  走**网格 A* 兜底**（§4.2 第 8 条），所以重抽只在“网格也不连通”的真封闭口袋里发生，记在
+  `Metrics/robot_goal/a_star_unplannable_frac`；`a_star_failed_frac` 在兜底或重抽成功后回到 0。
 
 ---
 
@@ -673,16 +677,18 @@ action_rate/lateral   ~-2
 `episode_termination` 读的是 `termination_manager.terminated`，**只包含 `time_out=False`
 的项**——所以“完成”和“超时”都不会被它额外扣钱，只有撞墙/侧翻会。
 
-**`base_contact` 的楼梯豁免（v1.8-rev10）**：当前 locomotion 上/下长楼梯时，底盘蹭台阶边缘
-不可避免（实测触力方向近垂直，52–3600 N），但这不是导航策略的错误；不豁免会把 `stairs`
-回合的 `base_contact` 推到 33–56 %，等于教策略“楼梯是禁区”。豁免条件同时满足两条才生效：
+**`base_contact` 的楼梯豁免（v1.8-rev10/rev11）**：当前 locomotion 上/下长楼梯时，底盘/髋部
+蹭台阶边缘不可避免（实测触力方向近垂直），但这不是导航策略的错误；不豁免会把 `stairs`
+回合的 `base_contact` 推到 33–56 %，等于教策略“楼梯是禁区”。只有机器人所在格在
+`_height_field_stair_mask` 内（只含可走踏面，两侧墙已剔除）时，下面任一条成立即豁免：
 
-1. 机器人所在格在 `_height_field_stair_mask` 内（只含可走踏面，两侧墙已剔除）；
-2. `root_z − 踏面高度 > 0.25 m`——仍在正常站立高度，塌在台阶上/侧翻（离地 ≤ 0.25 m）照样终止。
+1. **垂直接触**：`|fz| > |fh|` 且 `root_z − 踏面高度 > 0.18 m`——台阶面刷碰产生垂直力；
+   base / hip / thigh 都适用（rev11 起，实测 5/14 次楼梯接触属于这一类）。
+2. **底盘站立高度**：base 且离地 **> 0.25 m**——原有规则，兜住非垂直的底盘接触。
 
-豁免只作用于 **base**（`stair_exempt_bodies=("base",)`）：hip/thigh 一律终止，而楼梯 1.35 m
-走廊的蹭墙由 hip 接触检出（base 比走廊窄，本来就碰不到侧墙），所以不会漏掉蹭墙。没有楼梯
-掩码的地形（legacy、非 maze 管线）走原逻辑，行为不变。实现见
+水平力主导的接触（侧墙、正面撞立面）无论离地多高都照旧终止；塌在台阶上/侧翻（离地低于阈值）
+也终止。没有任何豁免身体（`stair_exempt_bodies=()`、`stair_vertical_bodies=()`）时回到原逻辑；
+没有楼梯掩码的地形（legacy、非 maze 管线）同样行为不变。实现见
 `navigation/mdp/terminations.py::illegal_contact_navigation` / `_stair_tread_state`。
 
 ### 10.2 成功判据
@@ -855,3 +861,5 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | — | 本次 | 复核修正：实测参数 3.77 M / 7.55 M 并补全模块拆分；`large_pitch_angle` 同时判横滚；LR 余弦按 `start_iter + max_iterations`；注明 Go2W PathAwareV2 的 `terrain_fall` 为 −0.35 m、Play 网格为 2×2；`policy_bias` 实为每回合重采样而非 0 |
 | — | 本次 | A* 失败的回合在 reset 时**只重抽 goal**、保留 spawn 与位姿（最多 `A_STAR_RESAMPLE_TRIES = 3` 次尝试），新增 `Metrics/robot_goal/a_star_unplannable_frac`。理由：0.5–1.0 难度下实测 stairs 6.3 % / pits 10.5 % 的回合端点落在瓦片自由空间的两个连通分量里，只能拿直线兜底且不付 progress，纯浪费 rollout 且可能教“忽略 path”；不重抽 spawn 是为了不把“出生在死角”这类难局采样掉。见 §4.7 |
 | **v1.8-rev10** | — | 生成器新增 `height_field_stair_mask`（可走踏面，剔除两侧墙）；`base_contact` 对 **base** 做地形感知豁免：仅当 base 位于踏面格内且 `root_z − 踏面 > 0.25 m` 时不终止，hip/thigh 与塌陷姿态仍终止，无掩码地形行为不变。理由：上楼蹭台阶边缘不可避免，stairs 回合 33–56 % 因 base_contact 重置，等于教“楼梯禁区”；侧墙蹭碰由 hip 检出，豁免 base 不漏检。见 §3.1、§10.1 |
+| **v1.8-rev11** | — | 踏面豁免扩展到**垂直接触**：踏面格内、`\|fz\| > \|fh\|`、离地 > 0.18 m 时 base/hip/thigh 都不终止（台阶面刷碰）；水平力（侧墙/立面）与低离地塌陷仍终止。依据：model_3998 在部署台阶上 14 次楼梯接触中 5 次是垂直台阶面刷碰（41–743 N），水平撞墙 616–2971 N，力方向可清楚分开。见 §10.1 |
+| **v1.8-rev12** | — | PRM A* 失败后先跑**网格 A* 兜底**（0.1 m 自由格、8 邻接、`free & ~padding`、clearance ≥ `seg_padding_m`、高度差 ≤ `max_height_diff`）：格子连通但 PRM 断连（stairs/maze 窄走廊）的回合不再给直线，`a_star_failed=False`，新增 `GlobalPath.a_star_grid_fallback`；只有网格也断连（真封闭口袋）才保留直线兜底与 goal 重抽。单测：U 形墙 PRM 断连 → 网格必经门洞；密封口袋 → 仍直线。见 §4.2、§4.7 |

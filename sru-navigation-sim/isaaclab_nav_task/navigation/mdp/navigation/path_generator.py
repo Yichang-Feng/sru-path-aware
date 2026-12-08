@@ -630,6 +630,7 @@ class GlobalPath:
         self.block_event: Optional[tuple[int, float]] = None
         self.category: Optional[str] = None
         self.a_star_failed: bool = False
+        self.a_star_grid_fallback: bool = False
 
         if prm is not None:
             self.prm = prm
@@ -761,6 +762,17 @@ class GlobalPath:
         path_segment = self.astar(self.prm.cfg.start_idx, self.prm.cfg.goal_idx, optimal=optimal)
 
         self.a_star_failed = path_segment.size == 0
+        self.a_star_grid_fallback = False
+        if self.a_star_failed:
+            # The PRM is a sparse random graph; a narrow corridor it failed to thread can still be
+            # connected on the free grid. Try the deterministic cell-level A* before the straight
+            # fallback (which is only for genuinely unreachable spawn/goal pairs).
+            grid_path = self.prm.grid_astar(start_node, goal_node, clearance_m=self.cfg.seg_padding_m)
+            if grid_path is not None and grid_path.shape[0] >= 2:
+                path_segment = grid_path
+                self.a_star_failed = False
+                self.a_star_grid_fallback = True
+                print("[GlobalPath] PRM A* failed; grid A* produced a fallback path.")
         if self.a_star_failed:
             print("[GlobalPath] WARNING: A* failed to find a path; falling back to a direct segment.")
             path = np.vstack([start_node, goal_node])

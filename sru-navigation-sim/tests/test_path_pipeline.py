@@ -2082,6 +2082,45 @@ def test_v18_a_star_failure_path_pays_no_progress():
     )
 
 
+def test_v18_grid_astar_fallback_when_prm_disconnects():
+    """v1.8-rev12 - a narrow gap the sparse PRM missed must get a real path, not a straight line.
+
+    With 1.5 m node spacing no roadmap node lands in the 0.8 m doorway, so PRM A* cannot cross the
+    wall even though the free grid can. The grid A* fallback must find the doorway route instead of
+    handing the policy a straight segment through the wall.
+    """
+    prm = make_prm(make_height_map())
+    index = build_grid_roadmap(prm, spacing=15)
+    prm.cfg.start_idx = index[(15, 15)]
+    prm.cfg.goal_idx = index[(60, 180)]  # opposite sides of the wall at y=100
+    path = GlobalPath(v2_cfg(), env_id=0, prm=prm)
+    path.find_path()
+
+    assert path.a_star_failed is False
+    assert path.a_star_grid_fallback is True
+    pts = np.array([(p[0], p[1]) for p in path.path])
+    cross = pts[np.argmin(np.abs(pts[:, 1] - 100))]  # wall row
+    assert 96 <= cross[0] <= 104, f"the fallback must use the doorway, crossed the wall at x={cross[0]:.1f}"
+    # the route detours to the door instead of following the straight start->goal chord
+    straight_x = 15 + (pts[:, 1] - 15) * (60 - 15) / (180 - 15)
+    assert np.max(np.abs(pts[:, 0] - straight_x)) > 2.0
+
+
+def test_v18_straight_fallback_only_for_sealed_pockets():
+    """v1.8-rev12 - when the free grid is disconnected too, the straight fallback stays."""
+    height = make_height_map()
+    height[:, height.shape[1] // 2] = WALL  # seal the doorway (the wall is the y=100 row)
+    prm = make_prm(height)
+    index = build_grid_roadmap(prm, spacing=15)
+    prm.cfg.start_idx = index[(15, 15)]
+    prm.cfg.goal_idx = index[(60, 180)]
+    path = GlobalPath(v2_cfg(), env_id=0, prm=prm)
+    path.find_path()
+
+    assert path.a_star_failed is True
+    assert path.a_star_grid_fallback is False
+
+
 def test_v18_stair_height_is_staged_by_hand_and_never_leaks_into_eval(monkeypatch):
     """v1.8 rev 7 - the step height can be lowered for training, but Play keeps 0.15-0.20 m.
 

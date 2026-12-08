@@ -134,16 +134,21 @@ def illegal_contact_navigation(
     sensor_cfg: SceneEntityCfg,
     goal_cmd_name: str = "robot_goal",
     stair_exempt_bodies: tuple[str, ...] = ("base",),
+    stair_vertical_bodies: tuple[str, ...] = ("hip", "thigh"),
     stair_clearance_m: float = 0.25,
+    stair_vertical_clearance_m: float = 0.18,
 ) -> torch.Tensor:
     """Terminate when the contact force on the sensor exceeds the force threshold.
 
-    Bodies in `stair_exempt_bodies` (the chassis) are exempted while the robot is over a walkable
-    stair tread and still standing `stair_clearance_m` above it: scraping the belly on a step edge
-    is unavoidable for the current locomotion, and terminating there teaches the policy to stay
-    off stairs. Hips/thighs - the bodies that actually reach the 1.35 m stairwell walls - keep
-    terminating, and a collapsed base on the stairs (clearance below the threshold) still
-    terminates. Terrain without a stair mask behaves exactly as before.
+    Stair-tread exemption: contact with the stair **surface** is not a navigation failure. The
+    locomotion unavoidably brushes the step edges with the belly and hips while climbing, and
+    terminating there teaches the policy to stay off stairs. On a walkable stair tread a body from
+    `stair_exempt_bodies` (the chassis) is exempt above `stair_clearance_m`, and a body from
+    `stair_vertical_bodies` (hips/thighs) - or the chassis - is exempt when its contact force is
+    **vertically dominant** (`|fz| > |fh|`) above `stair_vertical_clearance_m`. Vertical force is
+    what a step-surface brush produces; side-wall and riser hits are horizontal and keep
+    terminating, and a collapsed body below the clearance still terminates. Terrain without a stair
+    mask behaves exactly as before.
     """
     from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import RobotNavigationGoalCommand
 
@@ -157,16 +162,34 @@ def illegal_contact_navigation(
         body_ids = list(range(len(contact_sensor.body_names)))[body_ids]
     else:
         body_ids = list(body_ids)
-    over = torch.max(torch.norm(net_contact_forces[:, :, body_ids], dim=-1), dim=1)[0] > threshold
+    forces = net_contact_forces[:, :, body_ids]  # (N, H, B, 3)
+    norms = torch.norm(forces, dim=-1)
+    per_body = norms.amax(dim=1)  # (N, B)
+    over = per_body > threshold
 
     body_names = getattr(contact_sensor, "body_names", None) or []
-    exempt_cols = [k for k, i in enumerate(body_ids) if body_names[i] in stair_exempt_bodies] if stair_exempt_bodies else []
-    if exempt_cols:
+    names = [body_names[i] for i in body_ids] if body_names else []
+    is_base = torch.tensor([n in stair_exempt_bodies for n in names], dtype=torch.bool, device=over.device)
+    is_vertical = torch.tensor(
+        [any(s in n for s in stair_vertical_bodies) for n in names], dtype=torch.bool, device=over.device
+    )
+    if bool((is_base | is_vertical).any()):
         on_tread, clearance = _stair_tread_state(env, env.scene["robot"])
-        exempt = on_tread & (clearance > stair_clearance_m)
-        keep = [k for k in range(over.shape[1]) if k not in exempt_cols]
-        term_other = over[:, keep].any(dim=1) if keep else torch.zeros_like(exempt)
-        termination = term_other | (over[:, exempt_cols].any(dim=1) & ~exempt)
+        # force vector at each body's max-norm frame: direction separates a step-surface brush
+        # (vertical) from a wall/riser hit (horizontal)
+        arg = norms.argmax(dim=1)  # (N, B) index into the history
+        n_env, n_body = arg.shape
+        vec_at = forces[torch.arange(n_env, device=over.device)[:, None], arg,
+                        torch.arange(n_body, device=over.device)[None, :]]
+        f_h = torch.norm(vec_at[..., :2], dim=-1)
+        f_z = vec_at[..., 2].abs()
+        vertical = f_z > f_h
+        clear = clearance[:, None]
+        exempt = on_tread[:, None] & (
+            ((is_base | is_vertical)[None, :] & vertical & (clear > stair_vertical_clearance_m))
+            | (is_base[None, :] & (clear > stair_clearance_m))
+        )
+        termination = (over & ~exempt).any(dim=1)
     else:
         termination = over.any(dim=1)
 

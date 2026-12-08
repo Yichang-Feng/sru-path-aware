@@ -14,6 +14,8 @@ built once per environment instance (see
 
 from __future__ import annotations
 
+import heapq
+import math
 import random
 from typing import Optional, TYPE_CHECKING
 
@@ -304,6 +306,78 @@ class Prm:
         if not np.all(np.abs(np.diff(heights)) <= self.cfg.max_height_diff):
             return False
         return float(self._clearance_np[cc, rr].min()) >= clearance_m
+
+    def grid_astar(self, start_xy: np.ndarray, goal_xy: np.ndarray, clearance_m: float) -> Optional[np.ndarray]:
+        """Cell-level A* over the same free / padding / clearance constraints as the roadmap.
+
+        The PRM graph is a sparse random graph: in a narrow corridor (the 1.35 m stairwell, a maze
+        gap) it can be disconnected even when the free grid is connected, and the pipeline used to
+        answer that with the straight start->goal fallback. This is the deterministic second
+        attempt: 8-connected A* on the 0.1 m height-map grid, rejecting cells inside obstacles,
+        inside the PRM's cliff padding, or with less than `clearance_m` of free space.
+
+        Returns `(x, y, height)` points in height-map coordinates, decimated to ~0.3 m with the
+        endpoints kept, or `None` when the grid is disconnected too.
+        """
+        h = self._height_np
+        rows, cols = h.shape
+        free = self._free_np & ~self._padding_np
+        clear = self._clearance_np >= clearance_m
+        s = (int(round(float(start_xy[0]))), int(round(float(start_xy[1]))))
+        g = (int(round(float(goal_xy[0]))), int(round(float(goal_xy[1]))))
+
+        def ok(cell: tuple[int, int]) -> bool:
+            x, y = cell
+            if x < 0 or y < 0 or x >= rows or y >= cols or not free[x, y]:
+                return False
+            # the spawn/goal cells are where the robot actually is; only reject them for obstacles
+            return bool(clear[x, y]) or cell == s or cell == g
+
+        if not ok(s) or not ok(g):
+            return None
+
+        max_dh = float(self.cfg.max_height_diff)
+
+        def hdiff(a: tuple[int, int], b: tuple[int, int]) -> float:
+            return abs(float(h[a[0], a[1]]) - float(h[b[0], b[1]]))
+
+        neighbors = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+        g_score = {s: 0.0}
+        came_from: dict[tuple[int, int], tuple[int, int]] = {}
+        heap = [(math.hypot(g[0] - s[0], g[1] - s[1]), 0.0, s)]
+        found = s == g
+        while heap:
+            _, gc, cur = heapq.heappop(heap)
+            if cur == g:
+                found = True
+                break
+            if gc > g_score.get(cur, math.inf):
+                continue
+            for dx, dy in neighbors:
+                nb = (cur[0] + dx, cur[1] + dy)
+                if not ok(nb) or hdiff(cur, nb) > max_dh:
+                    continue
+                if dx != 0 and dy != 0:
+                    # no corner cutting through an obstacle / padding cell
+                    if not ok((cur[0] + dx, cur[1])) or not ok((cur[0], cur[1] + dy)):
+                        continue
+                step = math.sqrt(2.0) if dx != 0 and dy != 0 else 1.0
+                ng = gc + step
+                if ng < g_score.get(nb, math.inf):
+                    g_score[nb] = ng
+                    came_from[nb] = cur
+                    heapq.heappush(heap, (ng + math.hypot(nb[0] - g[0], nb[1] - g[1]), ng, nb))
+
+        if not found:
+            return None
+        cells = [g]
+        while cells[-1] != s:
+            cells.append(came_from[cells[-1]])
+        cells.reverse()
+        kept = cells[::3]
+        if kept[-1] != cells[-1]:
+            kept.append(cells[-1])
+        return np.array([[x, y, int(h[x, y])] for x, y in kept], dtype=np.float64)
 
     def sample_free_point(self) -> tuple[int, int, int]:
         """Randomly sample a non-padded point from the height map, returning (x, y, height)."""

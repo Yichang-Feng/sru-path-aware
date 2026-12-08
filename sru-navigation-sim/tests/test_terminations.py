@@ -84,6 +84,13 @@ def make_forces(base_n: float = 0.0, hip_n: float = 0.0) -> torch.Tensor:
     return forces
 
 
+def make_forces_vec(base=(0.0, 0.0, 0.0), hip=(0.0, 0.0, 0.0), thigh=(0.0, 0.0, 0.0)) -> torch.Tensor:
+    forces = torch.zeros(N, H, len(BODIES), 3)
+    for k, vec in enumerate((base, hip, thigh)):
+        forces[:, :, k, :] = torch.tensor(vec, dtype=torch.float32)
+    return forces
+
+
 def cfg():
     return SimpleNamespace(name="contact_forces", body_ids=[0, 1, 2])
 
@@ -118,6 +125,38 @@ def test_exemption_is_the_only_difference_from_old_behaviour():
     """The pre-change code path (no exempt bodies) terminates on the state the exemption forgives."""
     env = _Env(make_forces(base_n=200.0), root_z=1.35, terrain=make_terrain())
     assert illegal_contact_navigation(env, 1.0, cfg(), stair_exempt_bodies=()).tolist() == [True]
+
+
+def test_hip_vertical_scrape_on_tread_is_exempt():
+    env = _Env(make_forces_vec(hip=(0.0, 0.0, 200.0)), root_z=1.2, terrain=make_terrain())  # 0.2 m
+    assert illegal_contact_navigation(env, 1.0, cfg()).tolist() == [False]
+
+
+def test_hip_horizontal_hit_on_tread_still_terminates():
+    env = _Env(make_forces_vec(hip=(200.0, 0.0, 0.0)), root_z=1.2, terrain=make_terrain())
+    assert illegal_contact_navigation(env, 1.0, cfg()).tolist() == [True]
+
+
+def test_vertical_scrape_below_clearance_terminates():
+    env = _Env(make_forces_vec(hip=(0.0, 0.0, 200.0)), root_z=1.05, terrain=make_terrain())  # 0.05 m
+    assert illegal_contact_navigation(env, 1.0, cfg()).tolist() == [True]
+
+
+def test_base_vertical_scrape_at_low_clearance_is_exempt():
+    env = _Env(make_forces_vec(base=(0.0, 0.0, 200.0)), root_z=1.2, terrain=make_terrain())  # 0.2 m
+    assert illegal_contact_navigation(env, 1.0, cfg()).tolist() == [False]
+
+
+def test_thigh_vertical_scrape_is_exempt():
+    env = _Env(make_forces_vec(thigh=(0.0, 0.0, 200.0)), root_z=1.35, terrain=make_terrain())
+    assert illegal_contact_navigation(env, 1.0, cfg()).tolist() == [False]
+
+
+def test_vertical_rule_is_what_changes_the_low_clearance_outcome():
+    """Pre-change path (no exempt bodies at all): the same low-clearance vertical contact terminates."""
+    env = _Env(make_forces_vec(base=(0.0, 0.0, 200.0)), root_z=1.2, terrain=make_terrain())
+    assert illegal_contact_navigation(env, 1.0, cfg(), stair_exempt_bodies=(),
+                                      stair_vertical_bodies=()).tolist() == [True]
 
 
 def test_below_threshold_never_terminates():
