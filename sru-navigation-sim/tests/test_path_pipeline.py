@@ -1056,6 +1056,124 @@ def test_v18_unplannable_episodes_are_resampled_and_capped():
     )
 
 
+def _stairs_tile_reachable(cfg) -> tuple[bool, bool]:
+    """(has platforms, every platform cell is in the largest walkable component).
+
+    Walkability mirrors the planner: ``~obstacle_mask`` (the pre-padding snapshot the PRM uses)
+    plus the 0.25 m height-step limit. The sampling ``valid_mask`` is deliberately not used - the
+    height-transition padding intentionally invalidates cells near the stair edges for spawn/goal
+    placement while the planner may still drive there.
+    """
+    from collections import deque
+
+    heights = cfg.height_field_visual[0].detach().cpu().numpy()
+    obstacle = cfg.height_field_obstacle_mask[0].detach().cpu().numpy().astype(bool)
+    platform = cfg.height_field_platform_mask[0].detach().cpu().numpy().astype(bool)
+    walkable = ~obstacle
+    rows, cols = heights.shape
+    max_dh = 0.25 / cfg.vertical_scale
+    comp = np.full((rows, cols), -1, dtype=np.int32)
+    sizes: list[int] = []
+    for x in range(rows):
+        for y in range(cols):
+            if not walkable[x, y] or comp[x, y] >= 0:
+                continue
+            cid = len(sizes)
+            comp[x, y] = cid
+            queue = deque([(x, y)])
+            n = 0
+            while queue:
+                cx, cy = queue.popleft()
+                n += 1
+                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    nx, ny = cx + dx, cy + dy
+                    if (
+                        0 <= nx < rows
+                        and 0 <= ny < cols
+                        and walkable[nx, ny]
+                        and comp[nx, ny] < 0
+                        and abs(float(heights[nx, ny]) - float(heights[cx, cy])) <= max_dh
+                    ):
+                        comp[nx, ny] = cid
+                        queue.append((nx, ny))
+            sizes.append(n)
+    plat_cells = platform.nonzero()
+    if len(plat_cells[0]) == 0:
+        return False, False
+    if not sizes:
+        return False, True
+    main = int(np.argmax(sizes))
+    return True, bool(np.all(comp[plat_cells] == main))
+
+
+def _make_stairs_tile_cfg(seed: int):
+    from isaaclab_nav_task.terrains.hf_terrains_maze_cfg import HfMazeTerrainCfg
+
+    cfg = HfMazeTerrainCfg(
+        size=(30.0, 30.0),
+        horizontal_scale=0.1,
+        vertical_scale=0.005,
+        add_goal=True,
+        add_noise_to_flat=False,
+        randomize_wall=False,
+        random_wall_ratio=0.0,
+        open_probability=0.9,
+        grid_size=(15, 15),
+        cell_size=2.0,
+        wall_height=1.5,
+        stairs=True,
+        stair_num_steps=10,
+        stair_cell_pixels=30,
+        stair_side_walls=True,
+        stair_width_m=1.35,
+        stair_step_height_min=0.15,
+        stair_step_height_max=0.20,
+        center_clear_half_cells=0,
+    )
+    cfg.rng = np.random.default_rng(seed)
+    return cfg
+
+
+def test_v18_stair_platforms_are_reachable_from_the_floor():
+    """v1.8-rev13 - a staircase must open into the tile, not into the surrounding wall.
+
+    The platform/stair block descends to its own boundary; the cells outside it are ordinary
+    obstacle candidates. Without carving those exits the platform can be sealed (the "walk down
+    the stairs into a wall" tiles), which is also why A* failures concentrated on stairs.
+    """
+    from isaaclab_nav_task.terrains.hf_terrains_maze import maze_terrain
+
+    checked = 0
+    for seed in range(8):
+        cfg = _make_stairs_tile_cfg(seed)
+        maze_terrain(1.0, cfg)
+        has_platforms, reachable = _stairs_tile_reachable(cfg)
+        if not has_platforms:
+            continue
+        checked += 1
+        assert reachable, f"seed {seed}: a stair platform is not reachable from the tile floor"
+    assert checked >= 3, f"only {checked} seeds generated a staircase; test is vacuous"
+
+
+def test_stair_exit_opening_is_load_bearing(monkeypatch):
+    """Without the exit carving at least one seed must produce a sealed platform."""
+    import isaaclab_nav_task.terrains.hf_terrains_maze as hfm
+
+    monkeypatch.setattr(hfm, "_open_stair_exits", lambda *args, **kwargs: set())
+    monkeypatch.setattr(hfm, "_connect_stair_platforms", lambda *args, **kwargs: None)
+    failures = 0
+    checked = 0
+    for seed in range(8):
+        cfg = _make_stairs_tile_cfg(seed)
+        hfm.maze_terrain(1.0, cfg)
+        has_platforms, reachable = _stairs_tile_reachable(cfg)
+        if has_platforms:
+            checked += 1
+            failures += 0 if reachable else 1
+    assert checked >= 3
+    assert failures > 0, "the old placement must be shown to seal at least one platform"
+
+
 def test_long_stair_generator_matches_deployment_length():
     """v1.6 long stairs: 10 x 0.3 m tread (3 m run), 0.15-0.18 m steps, side walls."""
     from isaaclab_nav_task.terrains.hf_terrains_maze import StairGenerator

@@ -21,6 +21,8 @@ the patches system and stored on TerrainImporter for access via:
 
 from __future__ import annotations
 
+from collections import deque
+
 import numpy as np
 from dataclasses import dataclass, field
 from scipy.ndimage import binary_dilation, rotate, shift
@@ -454,6 +456,7 @@ class StairGenerator:
             scraping its belly on the step edges.
         """
         layout = self.LAYOUTS[rng.integers(len(self.LAYOUTS))]
+        self.last_layout = layout
         cell_px = self.cell_pixels
         size = STAIRS.STAIR_GRID_SIZE * cell_px
 
@@ -622,6 +625,12 @@ def maze_terrain(difficulty: float, cfg: "hf_terrains_maze_cfg.HfMazeTerrainCfg"
 
         clear_center(maze, terrain, cell_pixels, cfg.center_clear_half_cells)
 
+    # v1.8-rev13: a staircase must open into the tile. Open the stair exits (done at placement) and
+    # connect any platform still isolated by the surrounding obstacles to the main free component.
+    # Runs before the obstacle-mask snapshot so the planner sees the carved corridor as free.
+    if cfg.stairs:
+        _connect_stair_platforms(terrain, cfg)
+
     # v1.5-F: goal regions that force a behaviour to reach. Today that is the stair platform (the
     # path has to climb). v1.6 adds the narrow-door tile; its goal/spawn are sampled on opposite
     # sides by chance, and the PRM's stored door-centerline nodes make the 1.0-1.1 m opening
@@ -703,6 +712,151 @@ def _add_walls(
                 terrain.set_obstacle(xs, xe, ys, ye, h)
 
 
+def _open_stair_exits(
+    terrain: TerrainData,
+    xs: int,
+    ys: int,
+    stair_gen: "StairGenerator",
+    layout: dict,
+    cell_pixels: int,
+    max_cells: int = 3,
+) -> set[tuple[int, int]]:
+    """Carve each staircase's low-end exit through the cells outside the platform block.
+
+    The 3x3 platform/stair structure descends to its own boundary, and the cells just outside are
+    ordinary maze/obstacle cells placed independently (before or after the structure). They can
+    seal the exit, leaving the whole platform reachable only by walking into a wall. Clear a
+    corridor of the stair width outward until it reaches open floor, and return the maze cells it
+    touches so the caller can reserve them from later obstacle placement.
+    """
+    cell_px = stair_gen.cell_pixels
+    corridor_px = (
+        int(round(stair_gen.stair_width_m / stair_gen.horizontal_scale))
+        if stair_gen.stair_width_m > 0
+        else cell_px
+    )
+    half = max(1, corridor_px // 2)
+    rows, cols = terrain.heights.shape
+    n_grid = STAIRS.STAIR_GRID_SIZE
+    touched: set[tuple[int, int]] = set()
+
+    for gx, gy, direction in layout["stairs"]:
+        # Only a staircase whose low end is on the structure boundary can be opened outward.
+        if direction == "e" and gx == 0:  # low at the west edge
+            edge = xs + gx * cell_px
+            axis, sign = 0, -1
+            lo, hi = ys + gy * cell_px + cell_px // 2 - half, ys + gy * cell_px + cell_px // 2 + half + 1
+        elif direction == "w" and gx == n_grid - 1:  # low at the east edge
+            edge = xs + (gx + 1) * cell_px
+            axis, sign = 0, 1
+            lo, hi = ys + gy * cell_px + cell_px // 2 - half, ys + gy * cell_px + cell_px // 2 + half + 1
+        elif direction == "n" and gy == 0:  # low at the south edge
+            edge = ys + gy * cell_px
+            axis, sign = 1, -1
+            lo, hi = xs + gx * cell_px + cell_px // 2 - half, xs + gx * cell_px + cell_px // 2 + half + 1
+        elif direction == "s" and gy == n_grid - 1:  # low at the north edge
+            edge = ys + (gy + 1) * cell_px
+            axis, sign = 1, 1
+            lo, hi = xs + gx * cell_px + cell_px // 2 - half, xs + gx * cell_px + cell_px // 2 + half + 1
+        else:
+            continue
+
+        for k in range(max_cells):
+            if axis == 0:
+                x0, x1 = sorted((edge + sign * k * cell_pixels, edge + sign * (k + 1) * cell_pixels))
+                y0, y1 = lo, hi
+            else:
+                y0, y1 = sorted((edge + sign * k * cell_pixels, edge + sign * (k + 1) * cell_pixels))
+                x0, x1 = lo, hi
+            x0, x1 = max(0, x0), min(rows, x1)
+            y0, y1 = max(0, y0), min(cols, y1)
+            if x0 >= x1 or y0 >= y1:
+                break
+            open_floor = bool(np.all(terrain.heights[x0:x1, y0:y1] == 0)) and bool(
+                terrain.valid_mask[x0:x1, y0:y1].all()
+            )
+            if not open_floor:
+                terrain.heights[x0:x1, y0:y1] = 0
+                terrain.valid_mask[x0:x1, y0:y1] = True
+            for mx in range(x0 // cell_pixels, (x1 - 1) // cell_pixels + 1):
+                for my in range(y0 // cell_pixels, (y1 - 1) // cell_pixels + 1):
+                    touched.add((mx, my))
+            if open_floor:
+                break
+    return touched
+
+
+def _connect_stair_platforms(terrain: TerrainData, cfg) -> None:
+    """Ensure every platform is walkable from the tile's largest free component.
+
+    Opening the stair exits is not enough: the exit cell itself can be a pocket enclosed by
+    independently placed obstacles. Flood-fill the walkable grid (4-neighbour, height step <=
+    0.25 m); for every platform component that is not the largest, carve a floor corridor from its
+    closest non-structure cell to the nearest cell of the largest component.
+    """
+    from scipy.ndimage import distance_transform_edt
+
+    heights = terrain.heights
+    valid = terrain.valid_mask
+    platform = terrain.platform_mask
+    if not platform.any():
+        return
+    max_dh = int(round(0.25 / cfg.vertical_scale))
+    rows, cols = heights.shape
+    comp = np.full((rows, cols), -1, dtype=np.int32)
+    sizes: list[int] = []
+    for x in range(rows):
+        for y in range(cols):
+            if not valid[x, y] or comp[x, y] >= 0:
+                continue
+            cid = len(sizes)
+            comp[x, y] = cid
+            queue = deque([(x, y)])
+            n = 0
+            while queue:
+                cx, cy = queue.popleft()
+                n += 1
+                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    nx, ny = cx + dx, cy + dy
+                    if (
+                        0 <= nx < rows
+                        and 0 <= ny < cols
+                        and valid[nx, ny]
+                        and comp[nx, ny] < 0
+                        and abs(int(heights[nx, ny]) - int(heights[cx, cy])) <= max_dh
+                    ):
+                        comp[nx, ny] = cid
+                        queue.append((nx, ny))
+            sizes.append(n)
+    if len(sizes) <= 1:
+        return
+    main = int(np.argmax(sizes))
+    main_mask = comp == main
+    dist_main, nearest = distance_transform_edt(~main_mask, return_indices=True)
+    structure = platform | terrain.stair_mask
+
+    for cid in sorted(set(comp[platform].tolist()) - {-1, main}):
+        cells = np.argwhere(comp == cid)
+        # Prefer the component's floor/exit cells (not platform/stairs) as the corridor start.
+        floor_cells = cells[~structure[cells[:, 0], cells[:, 1]]]
+        pool = floor_cells if floor_cells.size else cells
+        k = int(np.argmin(dist_main[pool[:, 0], pool[:, 1]]))
+        src = tuple(int(v) for v in pool[k])
+        tgt = (int(nearest[0, src[0], src[1]]), int(nearest[1, src[0], src[1]]))
+        # Carve a straight corridor (Bresenham-ish DDA) with a 1.2 m wide band.
+        steps = max(abs(tgt[0] - src[0]), abs(tgt[1] - src[1]))
+        width = max(1, int(round(0.6 / cfg.horizontal_scale)))
+        for s in range(steps + 1):
+            t = s / max(1, steps)
+            px = int(round(src[0] + (tgt[0] - src[0]) * t))
+            py = int(round(src[1] + (tgt[1] - src[1]) * t))
+            x0, x1 = max(0, px - width), min(rows, px + width + 1)
+            y0, y1 = max(0, py - width), min(cols, py + width + 1)
+            band = ~structure[x0:x1, y0:y1]
+            heights[x0:x1, y0:y1][band] = 0
+            valid[x0:x1, y0:y1][band] = True
+
+
 def _add_stairs(
     rng: np.random.Generator,
     terrain: TerrainData,
@@ -761,6 +915,13 @@ def _add_stairs(
                 for dx in range(span):
                     for dy in range(span):
                         processed.add((x + dx, y + dy))
+                # Open the stair exits outward and reserve their cells: the cells just outside the
+                # structure are ordinary obstacle candidates and would otherwise seal the stairs.
+                layout = getattr(stair_gen, "last_layout", None)
+                if layout is not None:
+                    processed |= _open_stair_exits(
+                        terrain, xs, ys, stair_gen, layout, cell_pixels
+                    )
 
             elif rng.random() < obstacle_prob:
                 xs, xe, ys, ye = get_cell_bounds(
