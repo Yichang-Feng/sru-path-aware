@@ -41,6 +41,7 @@ docs/
 | 文件 | 内容 |
 |---|---|
 | [training_strategy_v1p8_2026-12-05.md](ops/training_strategy_v1p8_2026-12-05.md) | v1.8 逐档训练日志：手动分档协议、每档判定线、低噪声两轮、路径修复后的重测、当前的 bar-3 + 低台阶阶段 |
+| [train_log_reading_guide_2026-12-08.md](ops/train_log_reading_guide_2026-12-08.md) | 训练日志判读：日志分组、`Metrics/robot_goal` 全表、奖励/终止/loss 的读法、常见误读、r3 的 time_out 平台案例 |
 
 ## reports/ —— 发生了什么（**不提交**）
 
