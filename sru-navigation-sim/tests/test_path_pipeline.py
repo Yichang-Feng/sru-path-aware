@@ -288,6 +288,7 @@ def make_multi_path(points, seg_passable=None, gate=0.8):
     mp._last_idx_glob = None
     mp._last_advance = None
     mp.a_star_failed = torch.zeros(1, dtype=torch.bool)
+    mp.step_displacement = None
     mp._world_points = np.asarray(points, dtype=np.float64)
     return mp
 
@@ -330,6 +331,38 @@ def test_jump_over_invalid_segments_is_capped_at_pay_cap():
     place(mp, 3.0)
     _, paid = mp._v2_path_metrics()
     assert float(paid) == pytest.approx(1.5)
+
+
+def test_payment_is_capped_by_actual_displacement():
+    """S1b - a 0.6 m projection advance after a 0.2 m body step pays 0.25 m, not 0.6 m.
+
+    This is the inflated-arc case: a kinked/injected path lets the projection slide farther than
+    the robot walks, and the pre-S1b code paid the arc in full (invalid 0.140 m/step vs valid
+    0.070 m/step measured on r3, 69% of all paid metres).
+    """
+    points = straight_points(length_m=20.0)
+    mp = make_multi_path(points)
+    place(mp, 0.0)
+    mp._v2_path_metrics()
+
+    place(mp, 0.6)
+    mp.step_displacement = torch.tensor([0.2])
+    _, paid = mp._v2_path_metrics()
+    assert float(paid) == pytest.approx(0.25, abs=1e-5)
+
+
+def test_jump_over_invalid_is_exempt_from_the_displacement_cap():
+    """S1b - the "genuinely went around a blocked segment" jump keeps its full PAY_CAP."""
+    points = straight_points()
+    seg_passable = [True, False, False] + [True] * 10
+    mp = make_multi_path(points, seg_passable=seg_passable)
+    place(mp, 0.2)
+    mp._v2_path_metrics()
+
+    place(mp, 3.0)
+    mp.step_displacement = torch.tensor([0.05])
+    _, paid = mp._v2_path_metrics()
+    assert float(paid) == pytest.approx(1.5, abs=1e-5)
 
 
 def test_walking_along_path_pays_every_metre():

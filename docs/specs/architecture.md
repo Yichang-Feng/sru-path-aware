@@ -286,12 +286,23 @@ Phase/Paper 等旧任务仍是 `"legacy"`，两者不要混。
 
 ```
 advance  = clamp(s_track_new - s_reward, 0, PAY_CAP = 1.5)
+cap      = jump_over_invalid ? PAY_CAP : step_displacement + 0.05
+advance  = min(advance, cap)                     # v1.8-rev14 (S1b)
 payable  = |s_glob - s_track_new| <= CONT_TOL (0.5)  and  d_glob <= gate
 progress = payable and advance > EPS (0.04) ? advance : 0
 ```
 
-要点：**没付款时水位线也涨**。离线期间走的米数不会被补发，但也不欠账——回到门内后
-`advance` 立刻非零，马上继续收钱。它不是延迟惩罚，只是“离开路径的那几米不给钱”。
+**按真实位移封顶（v1.8-rev14，S1b）**：`step_displacement` 是机器人本体在两次 `update()`
+之间的 3D 位移（含垂直分量，楼梯的竖向米数不被误伤）。路径弧长不是行走距离：在折角/被注入的
+阻塞段上，投影会沿折角两腿“上坡再下坡”，`s_track` 可以前进到本体位移的约 2 倍。2026-12-09
+在 r3 `model_3998` 上实测：最近段 invalid 的步每步付 **0.140 m**，valid 只有 **0.070 m**，
+且 **69%** 的已付米数来自 invalid 段（撞墙局更是 81%）——等于奖励“沿坏路径走”。封顶后
+invalid 段最多按实际走过的米数付款。**唯一豁免是 `jump_over_invalid`**：投影跳过整段不可行
+内部（机器人真的绕过去）时仍按 `PAY_CAP` 付，保住绕行的补付通道。
+
+要点：**没付款时水位线也涨**。离线期间走的米数不会被补发（除非触发 `jump_over_invalid`），
+但也不欠账——回到门内后 `advance` 立刻非零，马上继续收钱。它不是延迟惩罚，只是“离开路径的
+那几米不给钱”。
 
 ### 4.6 输出
 
@@ -767,7 +778,7 @@ Go2W v1.6 : runner 与 B2W 完全相同（seed 60, 6000 it）| env 与 B2W 统�
             LR 1e-3→1e-4 (cosine) | entropy .001→0 (hold 400, span 2600)
             σ 上界 −0.4（保持到 300）→ −0.6 @2200 → −1.0 @3600 → −1.386 @5500（续训尾段）
 路径      : 类别 [.60,.25,.05,.10] | PRM N=3000, k=11, padding 4 格 | seg padding 0.31 m
-            门 0.8 / 1.2 / max(1.6,·) | 记账 SYNC 1.0 m/步, CONT_TOL 0.5, PAY_CAP 1.5
+            门 0.8 / 1.2 / max(1.6,·) | 记账 SYNC 1.0 m/步, CONT_TOL 0.5, PAY_CAP 1.5, 付款≤本体 3D 位移+0.05
 驻留门槛  : B2W 8 步 | Go2W v1.6 训练 GO2W_DWELL_STEPS（当前 3），Play 固定 3
 训练规模  : 1046 envs ≈ 13.6 GB 显存（24 GB 卡上不要并发第二个 sim）
 ```
@@ -871,3 +882,4 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **v1.8-rev11** | — | 踏面豁免扩展到**垂直接触**：踏面格内、`\|fz\| > \|fh\|`、离地 > 0.18 m 时 base/hip/thigh 都不终止（台阶面刷碰）；水平力（侧墙/立面）与低离地塌陷仍终止。依据：model_3998 在部署台阶上 14 次楼梯接触中 5 次是垂直台阶面刷碰（41–743 N），水平撞墙 616–2971 N，力方向可清楚分开。见 §10.1 |
 | **v1.8-rev12** | — | PRM A* 失败后先跑**网格 A* 兜底**（0.1 m 自由格、8 邻接、`free & ~padding`、clearance ≥ `seg_padding_m`、高度差 ≤ `max_height_diff`）：格子连通但 PRM 断连（stairs/maze 窄走廊）的回合不再给直线，`a_star_failed=False`，新增 `GlobalPath.a_star_grid_fallback`；只有网格也断连（真封闭口袋）才保留直线兜底与 goal 重抽。单测：U 形墙 PRM 断连 → 网格必经门洞；密封口袋 → 仍直线。见 §4.2、§4.7 |
 | **v1.8-rev13** | — | stairs 生成器打通楼梯出口（`_open_stair_exits`）并做平台连通性后处理（`_connect_stair_platforms`）：低端出口外的障碍格清成地面并保留，孤立平台用 1.2 m 走廊接到主自由区；两步都在障碍掩码快照前。此前楼梯低端直接对墙，平台可能整块不可达，stairs 的 A* 失败与直线兜底由此产生。单测：8 个种子生成的 stairs 瓦片全部平台可达；去掉修复后至少一个种子出现封闭平台。见 §3.1 |
+| **v1.8-rev14** | — | **进度付款按真实 3D 位移封顶（S1b）**：`MultiPath.update` 记录 `step_displacement`，`_v2_path_metrics` 把 `advance` 限制在 `step_displacement + 0.05 m`，`jump_over_invalid` 豁免。理由：折角/注入阻塞段让投影弧长跑到本体位移的约 2 倍，r3 上 invalid 段每步付 0.140 m（valid 0.070 m）、占全部付款 69%（撞墙局 81%），等于奖励“沿坏路径走”。单测：0.6 m 投影/0.2 m 位移只付 0.25 m；跳段仍付 1.5 m。诊断见 `docs/reports/go2w_r3_obstacle_freeze_diagnosis_and_s1b_fix_2026-12-09.md`。见 §4.5 |

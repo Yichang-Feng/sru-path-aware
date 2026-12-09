@@ -176,6 +176,10 @@ class MultiPath:
         self.s_reward: torch.Tensor = torch.zeros((num_envs,), dtype=torch.float32, device=self.device)
         self._last_inv_pos: Optional[torch.Tensor] = None
         self._last_inv_rot: Optional[torch.Tensor] = None
+        # S1b (2026-12-09): the robot's actual 3D displacement between the two calls to `update`,
+        # used to cap the metric progress. `None` on the first call (and for legacy metrics).
+        self._prev_robot_pos_w: Optional[torch.Tensor] = None
+        self.step_displacement: Optional[torch.Tensor] = None
         # Whether the last rebuild's A* search failed (the path is then a straight spawn->goal
         # fallback, i.e. useless as a guide). Surfaced as a metric so the rate is visible instead of
         # being buried in a console warning storm.
@@ -336,6 +340,16 @@ class MultiPath:
         self.paths_unscaled.copy_(path_b_unscaled)
         self._last_inv_pos = inv_pos
         self._last_inv_rot = inv_rot
+        # S1b: cap the metric progress by what the body actually moved. The path arc is not the
+        # travelled distance: at a kink (or an injected blocking event) the projection slides up one
+        # leg and down the other while the robot walks straight, so `s_track` can advance ~2x the
+        # body displacement. Measured 2026-12-09 on r3: invalid-nearest steps paid 0.140 m/step vs
+        # 0.070 m/step on valid ones, and 69% of all paid metres came from invalid segments.
+        if self._prev_robot_pos_w is None:
+            self.step_displacement = None
+        else:
+            self.step_displacement = torch.norm(robot_pos_w - self._prev_robot_pos_w, dim=1)
+        self._prev_robot_pos_w = robot_pos_w.clone()
 
         distances = torch.norm(path_b_unscaled, dim=-1, keepdim=True) + 1e-9
         path_dirs = path_b_unscaled / distances
@@ -492,6 +506,18 @@ class MultiPath:
         )
 
         advance = torch.clamp(s_track_new - self.s_reward, min=0.0, max=pay_cap)
+        # S1b: no metre of inflation. The projection may slide along a kinked/blocked stretch faster
+        # than the robot walks it, and the pre-S1b code paid that arc in full. Cap the paid advance
+        # at the body's real 3D displacement (so stairs keep their vertical metre); the one
+        # legitimate exception is a jump whose interior is entirely invalid - that is the
+        # "genuinely went around a blocked segment" case, which must keep paying up to `pay_cap`.
+        if getattr(self, "step_displacement", None) is not None:
+            cap = torch.where(
+                jump_over_invalid,
+                torch.full_like(advance, float(pay_cap)),
+                self.step_displacement + 0.05,
+            )
+            advance = torch.minimum(advance, cap)
         progress = torch.where(payable & (advance > eps), advance, torch.zeros_like(advance))
 
         self.s_reward = torch.maximum(self.s_reward, s_track_new)
