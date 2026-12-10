@@ -13,6 +13,7 @@ environment's goal/spawn is resampled - see
 
 from __future__ import annotations
 
+import os
 import random
 from typing import Optional, Sequence
 
@@ -48,6 +49,26 @@ PAY_CAP: float = 1.5
 
 EPS: float = 0.04
 """Progress below this (m/step) is noise and is not paid."""
+
+# --- S1b refinement (v1.8-rev18, 2026-12-10) ---
+S1B_CAP_RATIO: float = 1.5
+"""S1b: paid advance may exceed the body's 3D displacement by at most this factor."""
+
+S1B_CAP_SLACK_M: float = 0.02
+"""S1b: extra metres allowed on top of `S1B_CAP_RATIO * displacement` when the cap fires."""
+
+S1B_CAP_TRIGGER_RATIO: float = 2.0
+"""S1b: the cap only fires when the projection outran the body by more than this factor.
+
+The old additive cap (`displacement + 0.05`) was 2.5-3.5x displacement at crawling speed - exactly
+where a projection sliding along a wall pays - and 1.25x at 1 m/s, where it taxed corner cutting.
+"""
+
+S1B_JUMP_SLACK_M: float = 0.1
+"""S1b: a `jump_over_invalid` payment is bounded by the displacement accumulated since the last
+payment plus this slack. Without it the jump exemption pays up to `PAY_CAP` for metres the body
+never walked, which is the remaining farm once per-step inflation is capped."""
+
 
 LOCAL_HORIZON_M: float = 6.0
 """Lookahead (m) covered by the local path observation."""
@@ -148,6 +169,12 @@ class MultiPath:
         self.num_seg = max(1, self.size_path - 1)
         self.num_dense = cfg_path.num_dense_points
         self.metrics_v2 = cfg_path.path_pipeline == "v2"
+        # S1b A/B knob (2026-12-09): `GO2W_S1B_DISPLACEMENT_CAP=0` disables the "pay no more than
+        # the body actually moved" cap, reproducing the pre-S1b reward for the plain-resume control
+        # arm. Default is on, i.e. the committed behaviour is unchanged.
+        self.s1b_displacement_cap = os.environ.get("GO2W_S1B_DISPLACEMENT_CAP", "1") != "0"
+        if not self.s1b_displacement_cap:
+            print("[S1b] displacement cap DISABLED (plain-resume control arm)", flush=True)
 
         self.paths: list[GlobalPath] = []
         self.paths_tensor: torch.Tensor = torch.zeros((num_envs, self.size_path, 4), dtype=torch.float32, device=self.device)
@@ -180,6 +207,9 @@ class MultiPath:
         # used to cap the metric progress. `None` on the first call (and for legacy metrics).
         self._prev_robot_pos_w: Optional[torch.Tensor] = None
         self.step_displacement: Optional[torch.Tensor] = None
+        # S1b refinement (v1.8-rev18): body displacement walked while the payment gate was closed,
+        # i.e. since the last payment. Bounds the `jump_over_invalid` lump to real detour metres.
+        self._unpaid_disp: torch.Tensor = torch.zeros((num_envs,), dtype=torch.float32, device=self.device)
         # Whether the last rebuild's A* search failed (the path is then a straight spawn->goal
         # fallback, i.e. useless as a guide). Surfaced as a metric so the rate is visible instead of
         # being buried in a console warning storm.
@@ -253,6 +283,7 @@ class MultiPath:
         self.last_best_progress[env_id] = 0.0
         self.s_track[env_id] = 0.0
         self.s_reward[env_id] = 0.0
+        self._unpaid_disp[env_id] = 0.0
         self.a_star_failed[env_id] = bool(path.a_star_failed)
 
         self.seg_passable[env_id] = torch.as_tensor(path.seg_passable, device=self.device, dtype=torch.bool)
@@ -506,19 +537,33 @@ class MultiPath:
         )
 
         advance = torch.clamp(s_track_new - self.s_reward, min=0.0, max=pay_cap)
-        # S1b: no metre of inflation. The projection may slide along a kinked/blocked stretch faster
-        # than the robot walks it, and the pre-S1b code paid that arc in full. Cap the paid advance
-        # at the body's real 3D displacement (so stairs keep their vertical metre); the one
-        # legitimate exception is a jump whose interior is entirely invalid - that is the
-        # "genuinely went around a blocked segment" case, which must keep paying up to `pay_cap`.
-        if getattr(self, "step_displacement", None) is not None:
-            cap = torch.where(
-                jump_over_invalid,
-                torch.full_like(advance, float(pay_cap)),
-                self.step_displacement + 0.05,
+        # S1b (v1.8-rev14/rev18): no metre of inflation. The projection may slide along a
+        # kinked/blocked stretch faster than the robot walks it, and the pre-S1b code paid that arc
+        # in full. The cap is ratio-based and only fires where the projection clearly outran the
+        # body; the `jump_over_invalid` exemption (the robot genuinely went around a blocked
+        # stretch) is settled against the displacement actually walked while the gate was closed.
+        if getattr(self, "s1b_displacement_cap", True) and getattr(self, "step_displacement", None) is not None:
+            disp = self.step_displacement
+            slide = (advance > S1B_CAP_TRIGGER_RATIO * disp) & ~jump_over_invalid
+            advance = torch.where(
+                slide, torch.minimum(advance, S1B_CAP_RATIO * disp + S1B_CAP_SLACK_M), advance
             )
-            advance = torch.minimum(advance, cap)
+            jump_credit = torch.clamp(self._unpaid_disp + S1B_JUMP_SLACK_M, max=float(pay_cap))
+            advance = torch.where(jump_over_invalid, torch.minimum(advance, jump_credit), advance)
         progress = torch.where(payable & (advance > eps), advance, torch.zeros_like(advance))
+        if getattr(self, "s1b_displacement_cap", True) and getattr(self, "step_displacement", None) is not None:
+            # Metres walked while the gate was closed feed the next jump payment; any payment
+            # (including the jump itself) resets the tally. The per-step add is clamped so an
+            # episode-reset teleport cannot bank credit for a later jump.
+            self._unpaid_disp = torch.where(
+                progress > 0.0,
+                torch.zeros_like(self._unpaid_disp),
+                torch.where(
+                    payable,
+                    self._unpaid_disp,
+                    self._unpaid_disp + self.step_displacement.clamp(max=float(pay_cap)),
+                ),
+            )
 
         self.s_reward = torch.maximum(self.s_reward, s_track_new)
         self.s_track = s_track_new

@@ -286,19 +286,37 @@ Phase/Paper 等旧任务仍是 `"legacy"`，两者不要混。
 
 ```
 advance  = clamp(s_track_new - s_reward, 0, PAY_CAP = 1.5)
-cap      = jump_over_invalid ? PAY_CAP : step_displacement + 0.05
-advance  = min(advance, cap)                     # v1.8-rev14 (S1b)
+slide    = !jump_over_invalid and advance > 2.0 * step_displacement
+advance  = slide ? min(advance, 1.5 * step_displacement + 0.02) : advance   # v1.8-rev18
+jump_credit = min(unpaid_disp + 0.1, PAY_CAP)
+advance  = jump_over_invalid ? min(advance, jump_credit) : advance           # v1.8-rev18
 payable  = |s_glob - s_track_new| <= CONT_TOL (0.5)  and  d_glob <= gate
 progress = payable and advance > EPS (0.04) ? advance : 0
+unpaid_disp = progress > 0 ? 0 : payable ? unpaid_disp
+                      : unpaid_disp + min(step_displacement, PAY_CAP)
 ```
 
-**按真实位移封顶（v1.8-rev14，S1b）**：`step_displacement` 是机器人本体在两次 `update()`
-之间的 3D 位移（含垂直分量，楼梯的竖向米数不被误伤）。路径弧长不是行走距离：在折角/被注入的
-阻塞段上，投影会沿折角两腿“上坡再下坡”，`s_track` 可以前进到本体位移的约 2 倍。2026-12-09
-在 r3 `model_3998` 上实测：最近段 invalid 的步每步付 **0.140 m**，valid 只有 **0.070 m**，
-且 **69%** 的已付米数来自 invalid 段（撞墙局更是 81%）——等于奖励“沿坏路径走”。封顶后
-invalid 段最多按实际走过的米数付款。**唯一豁免是 `jump_over_invalid`**：投影跳过整段不可行
-内部（机器人真的绕过去）时仍按 `PAY_CAP` 付，保住绕行的补付通道。
+**按真实位移封顶（v1.8-rev14 → rev18，S1b）**：`step_displacement` 是机器人本体在两次
+`update()` 之间的 3D 位移（含垂直分量，楼梯的竖向米数不被误伤）。路径弧长不是行走距离：在
+折角/被注入的阻塞段上，投影会沿折角两腿“上坡再下坡”，`s_track` 可以前进到本体位移的约 2 倍。
+2026-12-09 在 r3 `model_3998` 上实测：最近段 invalid 的步每步付 **0.140 m**，valid 只有
+**0.070 m**，且 **69%** 的已付米数来自 invalid 段（撞墙局更是 81%）——等于奖励“沿坏路径走”。
+
+rev18 把封顶改成两条：
+
+1. **比率封顶**：只有 `advance > 2 × step_displacement` 时才封顶，上限 `1.5 × 位移 + 0.02 m`。
+   旧的加性 `位移 + 0.05` 在爬行（0.005 m/步）时相当于 10 倍位移、在 0.25 m/s 时是 2 倍、
+   在 1 m/s 时只有 0.25 倍——低速时形同虚设（投影贴墙滑行照样付钱），高速时反而给切角和弯道
+   上税（5000 轮 A/B 里 pits −8pp 的可疑来源之一）。
+2. **jump 补付按真实绕行结算**：`jump_over_invalid`（投影跳过整段不可行内部）不再无条件付
+   `PAY_CAP`，而是按“gate 关闭以来累计的本体位移 + 0.1 m”封顶（`_unpaid_disp`：付款即清零，
+   只在不可付款的步累加，单步累加量本身封在 `PAY_CAP` 以防 episode 重置瞬移刷额度）。
+   真有绕行才付得出；停在障碍旁让投影翻面最多付 0.1 m。这是封顶后剩下的最大刷钱通道——
+   S1b 之后 invalid 付款份额仍有 66.6%（69.6% → 66.6%）。
+
+**A/B 开关（v1.8-rev15）**：`GO2W_S1B_DISPLACEMENT_CAP=0` 关闭该封顶，复现 S1b 之前的付款，
+用于 plain-resume 对照臂；默认 `1`（已提交行为不变）。`MultiPath.__init__` 读取，关闭时训练
+日志打印 `[S1b] displacement cap DISABLED`；单测覆盖开/关两种语义。
 
 要点：**没付款时水位线也涨**。离线期间走的米数不会被补发（除非触发 `jump_over_invalid`），
 但也不欠账——回到门内后 `advance` 立刻非零，马上继续收钱。它不是延迟惩罚，只是“离开路径的
@@ -501,6 +519,15 @@ path (80 = 20 点 × 4) ──► PathEncoder(d_model=32, heads=4, max_len=20) �
 - `dropout = 0.2`，掩码在时序上保持一致（`SimpleConsistentDropout`）。
 - 动作噪声是可学习的 `log_std`（不是状态相关），`init_noise_std = 1.0`，`log_std_min = −2.5`，
   上界由 §8.3 的日程移动。
+- **目标圈内噪声抑制（v1.8-rev16，rev17 起默认开启）**：`GO2W_GOAL_NOISE_RADIUS` / `_RAMP` /
+  `_MIN`（默认 `0.8` / `1.5` / `0.05`；设 `_RADIUS=0` 关闭）在 `act()` 里按观测中的**目标 log
+  距离**缩放 exploration std：半径内 ×`_MIN`，`_RAMP` 外 ×1，中间线性；`act_inference` 完全不改。
+  缩放是观测的确定性函数，rollout 与 PPO 更新重建同一分布，log-prob 比值一致。动机：dwell
+  要求 3 步 < 0.25 m/s，而训练噪声约 0.55 m/s/步（std 0.37 × 1.5 m/s），连续慢速几乎采不到，
+  策略会学出周期均值来对冲；到点抑制噪声让"停住"可学。A/B（500 轮，同起点同 seed，见
+  `docs/reports/go2w_goalnoise_500_2026-12-10.md`）：`in_goal_at_timeout` 31.5→1.4、stairs200
+  SR 0.45→0.55（摔倒局 89→61）、mixed200 持平、doors200 0.975→0.990；代价是近目标样本的 PPO
+  ratio 更易被 clip（稳态 KL ≈0.28 vs 0.21，学习率按迭代调度不受影响）。
 
 参数规模（实测，16 维 proprio）：每套 **3.77 M**（3,774,423），MDPO 两套共约 **7.55 M**。
 其中 LSTM-SRU 约 2.68 M、MLP（两个首层投影 + actor/critic 输出头）约 0.89 M、跨注意力约 0.18 M、
@@ -778,7 +805,8 @@ Go2W v1.6 : runner 与 B2W 完全相同（seed 60, 6000 it）| env 与 B2W 统�
             LR 1e-3→1e-4 (cosine) | entropy .001→0 (hold 400, span 2600)
             σ 上界 −0.4（保持到 300）→ −0.6 @2200 → −1.0 @3600 → −1.386 @5500（续训尾段）
 路径      : 类别 [.60,.25,.05,.10] | PRM N=3000, k=11, padding 4 格 | seg padding 0.31 m
-            门 0.8 / 1.2 / max(1.6,·) | 记账 SYNC 1.0 m/步, CONT_TOL 0.5, PAY_CAP 1.5, 付款≤本体 3D 位移+0.05
+            门 0.8 / 1.2 / max(1.6,·) | 记账 SYNC 1.0 m/步, CONT_TOL 0.5, PAY_CAP 1.5,
+            付款：投影>2×本体位移时封顶 1.5×位移+0.02 | jump≤累计绕行位移+0.1（rev18）
 驻留门槛  : B2W 8 步 | Go2W v1.6 训练 GO2W_DWELL_STEPS（当前 3），Play 固定 3
 训练规模  : 1046 envs ≈ 13.6 GB 显存（24 GB 卡上不要并发第二个 sim）
 ```
@@ -883,3 +911,7 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **v1.8-rev12** | — | PRM A* 失败后先跑**网格 A* 兜底**（0.1 m 自由格、8 邻接、`free & ~padding`、clearance ≥ `seg_padding_m`、高度差 ≤ `max_height_diff`）：格子连通但 PRM 断连（stairs/maze 窄走廊）的回合不再给直线，`a_star_failed=False`，新增 `GlobalPath.a_star_grid_fallback`；只有网格也断连（真封闭口袋）才保留直线兜底与 goal 重抽。单测：U 形墙 PRM 断连 → 网格必经门洞；密封口袋 → 仍直线。见 §4.2、§4.7 |
 | **v1.8-rev13** | — | stairs 生成器打通楼梯出口（`_open_stair_exits`）并做平台连通性后处理（`_connect_stair_platforms`）：低端出口外的障碍格清成地面并保留，孤立平台用 1.2 m 走廊接到主自由区；两步都在障碍掩码快照前。此前楼梯低端直接对墙，平台可能整块不可达，stairs 的 A* 失败与直线兜底由此产生。单测：8 个种子生成的 stairs 瓦片全部平台可达；去掉修复后至少一个种子出现封闭平台。见 §3.1 |
 | **v1.8-rev14** | — | **进度付款按真实 3D 位移封顶（S1b）**：`MultiPath.update` 记录 `step_displacement`，`_v2_path_metrics` 把 `advance` 限制在 `step_displacement + 0.05 m`，`jump_over_invalid` 豁免。理由：折角/注入阻塞段让投影弧长跑到本体位移的约 2 倍，r3 上 invalid 段每步付 0.140 m（valid 0.070 m）、占全部付款 69%（撞墙局 81%），等于奖励“沿坏路径走”。单测：0.6 m 投影/0.2 m 位移只付 0.25 m；跳段仍付 1.5 m。诊断见 `docs/reports/go2w_r3_obstacle_freeze_diagnosis_and_s1b_fix_2026-12-09.md`。见 §4.5 |
+| **v1.8-rev15** | — | S1b 增加运行期开关 `GO2W_S1B_DISPLACEMENT_CAP`（默认 `1`）：设 `0` 时跳过位移封顶，复现 S1b 之前的付款，用于 plain-resume 对照臂；构造 `MultiPath` 时读取，关闭时打印 `[S1b] displacement cap DISABLED`。单测覆盖开/关两种语义。见 §4.5 |
+| **v1.8-rev16** | — | **目标圈内动作噪声抑制**：`ActorCriticSRU.act()` 按观测中的目标 log 距离缩放 exploration std（`GO2W_GOAL_NOISE_RADIUS` / `_RAMP` / `_MIN`，默认关闭）；半径内 ×`_MIN`，`_RAMP` 外 ×1。缩放是观测的确定性函数，rollout 与 PPO 更新重建同一分布，log-prob 比值一致；`act_inference` 不变。动机：dwell 要 3 步 <0.25 m/s，而训练噪声约 0.55 m/s/步，策略可能学出周期均值对冲。单测覆盖缩放因子与 std 缩放。见 §7 |
+| **v1.8-rev17** | — | 目标圈内噪声抑制**改为默认开启**（`GO2W_GOAL_NOISE_RADIUS` 默认 `0` → `0.8`，ramp 1.5 / min 0.05 不变；设 `0` 关闭）。依据 500 轮同起点同 seed 的 A/B：训练 `in_goal_at_timeout` 27.6→1.4、stairs200 SR 0.45→0.55、mixed200 持平、doors200 0.975→0.990。报告 `docs/reports/go2w_goalnoise_500_2026-12-10.md`。见 §7 |
+| **v1.8-rev18** | — | **S1b 精细化**：① 位移封顶改为比率触发——仅 `advance > 2×位移` 时封顶，上限 `1.5×位移 + 0.02 m`（旧 `位移 + 0.05` 在爬行速度是 10 倍位移、在 1 m/s 只有 0.25 倍，低速挡不住滑行、高速给切角上税）；② `jump_over_invalid` 补付改为按“gate 关闭以来累计本体位移 + 0.1 m”封顶（`_unpaid_disp`，付款清零、单步累加封在 `PAY_CAP`），停在障碍旁让投影翻面最多付 0.1 m。单测覆盖比率触发两侧与 jump 结算。见 §4.5 |

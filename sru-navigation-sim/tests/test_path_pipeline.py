@@ -289,6 +289,8 @@ def make_multi_path(points, seg_passable=None, gate=0.8):
     mp._last_advance = None
     mp.a_star_failed = torch.zeros(1, dtype=torch.bool)
     mp.step_displacement = None
+    mp.s1b_displacement_cap = True
+    mp._unpaid_disp = torch.zeros(1)
     mp._world_points = np.asarray(points, dtype=np.float64)
     return mp
 
@@ -334,11 +336,12 @@ def test_jump_over_invalid_segments_is_capped_at_pay_cap():
 
 
 def test_payment_is_capped_by_actual_displacement():
-    """S1b - a 0.6 m projection advance after a 0.2 m body step pays 0.25 m, not 0.6 m.
+    """S1b - a 0.6 m projection advance after a 0.2 m body step pays 0.32 m, not 0.6 m.
 
     This is the inflated-arc case: a kinked/injected path lets the projection slide farther than
     the robot walks, and the pre-S1b code paid the arc in full (invalid 0.140 m/step vs valid
-    0.070 m/step measured on r3, 69% of all paid metres).
+    0.070 m/step measured on r3, 69% of all paid metres). rev18: the cap is
+    `1.5 * displacement + 0.02` and only fires above `2 * displacement` (0.6 > 0.4 here).
     """
     points = straight_points(length_m=20.0)
     mp = make_multi_path(points)
@@ -348,11 +351,83 @@ def test_payment_is_capped_by_actual_displacement():
     place(mp, 0.6)
     mp.step_displacement = torch.tensor([0.2])
     _, paid = mp._v2_path_metrics()
-    assert float(paid) == pytest.approx(0.25, abs=1e-5)
+    assert float(paid) == pytest.approx(0.32, abs=1e-5)
 
 
-def test_jump_over_invalid_is_exempt_from_the_displacement_cap():
-    """S1b - the "genuinely went around a blocked segment" jump keeps its full PAY_CAP."""
+def test_s1b_cap_spares_a_fast_legitimate_advance():
+    """rev18 - at 0.3 m/step a 0.5 m projection advance is geometry, not inflation, so it pays.
+
+    The old additive cap (`displacement + 0.05`) would have clipped this to 0.35 m: at speed the
+    additive slack shrinks relative to the step, taxing legitimate corner cutting (the suspected
+    pits cost in the 5000-iteration A/B).
+    """
+    points = straight_points(length_m=20.0)
+    mp = make_multi_path(points)
+    place(mp, 0.0)
+    mp._v2_path_metrics()
+
+    place(mp, 0.5)
+    mp.step_displacement = torch.tensor([0.3])
+    _, paid = mp._v2_path_metrics()
+    assert float(paid) == pytest.approx(0.5, abs=1e-5)
+
+
+def test_s1b_cap_tightens_at_crawl_speed():
+    """rev18 - 0.09 m of projection slide against 0.02 m walked pays 0.05, not 0.07.
+
+    The additive +0.05 slack was 2.5x displacement at crawl speed, where the projection sliding
+    along a wall is exactly the cheat S1b exists for; the ratio cap binds there instead.
+    """
+    points = straight_points(length_m=20.0)
+    mp = make_multi_path(points)
+    place(mp, 0.0)
+    mp._v2_path_metrics()
+
+    place(mp, 0.09)
+    mp.step_displacement = torch.tensor([0.02])
+    _, paid = mp._v2_path_metrics()
+    assert float(paid) == pytest.approx(0.05, abs=1e-5)
+
+
+def test_s1b_can_be_disabled():
+    """The A/B knob: with the cap off, the pre-S1b behaviour (0.6 m) is restored exactly."""
+    points = straight_points(length_m=20.0)
+    mp = make_multi_path(points)
+    place(mp, 0.0)
+    mp._v2_path_metrics()
+
+    place(mp, 0.6)
+    mp.step_displacement = torch.tensor([0.2])
+    mp.s1b_displacement_cap = False
+    _, paid = mp._v2_path_metrics()
+    assert float(paid) == pytest.approx(0.6, abs=1e-5)
+
+
+def test_jump_over_invalid_pays_what_the_body_walked_around_the_block():
+    """S1b rev18 - the "went around a blocked segment" jump pays the detour metres actually walked.
+
+    The robot covered 1.0 m while the gate was closed, so the 2.8 m projection jump pays
+    1.0 + 0.1 slack; before rev18 it paid the full PAY_CAP (1.5 m) regardless.
+    """
+    points = straight_points()
+    seg_passable = [True, False, False] + [True] * 10
+    mp = make_multi_path(points, seg_passable=seg_passable)
+    place(mp, 0.2)
+    mp._v2_path_metrics()
+
+    mp._unpaid_disp = torch.tensor([1.0])
+    place(mp, 3.0)
+    mp.step_displacement = torch.tensor([0.05])
+    _, paid = mp._v2_path_metrics()
+    assert float(paid) == pytest.approx(1.1, abs=1e-5)
+
+
+def test_jump_over_invalid_cannot_bank_metres_the_body_never_walked():
+    """S1b rev18 - with no detour walked, the jump exemption pays only the slack (0.1 m).
+
+    This closes the remaining farm: a robot parked next to a blocked segment whose projection
+    flips to the far side used to bank up to PAY_CAP in one step.
+    """
     points = straight_points()
     seg_passable = [True, False, False] + [True] * 10
     mp = make_multi_path(points, seg_passable=seg_passable)
@@ -362,7 +437,7 @@ def test_jump_over_invalid_is_exempt_from_the_displacement_cap():
     place(mp, 3.0)
     mp.step_displacement = torch.tensor([0.05])
     _, paid = mp._v2_path_metrics()
-    assert float(paid) == pytest.approx(1.5, abs=1e-5)
+    assert float(paid) == pytest.approx(0.1, abs=1e-5)
 
 
 def test_walking_along_path_pays_every_metre():
@@ -632,6 +707,77 @@ def test_jit_export_matches_training_forward():
             exported_out = exported(obs)
 
     torch.testing.assert_close(exported_out, reference, atol=1e-5, rtol=1e-4)
+
+
+def test_goal_noise_suppression_near_the_goal():
+    """2026-12-10 - the action std is scaled down inside the goal radius, and only there.
+
+    The dwell needs 3 consecutive steps below 0.25 m/s while the training noise is ~0.55 m/s per
+    step; suppressing the exploration noise near the goal lets the stop be learned. The scale must
+    be a deterministic function of the observation so the PPO update rebuilds the same distribution
+    (and the log-prob ratio stays consistent), and deterministic inference is untouched.
+    """
+    import math
+
+    from rsl_rl.modules.actor_critic_sru import ActorCriticSRU, goal_noise_scale_from_log_distance
+
+    logd = torch.log1p(torch.tensor([0.5, 1.0, 2.0]))
+    scale = goal_noise_scale_from_log_distance(logd, radius=0.8, ramp=1.5, min_scale=0.05)
+    assert float(scale[0]) == pytest.approx(0.05)
+    assert float(scale[2]) == pytest.approx(1.0)
+    assert 0.05 < float(scale[1]) < 1.0
+
+    actor_critic = ActorCriticSRU(
+        2697, 5834, 3,
+        actor_hidden_dims=[64, 32], critic_hidden_dims=[64, 32], activation="elu",
+        rnn_hidden_size=64, rnn_type="lstm_sru", rnn_num_layers=1, dropout=0.0,
+        num_cameras=1, image_input_dims=(64, 5, 8), height_input_dims=(64, 7, 7),
+        path_length=120, init_noise_std=1.0,
+    )
+    # Isolate the std scaling from the full actor MLP: replace the output head with a linear map
+    # of the documented `mlp_input_dim_actor` width.
+    actor_critic.actor = torch.nn.Linear(actor_critic.mlp_input_dim_actor, 3)
+    feats = torch.randn(2, actor_critic.mlp_input_dim_actor)
+    actor_critic.update_distribution(feats)
+    base_std = actor_critic.action_std.detach().clone()
+    actor_critic.update_distribution(feats, noise_scale=torch.tensor([0.05, 1.0]))
+    std = actor_critic.action_std.detach()
+    torch.testing.assert_close(std[0], base_std[0] * 0.05)
+    torch.testing.assert_close(std[1], base_std[1])
+
+    actor_critic.goal_noise_radius = 0.8
+    actor_critic.goal_noise_ramp = 1.5
+    actor_critic.goal_noise_min = 0.05
+    obs = torch.randn(1, 2697)
+    obs[0, actor_critic.actor_proprioceptive_input_dim - 1] = math.log1p(0.5)
+    assert float(actor_critic._goal_noise_scale(obs)[0]) == pytest.approx(0.05)
+
+
+def test_goal_noise_is_on_by_default(monkeypatch):
+    """2026-12-10 (rev17) - the goal-zone noise suppression ships on unless explicitly disabled.
+
+    The default is part of the training behavior rev17 depends on; the A/B behind it is
+    `docs/reports/go2w_goalnoise_500_2026-12-10.md`. `GO2W_GOAL_NOISE_RADIUS=0` must still restore
+    the plain exploration noise so older runs stay reproducible.
+    """
+    from rsl_rl.modules.actor_critic_sru import ActorCriticSRU
+
+    kwargs = dict(
+        actor_hidden_dims=[64, 32], critic_hidden_dims=[64, 32], activation="elu",
+        rnn_hidden_size=64, rnn_type="lstm_sru", rnn_num_layers=1, dropout=0.0,
+        num_cameras=1, image_input_dims=(64, 5, 8), height_input_dims=(64, 7, 7),
+        path_length=120, init_noise_std=1.0,
+    )
+    for var in ("GO2W_GOAL_NOISE_RADIUS", "GO2W_GOAL_NOISE_RAMP", "GO2W_GOAL_NOISE_MIN"):
+        monkeypatch.delenv(var, raising=False)
+    ac = ActorCriticSRU(2697, 5834, 3, **kwargs)
+    assert ac.goal_noise_radius == pytest.approx(0.8)
+    assert ac.goal_noise_ramp == pytest.approx(1.5)
+    assert ac.goal_noise_min == pytest.approx(0.05)
+
+    monkeypatch.setenv("GO2W_GOAL_NOISE_RADIUS", "0")
+    ac_off = ActorCriticSRU(2697, 5834, 3, **kwargs)
+    assert ac_off.goal_noise_radius == 0.0
 
 
 # ---------------------------------------------------------------------------

@@ -11,6 +11,7 @@ Attention is applied in batched mode (outside RNN loop) for efficiency.
 from __future__ import annotations
 
 import math
+import os
 from typing import List, Optional
 
 import torch
@@ -24,6 +25,23 @@ from rsl_rl.networks.sru_memory import (
     PathEncoder,
 )
 from rsl_rl.utils import unpad_trajectories
+
+
+def goal_noise_scale_from_log_distance(log_distance, radius: float, ramp: float, min_scale: float):
+    """Per-env action-noise scale from the goal log-distance carried in the actor observation.
+
+    1.0 at/outside `ramp` metres, `min_scale` inside `radius` metres, linear in between. Motivation
+    (2026-12-10): the dwell bar is 3 consecutive steps below 0.25 m/s, while the training action
+    noise is ~0.37 in pre-tanh units x 1.5 m/s ~ 0.55 m/s per step - a 3-step slow streak is almost
+    unsamplable, and the policy can learn a periodic mean to hedge against the noise. Suppressing
+    the *exploration* noise near the goal lets the stop be learned; deterministic inference
+    (`act_inference`) is untouched. The scale is a deterministic function of the stored observation,
+    so the rollout and the PPO update rebuild the same distribution and the ratio stays consistent.
+    """
+    d = torch.expm1(log_distance)
+    span = max(float(ramp) - float(radius), 1e-6)
+    frac = ((d - float(radius)) / span).clamp(0.0, 1.0)
+    return float(min_scale) + (1.0 - float(min_scale)) * frac
 
 
 class ActorCriticSRU(nn.Module):
@@ -262,6 +280,17 @@ class ActorCriticSRU(nn.Module):
         self.log_std_min = log_std_min
         self.log_std_max = log_std_max
         self.distribution = None
+        # Goal-zone exploration-noise suppression (2026-12-10). On by default since the 500-iter A/B
+        # (`docs/reports/go2w_goalnoise_500_2026-12-10.md`): arrival timeouts 31.5 -> 1.4, stairs200
+        # 0.45 -> 0.55, mixed/doors unchanged. `GO2W_GOAL_NOISE_RADIUS=0` disables it.
+        self.goal_noise_radius = float(os.environ.get("GO2W_GOAL_NOISE_RADIUS", "0.8") or 0.8)
+        self.goal_noise_ramp = float(os.environ.get("GO2W_GOAL_NOISE_RAMP", "1.5") or 1.5)
+        self.goal_noise_min = float(os.environ.get("GO2W_GOAL_NOISE_MIN", "0.05") or 0.05)
+        print(
+            f"[noise] goal-zone action noise: radius={self.goal_noise_radius} "
+            f"ramp={self.goal_noise_ramp} min={self.goal_noise_min}",
+            flush=True,
+        )
         Normal.set_default_validate_args(False)
 
     def get_actor_parameters(self):
@@ -526,8 +555,14 @@ class ActorCriticSRU(nn.Module):
         # Concatenate path and time embeddings with combined features
         return torch.cat([combined_features, path_embed, time_embed], dim=-1)
 
-    def update_distribution(self, combined_features):
+    def update_distribution(self, combined_features, noise_scale=None):
         """Update the action distribution based on actor output.
+
+        `noise_scale` is an optional per-env/per-step multiplier on the action std (goal-zone noise
+        suppression). It is applied only to the exploration distribution; `act_inference` returns
+        the mean and is unaffected. Because the scale is a deterministic function of the stored
+        observation, the PPO update rebuilds the same distribution and the log-prob ratio stays
+        consistent.
 
         `log_std` is clamped before exponentiation. Unbounded, it has no restoring force: the
         entropy bonus keeps pushing it up and the advantage term does not pull it back once the
@@ -540,13 +575,34 @@ class ActorCriticSRU(nn.Module):
         mean = self.actor(combined_features)
         log_std = torch.clamp(self.log_std, min=self.log_std_min, max=self.log_std_max)
         std = log_std.exp().expand_as(mean)
+        if noise_scale is not None:
+            std = std * noise_scale.unsqueeze(-1)
         self.distribution = Normal(mean, std)
+
+    def _goal_noise_scale(self, observations, masks=None):
+        """Noise multiplier from the goal log-distance (last proprioceptive slot); None if disabled.
+
+        In the PPO update `observations` are padded `[T, B, D]` and the mean is the *unpadded*
+        `[N_valid, A]`, so the scale must go through the same `unpad_trajectories` as the path
+        embedding; otherwise `std * scale` has a padded batch dimension (measured: 130 vs 144).
+        """
+        if self.goal_noise_radius <= 0.0:
+            return None
+        log_distance = observations[..., self.actor_proprioceptive_input_dim - 1]
+        scale = goal_noise_scale_from_log_distance(
+            log_distance, self.goal_noise_radius, self.goal_noise_ramp, self.goal_noise_min
+        )
+        if masks is not None:
+            if scale.dim() == 2:  # [T, B] -> [T, B, 1]
+                scale = scale.unsqueeze(-1)
+            scale = unpad_trajectories(scale, masks).squeeze(-1)
+        return scale
 
     def act(self, observations, masks=None, hidden_states=None, dropout_masks=None):
         """Sample actions from the policy."""
         combined_features = self.process_actor_input(observations, masks, hidden_states)
         combined_features = self.linear_dropout_actor(combined_features, dropout_masks)
-        self.update_distribution(combined_features)
+        self.update_distribution(combined_features, noise_scale=self._goal_noise_scale(observations, masks))
         return self.distribution.sample()
 
     def get_actions_log_prob(self, actions):
