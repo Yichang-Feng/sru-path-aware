@@ -1,8 +1,9 @@
-"""Contact-termination tests: the stair-tread exemption for the chassis (v1.8 rev 10).
+"""Contact-termination tests: the stair-tread exemption for the chassis (v1.8 rev 10/rev 20).
 
 The base is exempted only while it is over a walkable stair tread AND standing above it.
-Hips/thighs always terminate, terrain without a stair mask keeps the old behaviour, and a
-collapsed base on the stairs still terminates.
+Hips/thighs always terminate by default (the r3 rule); the vertical extension is opt-in via
+`stair_vertical_exempt=True` / `GO2W_STAIR_VERTICAL_EXEMPT=1`. Terrain without a stair mask keeps
+the old behaviour, and a collapsed base on the stairs still terminates.
 """
 
 from __future__ import annotations
@@ -129,34 +130,51 @@ def test_exemption_is_the_only_difference_from_old_behaviour():
 
 def test_hip_vertical_scrape_on_tread_is_exempt():
     env = _Env(make_forces_vec(hip=(0.0, 0.0, 200.0)), root_z=1.2, terrain=make_terrain())  # 0.2 m
-    assert illegal_contact_navigation(env, 1.0, cfg()).tolist() == [False]
+    assert illegal_contact_navigation(env, 1.0, cfg(), stair_vertical_exempt=True).tolist() == [False]
 
 
 def test_hip_horizontal_hit_on_tread_still_terminates():
     env = _Env(make_forces_vec(hip=(200.0, 0.0, 0.0)), root_z=1.2, terrain=make_terrain())
-    assert illegal_contact_navigation(env, 1.0, cfg()).tolist() == [True]
+    assert illegal_contact_navigation(env, 1.0, cfg(), stair_vertical_exempt=True).tolist() == [True]
 
 
 def test_vertical_scrape_below_clearance_terminates():
     env = _Env(make_forces_vec(hip=(0.0, 0.0, 200.0)), root_z=1.05, terrain=make_terrain())  # 0.05 m
-    assert illegal_contact_navigation(env, 1.0, cfg()).tolist() == [True]
+    assert illegal_contact_navigation(env, 1.0, cfg(), stair_vertical_exempt=True).tolist() == [True]
 
 
-def test_base_vertical_scrape_at_low_clearance_is_exempt():
+def test_base_vertical_scrape_at_low_clearance_is_exempt_when_enabled():
     env = _Env(make_forces_vec(base=(0.0, 0.0, 200.0)), root_z=1.2, terrain=make_terrain())  # 0.2 m
-    assert illegal_contact_navigation(env, 1.0, cfg()).tolist() == [False]
+    assert illegal_contact_navigation(env, 1.0, cfg(), stair_vertical_exempt=True).tolist() == [False]
 
 
-def test_thigh_vertical_scrape_is_exempt():
+def test_thigh_vertical_scrape_is_exempt_when_enabled():
     env = _Env(make_forces_vec(thigh=(0.0, 0.0, 200.0)), root_z=1.35, terrain=make_terrain())
-    assert illegal_contact_navigation(env, 1.0, cfg()).tolist() == [False]
+    assert illegal_contact_navigation(env, 1.0, cfg(), stair_vertical_exempt=True).tolist() == [False]
+
+
+def test_vertical_exemption_is_off_by_default():
+    """v1.8-rev20 - the r3 training rule is base-only; hips/thighs always terminate.
+
+    r3 learned its stair gait without the vertical extension, and training from scratch with the
+    extension on relaxed the gait (2026-12-11 evals: stairs failures shifted from freeze to
+    early contact/falls). `GO2W_STAIR_VERTICAL_EXEMPT=1` restores the opt-in behaviour.
+    """
+    hip = _Env(make_forces_vec(hip=(0.0, 0.0, 200.0)), root_z=1.2, terrain=make_terrain())
+    assert illegal_contact_navigation(hip, 1.0, cfg()).tolist() == [True]
+    base = _Env(make_forces_vec(base=(0.0, 0.0, 200.0)), root_z=1.2, terrain=make_terrain())
+    assert illegal_contact_navigation(base, 1.0, cfg()).tolist() == [True]
+    # The base-only exemption above 0.25 m clearance still applies.
+    base_high = _Env(make_forces_vec(base=(0.0, 0.0, 200.0)), root_z=1.35, terrain=make_terrain())
+    assert illegal_contact_navigation(base_high, 1.0, cfg()).tolist() == [False]
 
 
 def test_vertical_rule_is_what_changes_the_low_clearance_outcome():
     """Pre-change path (no exempt bodies at all): the same low-clearance vertical contact terminates."""
     env = _Env(make_forces_vec(base=(0.0, 0.0, 200.0)), root_z=1.2, terrain=make_terrain())
-    assert illegal_contact_navigation(env, 1.0, cfg(), stair_exempt_bodies=(),
-                                      stair_vertical_bodies=()).tolist() == [True]
+    assert illegal_contact_navigation(
+        env, 1.0, cfg(), stair_exempt_bodies=(), stair_vertical_bodies=(), stair_vertical_exempt=True
+    ).tolist() == [True]
 
 
 def test_below_threshold_never_terminates():

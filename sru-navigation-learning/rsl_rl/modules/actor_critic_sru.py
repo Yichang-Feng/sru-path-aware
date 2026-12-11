@@ -280,10 +280,13 @@ class ActorCriticSRU(nn.Module):
         self.log_std_min = log_std_min
         self.log_std_max = log_std_max
         self.distribution = None
-        # Goal-zone exploration-noise suppression (2026-12-10). On by default since the 500-iter A/B
-        # (`docs/reports/go2w_goalnoise_500_2026-12-10.md`): arrival timeouts 31.5 -> 1.4, stairs200
-        # 0.45 -> 0.55, mixed/doors unchanged. `GO2W_GOAL_NOISE_RADIUS=0` disables it.
-        self.goal_noise_radius = float(os.environ.get("GO2W_GOAL_NOISE_RADIUS", "0.8") or 0.8)
+        # Goal-zone exploration-noise suppression (2026-12-10, rev16). OPT-IN since rev20: the
+        # 500-iter A/B that motivated it (`docs/reports/go2w_goalnoise_500_2026-12-10.md`) started
+        # from r3, where the stop was already learned; a from-scratch run with it on
+        # (2026-12-11) reached the goal but settled at ~0.21 m/s against the 0.25 m/s dwell gate
+        # (r3: ~0.17) and timed out at the goal in deterministic eval. Keep the code for resume
+        # experiments (`GO2W_GOAL_NOISE_RADIUS=0.8`); the default is off, i.e. the r3 recipe.
+        self.goal_noise_radius = float(os.environ.get("GO2W_GOAL_NOISE_RADIUS", "0") or 0.0)
         self.goal_noise_ramp = float(os.environ.get("GO2W_GOAL_NOISE_RAMP", "1.5") or 1.5)
         self.goal_noise_min = float(os.environ.get("GO2W_GOAL_NOISE_MIN", "0.05") or 0.05)
         print(

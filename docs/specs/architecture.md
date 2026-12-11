@@ -241,17 +241,22 @@ Phase/Paper 等旧任务仍是 `"legacy"`，两者不要混。
 2. **PRM**：每瓦片 `N = 3000` 个自由样本，`k = 11` 近邻，`padding = 4` 格（0.4 m），
    边的高度差上限 50 单位 = **0.25 m**；门瓦片额外加入门中心线节点并强制配对。
 3. **A***（optimal 类）或 **GBFS**（其它类）。PRM 是**稀疏随机图**：窄走廊（1.35 m 楼梯井、
-   maze 缝）里可能断连，所以 PRM A* 失败后先跑一次**网格 A* 兜底**（见第 8 条），再决定是否直线兜底。
+   maze 缝）里可能断连。`GO2W_ASTAR_MODE=grid_fallback`（默认）在 PRM A* 失败后先跑一次
+   **网格 A* 兜底**（见第 8 条），再决定是否直线兜底；`GO2W_ASTAR_MODE=prm_only` 禁止网格
+   兜底，只允许 PRM 可搜索的 episode 启动，用于隔离路径分布实验。
 4. **视线平滑**：反复用直线替换子段，只要直线仍然 `segment_passable`。
 5. **v2 噪声**：在**稀疏点**上加与间隙自适应的高斯噪声（`noise_max_m = 0.35`，
    `noise_clearance_frac = 0.5`，5 次重采样拒绝），**端点锁定**。
 6. **阻塞事件**：`block_prob` 0.15 → 0.30 线性爬升（2000 轮），在路径中段注入一段不可行局部段。
 7. **稠密化**：沿平滑后折线重采样成 64 个点，供进度记账与局部路径使用。
-8. **A* 失败的处理（v1.8-rev12）**：PRM A* 失败后，先在 0.1 m 自由格上跑 8 邻接 A*
+8. **A* 失败的处理（v1.8-rev12/rev19）**：默认模式下，PRM A* 失败后先在 0.1 m 自由格上跑 8 邻接 A*
    （要求 `free_mask & ~padding_mask`、到障碍的 clearance ≥ `seg_padding_m = 0.31 m`、相邻格高度差
    ≤ `max_height_diff`），把格子连通但 PRM 断连的回合救回来，`a_star_failed` 置 False，
    `a_star_grid_fallback` 置 True。只有网格也断连（spawn 真的在封闭口袋）才退回直线；
    `_v2_path_metrics` 在 `a_star_failed` 为真时把 progress 支付置 0，避免奖励“沿穿墙/掉平台的直线前进”。
+   `prm_only` 模式跳过整个网格兜底；失败 episode 在 reset 阶段成对重抽 spawn/goal，重抽耗尽直接
+   报错，不把无效路径放进 rollout。`Metrics/robot_goal/a_star_grid_fallback_frac` 记录最终路径
+   来自网格兜底的比例，PRM-only 下必须为 0。
 
 ### 4.3 可通行性判定
 
@@ -345,11 +350,12 @@ rev18 把封顶改成两条：
   而 `valid_mask`/`spawn_mask` 只编码离障碍间距、不编码连通性。生成器在 0.5–1.0 难度下会封死
   部分自由区（被墙围住的楼梯平台、结构与瓦片边界之间的地面口袋、无桥的坑区），实测 stairs
   6.3 %、pits 10.5 % 的回合端点落在两个分量里——这种局只能拿直线兜底且不付 progress，训练
-  什么也学不到。`_resample_command` 现在对 `a_star_failed` 的 env **只重抽 goal**、保留 spawn
-  与机器人位姿（最多 `A_STAR_RESAMPLE_TRIES = 3` 次尝试），这样“出生在窄缝/死角”这类难局
-  不会被采样掉；门瓦片按已保留的 spawn 把 goal 镜像到墙的另一侧。v1.8-rev12 起，PRM A* 失败会先
-  走**网格 A* 兜底**（§4.2 第 8 条），所以重抽只在“网格也不连通”的真封闭口袋里发生，记在
-  `Metrics/robot_goal/a_star_unplannable_frac`；`a_star_failed_frac` 在兜底或重抽成功后回到 0。
+  什么也学不到。历史模式对 `a_star_failed` 的 env **只重抽 goal**、保留 spawn 与机器人位姿
+  （最多 `A_STAR_RESAMPLE_TRIES = 3` 次尝试）；门瓦片按已保留的 spawn 把 goal 镜像到墙的另一侧。
+  v1.8-rev12 起，历史模式在重抽前还会先走网格 A* 兜底（§4.2 第 8 条）。
+  `GO2W_ASTAR_MODE=prm_only`（v1.8-rev19）则每次重抽同时重抽 spawn+goal，默认最多
+  `GO2W_ASTAR_PRM_ONLY_RESAMPLE_TRIES = 32` 次；仍有失败时直接报 reset 错误，保证无效 path
+  不进入训练。最终失败率仍记在 `Metrics/robot_goal/a_star_unplannable_frac`。
 
 ---
 
@@ -519,8 +525,8 @@ path (80 = 20 点 × 4) ──► PathEncoder(d_model=32, heads=4, max_len=20) �
 - `dropout = 0.2`，掩码在时序上保持一致（`SimpleConsistentDropout`）。
 - 动作噪声是可学习的 `log_std`（不是状态相关），`init_noise_std = 1.0`，`log_std_min = −2.5`，
   上界由 §8.3 的日程移动。
-- **目标圈内噪声抑制（v1.8-rev16，rev17 起默认开启）**：`GO2W_GOAL_NOISE_RADIUS` / `_RAMP` /
-  `_MIN`（默认 `0.8` / `1.5` / `0.05`；设 `_RADIUS=0` 关闭）在 `act()` 里按观测中的**目标 log
+- **目标圈内噪声抑制（v1.8-rev16，rev20 起默认关闭）**：`GO2W_GOAL_NOISE_RADIUS` / `_RAMP` /
+  `_MIN`（默认 `0` / `1.5` / `0.05`；设 `_RADIUS=0.8` 开启）在 `act()` 里按观测中的**目标 log
   距离**缩放 exploration std：半径内 ×`_MIN`，`_RAMP` 外 ×1，中间线性；`act_inference` 完全不改。
   缩放是观测的确定性函数，rollout 与 PPO 更新重建同一分布，log-prob 比值一致。动机：dwell
   要求 3 步 < 0.25 m/s，而训练噪声约 0.55 m/s/步（std 0.37 × 1.5 m/s），连续慢速几乎采不到，
@@ -528,6 +534,14 @@ path (80 = 20 点 × 4) ──► PathEncoder(d_model=32, heads=4, max_len=20) �
   `docs/reports/go2w_goalnoise_500_2026-12-10.md`）：`in_goal_at_timeout` 31.5→1.4、stairs200
   SR 0.45→0.55（摔倒局 89→61）、mixed200 持平、doors200 0.975→0.990；代价是近目标样本的 PPO
   ratio 更易被 clip（稳态 KL ≈0.28 vs 0.21，学习率按迭代调度不受影响）。
+
+  **rev20 改为默认关闭**：那次 A/B 是**从 r3 续训**，r3 已经有 0.17 m/s 的停车余量，抑制只是
+  把它保留住。从零训练时抑制拿掉了"带噪声也必须停稳"的压力：2026-12-11 的从零 run 在确定性
+  eval 里到得了目标（非楼梯失败局 `min_dist` 中位 0.07–2.1 m）但停在 0.21–0.22 m/s，离 0.25
+  的门只有 0.03–0.04 余量，3 步连续条件反复失败——mixed200 出现 **17 局到点超时**（r3 为 0），
+  in-goal 体速 p50 0.21–0.22 vs r3 0.17。训练侧 `in_goal_at_timeout` 看不出来（两者 3000 轮都
+  是 ~12%），因为它读的是带采样噪声的 rollout。需要时用 `GO2W_GOAL_NOISE_RADIUS=0.8` 显式开启
+  （续训实验）。
 
 参数规模（实测，16 维 proprio）：每套 **3.77 M**（3,774,423），MDPO 两套共约 **7.55 M**。
 其中 LSTM-SRU 约 2.68 M、MLP（两个首层投影 + actor/critic 输出头）约 0.89 M、跨注意力约 0.18 M、
@@ -716,24 +730,29 @@ action_rate/lateral   ~-2
 | `early_termination`（成功） | **True** | 连续 `required_steps_at_goal` 步在目标半径内且速度 < 0.25 m/s | 不罚 |
 | `time_out` | **True** | 达到回合上限（训练 450 步 / Play 300 步） | −50 |
 | `terrain_fall` | **True** | z < −2.0 m（B2W / Go2W v1.6；Go2W PathAwareV2 沿用基类 −0.35 m） | 不罚 |
-| `base_contact` | False | base / hip / thigh 接触力 > 1.0 N；**base 在楼梯踏面上且离踏面 > 0.25 m 时豁免** | −50 |
+| `base_contact` | False | base / hip / thigh 接触力 > 1.0 N；**base 在楼梯踏面上且离踏面 > 0.25 m 时豁免**（垂直接触扩展默认关闭，见 §10.1） | −50 |
 | `large_pitch_angle` | False | 俯仰或横滚 > 40° | −50 |
 
 `episode_termination` 读的是 `termination_manager.terminated`，**只包含 `time_out=False`
 的项**——所以“完成”和“超时”都不会被它额外扣钱，只有撞墙/侧翻会。
 
-**`base_contact` 的楼梯豁免（v1.8-rev10/rev11）**：当前 locomotion 上/下长楼梯时，底盘/髋部
-蹭台阶边缘不可避免（实测触力方向近垂直），但这不是导航策略的错误；不豁免会把 `stairs`
-回合的 `base_contact` 推到 33–56 %，等于教策略“楼梯是禁区”。只有机器人所在格在
-`_height_field_stair_mask` 内（只含可走踏面，两侧墙已剔除）时，下面任一条成立即豁免：
+**`base_contact` 的楼梯豁免（v1.8-rev10/rev11/rev20）**：当前 locomotion 上/下长楼梯时，底盘
+蹭台阶边缘不可避免，但这不是导航策略的错误；不豁免会把 `stairs` 回合的 `base_contact` 推高，
+等于教策略“楼梯是禁区”。只有机器人所在格在 `_height_field_stair_mask` 内（只含可走踏面，两侧
+墙已剔除）时才可能豁免。默认（rev20，= r3 训练规则）：
 
-1. **垂直接触**：`|fz| > |fh|` 且 `root_z − 踏面高度 > 0.18 m`——台阶面刷碰产生垂直力；
-   base / hip / thigh 都适用（rev11 起，实测 5/14 次楼梯接触属于这一类）。
-2. **底盘站立高度**：base 且离地 **> 0.25 m**——原有规则，兜住非垂直的底盘接触。
+1. **底盘站立高度**：base 且离地 **> 0.25 m**——非垂直的底盘接触也豁免；hip/thigh 一律终止。
 
-水平力主导的接触（侧墙、正面撞立面）无论离地多高都照旧终止；塌在台阶上/侧翻（离地低于阈值）
-也终止。没有任何豁免身体（`stair_exempt_bodies=()`、`stair_vertical_bodies=()`）时回到原逻辑；
-没有楼梯掩码的地形（legacy、非 maze 管线）同样行为不变。实现见
+**垂直接触扩展是 opt-in**（rev11 规则；`GO2W_STAIR_VERTICAL_EXEMPT=1` 或
+`stair_vertical_exempt=True`）：`|fz| > |fh|` 且 `root_z − 踏面高度 > 0.18 m` 时 base / hip /
+thigh 都不终止——台阶面刷碰产生垂直力。水平力主导的接触（侧墙、正面撞立面）无论离地多高都
+照旧终止；塌在台阶上/侧翻（离地低于阈值）也终止。
+
+为什么 rev20 把垂直扩展改为默认关闭：它只在**已经练好的 r3** 上验证过 eval（stairs 0.360→
+0.515），没有做过从零训练验证；2026-12-11 的从零 run 带它训练后，stairs 的失败从“冻结”变成
+更多**早停/摔倒**（failure 中早停 77% vs r3 65%），说明从零学出的步态依赖了被豁免的接触。
+没有豁免身体（`stair_exempt_bodies=()`、`stair_vertical_bodies=()`）时回到原逻辑；没有楼梯
+掩码的地形（legacy、非 maze 管线）同样行为不变。实现见
 `navigation/mdp/terminations.py::illegal_contact_navigation` / `_stair_tread_state`。
 
 ### 10.2 成功判据
@@ -820,6 +839,10 @@ Go2W v1.6 : runner 与 B2W 完全相同（seed 60, 6000 it）| env 与 B2W 统�
 | `GO2W_STAIR_STEP_MIN/_MAX` | Go2W 台阶高度范围（米） | 是（0.15–0.20 m） |
 | `GO2W_MAX_SPEED` | Go2W vx 上限（默认 1.5） | 否 |
 | `GO2W_NOISE_STD_FLOOR` | 把动作噪声墙压到给定 σ 并关闭尾段 | — |
+| `GO2W_GOAL_NOISE_RADIUS/_RAMP/_MIN` | 目标圈内动作噪声缩放；默认 `0`（关闭，r3 配方）；续训可设 `0.8/1.5/0.05` | 否（`act_inference` 不受影响） |
+| `GO2W_STAIR_VERTICAL_EXEMPT` | 楼梯 base/hip/thigh **垂直接触**豁免；默认 `0`（base-only，= r3 规则）；`1` 开启 rev11 规则 | 否 |
+| `GO2W_ASTAR_MODE` | PRM A* 失败后的模式：`grid_fallback`（默认）/ `prm_only`（禁止网格兜底，成对重抽 spawn+goal） | 否 |
+| `GO2W_S1B_DISPLACEMENT_CAP` | S1b 位移封顶；默认 `1`；`0` 关闭（复现 S1b 之前的付款） | 否 |
 
 ### 11.1 训练与评测命令
 
@@ -915,3 +938,5 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **v1.8-rev16** | — | **目标圈内动作噪声抑制**：`ActorCriticSRU.act()` 按观测中的目标 log 距离缩放 exploration std（`GO2W_GOAL_NOISE_RADIUS` / `_RAMP` / `_MIN`，默认关闭）；半径内 ×`_MIN`，`_RAMP` 外 ×1。缩放是观测的确定性函数，rollout 与 PPO 更新重建同一分布，log-prob 比值一致；`act_inference` 不变。动机：dwell 要 3 步 <0.25 m/s，而训练噪声约 0.55 m/s/步，策略可能学出周期均值对冲。单测覆盖缩放因子与 std 缩放。见 §7 |
 | **v1.8-rev17** | — | 目标圈内噪声抑制**改为默认开启**（`GO2W_GOAL_NOISE_RADIUS` 默认 `0` → `0.8`，ramp 1.5 / min 0.05 不变；设 `0` 关闭）。依据 500 轮同起点同 seed 的 A/B：训练 `in_goal_at_timeout` 27.6→1.4、stairs200 SR 0.45→0.55、mixed200 持平、doors200 0.975→0.990。报告 `docs/reports/go2w_goalnoise_500_2026-12-10.md`。见 §7 |
 | **v1.8-rev18** | — | **S1b 精细化**：① 位移封顶改为比率触发——仅 `advance > 2×位移` 时封顶，上限 `1.5×位移 + 0.02 m`（旧 `位移 + 0.05` 在爬行速度是 10 倍位移、在 1 m/s 只有 0.25 倍，低速挡不住滑行、高速给切角上税）；② `jump_over_invalid` 补付改为按“gate 关闭以来累计本体位移 + 0.1 m”封顶（`_unpaid_disp`，付款清零、单步累加封在 `PAY_CAP`），停在障碍旁让投影翻面最多付 0.1 m。单测覆盖比率触发两侧与 jump 结算。见 §4.5 |
+| **v1.8-rev19** | `d73825f` | **PRM-only A* 实验模式**：`GO2W_ASTAR_MODE=prm_only` 禁止网格 A* 兜底；reset 对 PRM 搜索失败的 episode 成对重抽 spawn+goal（默认最多 32 次），耗尽后报错而不是把无效路径放进 rollout。默认 `grid_fallback` 保持原行为；新增 `Metrics/robot_goal/a_star_grid_fallback_frac`。见 §4.2、§4.7 |
+| **v1.8-rev20** | — | **回退两处从零训练有害的默认项，恢复 r3 配方**：① `GO2W_GOAL_NOISE_RADIUS` 默认 `0.8`→`0`（目标圈噪声抑制改为 opt-in，续训时显式开启）；r3 训练未开启，从零开启后在 2026-12-11 的确定性 eval 出现 17 局到点超时、in-goal 体速 p50 0.21–0.22（r3：0 局 / 0.17），训练侧 `in_goal_at_timeout` 看不出来。② 楼梯**垂直接触豁免**默认关闭，回到 r3 的 base-only（`GO2W_STAIR_VERTICAL_EXEMPT=1` 可开启）；从零带它训练后 stairs 失败中早停占比 77%（r3 65%）、freeze 0.07（r3 0.16）。楼梯地形/网格 A* 修复保留。单测已改为默认断言语义。见 §7、§10.1 |

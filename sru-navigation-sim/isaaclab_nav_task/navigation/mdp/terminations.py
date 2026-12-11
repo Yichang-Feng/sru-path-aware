@@ -11,6 +11,8 @@ the termination introduced by the function.
 
 from __future__ import annotations
 
+import os
+
 import torch
 from typing import TYPE_CHECKING
 
@@ -137,19 +139,25 @@ def illegal_contact_navigation(
     stair_vertical_bodies: tuple[str, ...] = ("hip", "thigh"),
     stair_clearance_m: float = 0.25,
     stair_vertical_clearance_m: float = 0.18,
+    stair_vertical_exempt: bool | None = None,
 ) -> torch.Tensor:
     """Terminate when the contact force on the sensor exceeds the force threshold.
 
     Stair-tread exemption: contact with the stair **surface** is not a navigation failure. The
-    locomotion unavoidably brushes the step edges with the belly and hips while climbing, and
-    terminating there teaches the policy to stay off stairs. On a walkable stair tread a body from
-    `stair_exempt_bodies` (the chassis) is exempt above `stair_clearance_m`, and a body from
-    `stair_vertical_bodies` (hips/thighs) - or the chassis - is exempt when its contact force is
-    **vertically dominant** (`|fz| > |fh|`) above `stair_vertical_clearance_m`. Vertical force is
-    what a step-surface brush produces; side-wall and riser hits are horizontal and keep
-    terminating, and a collapsed body below the clearance still terminates. Terrain without a stair
-    mask behaves exactly as before.
+    locomotion unavoidably brushes the step edges with the belly while climbing, and terminating
+    there teaches the policy to stay off stairs. On a walkable stair tread a body from
+    `stair_exempt_bodies` (the chassis) is exempt above `stair_clearance_m`.
+
+    The v1.8-rev11 **vertical** extension - hips/thighs, or the chassis, exempt above
+    `stair_vertical_clearance_m` when their contact force is vertically dominant (`|fz| > |fh|`) -
+    is **opt-in** since v1.8-rev20: pass `stair_vertical_exempt=True` or set
+    `GO2W_STAIR_VERTICAL_EXEMPT=1`. The default is the r3 training rule (base only), because r3
+    learned its stair gait with that rule; training from scratch with the extension relaxed the
+    gait (more early terminations / falls on stairs in the 2026-12-11 evals). Terrain without a
+    stair mask behaves exactly as before.
     """
+    if stair_vertical_exempt is None:
+        stair_vertical_exempt = os.environ.get("GO2W_STAIR_VERTICAL_EXEMPT", "0") == "1"
     from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import RobotNavigationGoalCommand
 
     # extract the used quantities (to enable type-hinting)
@@ -175,20 +183,24 @@ def illegal_contact_navigation(
     )
     if bool((is_base | is_vertical).any()):
         on_tread, clearance = _stair_tread_state(env, env.scene["robot"])
-        # force vector at each body's max-norm frame: direction separates a step-surface brush
-        # (vertical) from a wall/riser hit (horizontal)
-        arg = norms.argmax(dim=1)  # (N, B) index into the history
-        n_env, n_body = arg.shape
-        vec_at = forces[torch.arange(n_env, device=over.device)[:, None], arg,
-                        torch.arange(n_body, device=over.device)[None, :]]
-        f_h = torch.norm(vec_at[..., :2], dim=-1)
-        f_z = vec_at[..., 2].abs()
-        vertical = f_z > f_h
         clear = clearance[:, None]
-        exempt = on_tread[:, None] & (
-            ((is_base | is_vertical)[None, :] & vertical & (clear > stair_vertical_clearance_m))
-            | (is_base[None, :] & (clear > stair_clearance_m))
-        )
+        exempt = on_tread[:, None] & is_base[None, :] & (clear > stair_clearance_m)
+        if stair_vertical_exempt:
+            # Force vector at each body's max-norm frame: direction separates a step-surface brush
+            # (vertical) from a wall/riser hit (horizontal).
+            arg = norms.argmax(dim=1)  # (N, B) index into the history
+            n_env, n_body = arg.shape
+            vec_at = forces[torch.arange(n_env, device=over.device)[:, None], arg,
+                            torch.arange(n_body, device=over.device)[None, :]]
+            f_h = torch.norm(vec_at[..., :2], dim=-1)
+            f_z = vec_at[..., 2].abs()
+            vertical = f_z > f_h
+            exempt = exempt | (
+                on_tread[:, None]
+                & (is_base | is_vertical)[None, :]
+                & vertical
+                & (clear > stair_vertical_clearance_m)
+            )
         termination = (over & ~exempt).any(dim=1)
     else:
         termination = over.any(dim=1)

@@ -753,12 +753,13 @@ def test_goal_noise_suppression_near_the_goal():
     assert float(actor_critic._goal_noise_scale(obs)[0]) == pytest.approx(0.05)
 
 
-def test_goal_noise_is_on_by_default(monkeypatch):
-    """2026-12-10 (rev17) - the goal-zone noise suppression ships on unless explicitly disabled.
+def test_goal_noise_is_off_by_default(monkeypatch):
+    """v1.8-rev20 - the goal-zone suppression is opt-in, i.e. the r3 training recipe.
 
-    The default is part of the training behavior rev17 depends on; the A/B behind it is
-    `docs/reports/go2w_goalnoise_500_2026-12-10.md`. `GO2W_GOAL_NOISE_RADIUS=0` must still restore
-    the plain exploration noise so older runs stay reproducible.
+    The 500-iter A/B behind rev17 started from r3, where the stop was already learned. A
+    from-scratch run with the suppression on settled at ~0.21 m/s against the 0.25 m/s dwell gate
+    and timed out at the goal in deterministic eval (2026-12-11). `GO2W_GOAL_NOISE_RADIUS=0.8`
+    restores the opt-in behaviour for resume experiments.
     """
     from rsl_rl.modules.actor_critic_sru import ActorCriticSRU
 
@@ -771,13 +772,13 @@ def test_goal_noise_is_on_by_default(monkeypatch):
     for var in ("GO2W_GOAL_NOISE_RADIUS", "GO2W_GOAL_NOISE_RAMP", "GO2W_GOAL_NOISE_MIN"):
         monkeypatch.delenv(var, raising=False)
     ac = ActorCriticSRU(2697, 5834, 3, **kwargs)
-    assert ac.goal_noise_radius == pytest.approx(0.8)
-    assert ac.goal_noise_ramp == pytest.approx(1.5)
-    assert ac.goal_noise_min == pytest.approx(0.05)
+    assert ac.goal_noise_radius == 0.0
 
-    monkeypatch.setenv("GO2W_GOAL_NOISE_RADIUS", "0")
-    ac_off = ActorCriticSRU(2697, 5834, 3, **kwargs)
-    assert ac_off.goal_noise_radius == 0.0
+    monkeypatch.setenv("GO2W_GOAL_NOISE_RADIUS", "0.8")
+    ac_on = ActorCriticSRU(2697, 5834, 3, **kwargs)
+    assert ac_on.goal_noise_radius == pytest.approx(0.8)
+    assert ac_on.goal_noise_ramp == pytest.approx(1.5)
+    assert ac_on.goal_noise_min == pytest.approx(0.05)
 
 
 # ---------------------------------------------------------------------------
