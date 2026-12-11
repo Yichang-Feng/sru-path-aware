@@ -23,3 +23,6 @@ docs/*
 !docs/specs/
 docs/specs/*
 !docs/specs/architecture.md
+
+# Agent collaboration notes stay local
+AGENTS.md

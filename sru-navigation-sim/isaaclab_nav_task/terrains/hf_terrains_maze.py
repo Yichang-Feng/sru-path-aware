@@ -25,7 +25,7 @@ from collections import deque
 
 import numpy as np
 from dataclasses import dataclass, field
-from scipy.ndimage import binary_dilation, rotate, shift
+from scipy.ndimage import binary_dilation, distance_transform_edt, rotate, shift
 from typing import TYPE_CHECKING, Tuple
 
 import torch
@@ -53,18 +53,23 @@ class TerrainData:
         stair_mask: Boolean mask where True = walkable stair tread (between the side walls).
     """
     heights: np.ndarray
+    plan_heights: np.ndarray
     valid_mask: np.ndarray
     platform_mask: np.ndarray = field(default_factory=lambda: np.array([]))
     stair_mask: np.ndarray = field(default_factory=lambda: np.array([]))
+    unmapped_blocker_mask: np.ndarray = field(default_factory=lambda: np.array([]))
 
     @classmethod
     def create(cls, width: int, height: int) -> "TerrainData":
         """Create empty terrain data with ground-level heights."""
+        heights = np.zeros((width, height), dtype=np.int16)
         return cls(
-            heights=np.zeros((width, height), dtype=np.int16),
+            heights=heights,
+            plan_heights=heights.copy(),
             valid_mask=np.ones((width, height), dtype=bool),  # Start all valid
             platform_mask=np.zeros((width, height), dtype=bool),
             stair_mask=np.zeros((width, height), dtype=bool),
+            unmapped_blocker_mask=np.zeros((width, height), dtype=bool),
         )
 
     def set_obstacle(
@@ -570,6 +575,100 @@ def _add_doors(
     )
 
 
+def _add_unmapped_blockers(
+    rng: np.random.Generator,
+    terrain: TerrainData,
+    cfg: "hf_terrains_maze_cfg.HfMazeTerrainCfg",
+) -> np.ndarray:
+    """Write unseen static blockers into H_world while leaving H_plan clean.
+
+    Only flat maze/non-maze tiles are eligible. Dedicated stairs, doors and pits keep zero blockers.
+    A maze tile with an embedded staircase may receive blockers on other flat cells, but a blocker
+    footprint is rejected whenever it overlaps `stair_mask`.
+    """
+    rows, cols = terrain.heights.shape
+    blockers = np.zeros_like(terrain.valid_mask, dtype=bool)
+    probability = float(getattr(cfg, "unmapped_blocker_probability", 0.0))
+    excluded = (
+        probability <= 0.0
+        or bool(getattr(cfg, "stairs", False))
+        or bool(getattr(cfg, "doors", False))
+        or bool(getattr(cfg, "dynamic_obstacles", False))
+    )
+    if excluded or rng.random() >= probability:
+        terrain.unmapped_blocker_mask = blockers
+        return blockers
+
+    h_scale = float(cfg.horizontal_scale)
+    v_scale = float(cfg.vertical_scale)
+    floor = (terrain.plan_heights == HEIGHTS.GROUND) & terrain.valid_mask
+    candidates = np.argwhere(floor)
+    if candidates.size == 0:
+        terrain.unmapped_blocker_mask = blockers
+        return blockers
+
+    count_min = max(int(getattr(cfg, "unmapped_blocker_count_min", 1)), 1)
+    count_max = max(int(getattr(cfg, "unmapped_blocker_count_max", count_min)), count_min)
+    target_count = int(rng.integers(count_min, count_max + 1))
+    center = np.array([rows / 2.0, cols / 2.0])
+    center_radius = float(getattr(cfg, "unmapped_blocker_center_exclusion_m", 2.5)) / h_scale
+    side_clearance_cells = int(
+        np.ceil(float(getattr(cfg, "unmapped_blocker_side_clearance_m", 1.2)) / h_scale)
+    )
+
+    for _ in range(target_count):
+        placed = False
+        for _attempt in range(120):
+            x, y = candidates[int(rng.integers(len(candidates)))]
+            if np.linalg.norm(np.array([x, y], dtype=float) - center) < center_radius:
+                continue
+
+            width_m = rng.uniform(*tuple(getattr(cfg, "unmapped_blocker_width_m", (0.4, 0.8))))
+            length_m = rng.uniform(*tuple(getattr(cfg, "unmapped_blocker_length_m", (0.4, 0.8))))
+            width = max(1, int(round(width_m / h_scale)))
+            length = max(1, int(round(length_m / h_scale)))
+            x0 = int(x) - width // 2
+            x1 = x0 + width
+            y0 = int(y) - length // 2
+            y1 = y0 + length
+            if x0 <= 0 or y0 <= 0 or x1 >= rows - 1 or y1 >= cols - 1:
+                continue
+            region = np.s_[x0:x1, y0:y1]
+            if not floor[region].all() or blockers[region].any():
+                continue
+            stair_mask = getattr(terrain, "stair_mask", None)
+            if stair_mask is not None and stair_mask.size and stair_mask[region].any():
+                continue
+
+            # Keep one continuous side open for a 1-2 m detour.
+            mid_x = min(max(int(x), x0), x1 - 1)
+            left = 0
+            yy = y0 - 1
+            while yy >= 0 and floor[mid_x, yy] and not blockers[mid_x, yy]:
+                left += 1
+                yy -= 1
+            right = 0
+            yy = y1
+            while yy < cols and floor[mid_x, yy] and not blockers[mid_x, yy]:
+                right += 1
+                yy += 1
+            if max(left, right) < side_clearance_cells:
+                continue
+
+            height_m = rng.uniform(*tuple(getattr(cfg, "unmapped_blocker_height_m", (0.6, 1.0))))
+            height_units = int(round(height_m / v_scale))
+            terrain.heights[region] = height_units
+            terrain.valid_mask[region] = False
+            blockers[region] = True
+            placed = True
+            break
+        if not placed and target_count == 1:
+            break
+
+    terrain.unmapped_blocker_mask = blockers
+    return blockers
+
+
 @height_field_to_mesh
 def maze_terrain(difficulty: float, cfg: "hf_terrains_maze_cfg.HfMazeTerrainCfg") -> np.ndarray:
     """Generate maze terrain with obstacles and valid position mask.
@@ -641,6 +740,10 @@ def maze_terrain(difficulty: float, cfg: "hf_terrains_maze_cfg.HfMazeTerrainCfg"
     # padding. This is the "what is a wall" answer the planner needs; it cannot be recovered from
     # heights, because a 0.75 m pillar and a 0.8 m stair tread are both inside the walkable band.
     obstacle_mask = (~terrain.valid_mask).copy()
+    # Phase 2 planning/world split: known map content is copied first; unseen blockers are then
+    # written only to H_world and the world safety masks.
+    terrain.plan_heights = terrain.heights.copy()
+    _add_unmapped_blockers(rng, terrain, cfg)
 
     # Apply height transition padding for stair terrain
     if cfg.stairs:
@@ -663,6 +766,18 @@ def maze_terrain(difficulty: float, cfg: "hf_terrains_maze_cfg.HfMazeTerrainCfg"
     # Store data on cfg for patches to pick up
     if cfg.add_goal:
         cfg.height_field_visual = torch.from_numpy(terrain.heights.copy()).unsqueeze(0)
+        cfg.height_field_plan = torch.from_numpy(terrain.plan_heights.copy()).unsqueeze(0)
+        cfg.height_field_unmapped_blocker_mask = torch.from_numpy(
+            terrain.unmapped_blocker_mask.copy()
+        ).unsqueeze(0)
+        blocker_eligible = not (
+            bool(getattr(cfg, "stairs", False))
+            or bool(getattr(cfg, "doors", False))
+            or bool(getattr(cfg, "dynamic_obstacles", False))
+        )
+        cfg.height_field_blocker_eligible = torch.tensor(
+            [[blocker_eligible]], dtype=torch.bool
+        )
         cfg.height_field_valid_mask = torch.from_numpy(terrain.valid_mask.copy()).unsqueeze(0)
         cfg.height_field_platform_mask = torch.from_numpy(terrain.platform_mask.copy()).unsqueeze(0)
         cfg.height_field_stair_mask = torch.from_numpy(terrain.stair_mask.copy()).unsqueeze(0)

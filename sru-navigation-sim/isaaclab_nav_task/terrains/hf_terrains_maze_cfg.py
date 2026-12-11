@@ -41,6 +41,15 @@ class HfMazeTerrainCfg(HfTerrainBaseCfg):
     height_field_visual: torch.Tensor = None
     """Height field for Z-lookup (actual terrain heights)."""
 
+    height_field_plan: torch.Tensor = None
+    """Clean height field used only by PRM/A*, excluding unseen blocker cells."""
+
+    height_field_unmapped_blocker_mask: torch.Tensor = None
+    """Cells occupied by unseen blockers that exist in physics/depth but not in H_plan."""
+
+    height_field_blocker_eligible: torch.Tensor = None
+    """Per-tile scalar: this sub-terrain may host unseen blockers."""
+
     height_field_valid_mask: torch.Tensor = None
     """Boolean mask of valid goal positions (padded with GOAL_PADDING)."""
 
@@ -181,6 +190,28 @@ class HfMazeTerrainCfg(HfTerrainBaseCfg):
     Stored by the door generator and collected by `terrains/patches.py`; the PRM inserts these
     nodes so a 1.1 m opening is reachable without changing the global node density.
     """
+
+    # =========================================================================
+    # Unmapped blockers (planning/world mismatch, Phase 2)
+    # =========================================================================
+
+    unmapped_blocker_probability: float = 0.0
+    """Probability of adding at least one unseen blocker on eligible flat tiles."""
+
+    unmapped_blocker_count_min: int = 1
+    unmapped_blocker_count_max: int = 3
+    """Maximum/minimum number of blockers attempted per eligible tile."""
+
+    unmapped_blocker_width_m: tuple[float, float] = (0.4, 0.8)
+    unmapped_blocker_length_m: tuple[float, float] = (0.4, 0.8)
+    unmapped_blocker_height_m: tuple[float, float] = (0.6, 1.0)
+    """Rectangular blocker dimensions; defaults model a person/small box."""
+
+    unmapped_blocker_center_exclusion_m: float = 2.5
+    """Keep blockers this far from the tile centre, the nominal spawn patch."""
+
+    unmapped_blocker_side_clearance_m: float = 1.2
+    """Require at least this much continuous free space on one side of a blocker."""
 
     # =========================================================================
     # Random Number Generator

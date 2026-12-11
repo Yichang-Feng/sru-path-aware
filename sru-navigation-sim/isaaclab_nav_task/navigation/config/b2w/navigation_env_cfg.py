@@ -10,15 +10,20 @@ import os
 from isaaclab.utils import configclass
 from isaaclab.managers import RewardTermCfg as RewTerm, SceneEntityCfg
 from isaaclab.sensors import patterns
+from isaaclab.assets import RigidObjectCfg
+import isaaclab.sim as sim_utils
 
 from isaaclab_nav_task.navigation.navigation_env_cfg import NavigationEnvCfg, RewardsCfg
 from isaaclab_nav_task.navigation.config.path_aware import (  # noqa: F401
     EVAL_TERRAIN_COLS,
     EVAL_TERRAIN_ROWS,
     HEADING_LOOKAHEAD_M,
+    blocker_mode,
+    apply_static_blocker_terrain_env,
     apply_path_aware_v2,
     insert_obs_terms,
 )
+from isaaclab_nav_task.navigation.mdp.navigation.detour_reward import detour_reward_enabled
 import isaaclab_nav_task.navigation.mdp as mdp
 
 from isaaclab_nav_task.navigation.assets import B2W_CFG, ISAACLAB_NAV_TASKS_ASSETS_DIR  # isort: skip
@@ -94,7 +99,11 @@ class B2WRewardsCfg(RewardsCfg):
     # --- goal ---
     # Kept small on purpose: this is the term that let the robot ignore the path entirely when it
     # outweighed the path reward 22:1 per episode.
-    progress = RewTerm(func=mdp.progress_to_goal, weight=0.15, params={"command_name": "robot_goal"})
+    progress = RewTerm(
+        func=mdp.progress_to_goal,
+        weight=0.15,
+        params={"command_name": "robot_goal", "ignore_when_relaxed": True},
+    )
     # v1.1: **zeroed**. Any positive reward for *occupying* the goal radius is a farmable income
     # stream, and completing the dwell terminates the episode - so for any per-step income the
     # rational policy is "stay inside, never finish" (measured: in-goal income 34.2/episode vs a
@@ -142,6 +151,11 @@ class B2WRewardsCfg(RewardsCfg):
         weight=-0.5,
         params={"command_name": "robot_goal"},
     )
+    blocked_standstill_penalty = RewTerm(
+        func=mdp.blocked_standstill_penalty,
+        weight=-1.5 if detour_reward_enabled() else 0.0,
+        params={"command_name": "robot_goal"},
+    )
     # Heading potential towards the path tangent (see `mdp.heading_progress_to_path`). Without it the
     # only heading gradient in the table points at the *goal*, and a path that starts behind the robot
     # gives it no reason to turn (P0 D4/D5: 120-180 deg episodes freeze 15-30x more than aligned ones).
@@ -182,7 +196,11 @@ class B2WRewardsCfg(RewardsCfg):
 
     # --- motion costs (unchanged: already below the reward for moving) ---
     action_rate_l1 = RewTerm(func=mdp.action_rate_l1, weight=-0.02)
-    lateral_movement = RewTerm(func=mdp.lateral_movement, weight=-0.02)
+    lateral_movement = RewTerm(
+        func=mdp.lateral_movement,
+        weight=-0.02,
+        params={"command_name": "robot_goal", "ignore_when_relaxed": True},
+    )
 
     # 90 s horizon timeout. Every reward term is multiplied by `dt` (0.2 s), so a weight of -50 paid
     # **-10**, not the -50 the budget assumed: with a -10 timeout, letting the clock run out while
@@ -301,7 +319,24 @@ class B2WNavigationEnvCfg(NavigationEnvCfg):
         )
         if "pits" in gen.sub_terrains:
             gen.sub_terrains["pits"].proportion = 0.15
+        apply_static_blocker_terrain_env(gen)
         self.scene.terrain.terrain_generator = gen
+
+        if blocker_mode() == "episode_prop":
+            self.scene.episode_blocker = RigidObjectCfg(
+                prim_path="{ENV_REGEX_NS}/episode_blocker",
+                spawn=sim_utils.CuboidCfg(
+                    size=(0.6, 0.6, 0.8),
+                    rigid_props=sim_utils.RigidBodyPropertiesCfg(
+                        kinematic_enabled=True,
+                        disable_gravity=True,
+                    ),
+                    mass_props=sim_utils.MassPropertiesCfg(mass=20.0),
+                    collision_props=sim_utils.CollisionPropertiesCfg(),
+                    visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.35, 0.15, 0.05)),
+                ),
+                init_state=RigidObjectCfg.InitialStateCfg(pos=(0.0, 0.0, -20.0)),
+            )
 
         self.scene.terrain.max_init_terrain_level = 10
         self.scene.terrain.terrain_generator.difficulty_range = [0.5, 1.0]

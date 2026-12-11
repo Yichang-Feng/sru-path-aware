@@ -35,11 +35,13 @@ What it does
 from __future__ import annotations
 
 import copy
+import os
 
 import isaaclab_nav_task.navigation.mdp as mdp
 from isaaclab.managers import ObservationTermCfg as ObsTerm
 
 from isaaclab_nav_task.navigation.mdp.custom_noise import DeltaTransformPathNoiseCfg
+from isaaclab_nav_task.navigation.mdp.navigation.detour_reward import detour_reward_enabled
 
 # `optimal / mildly_non_optimal / highly_non_optimal / infeasible`.
 # v1.5-F (2026-11-30): `[0.45, 0.25, 0.20, 0.10]` -> `[0.60, 0.25, 0.05, 0.10]`. The deployment
@@ -115,6 +117,71 @@ EVAL_TERRAIN_ROWS: int = 4
 EVAL_TERRAIN_COLS: int = 12
 
 
+def blocker_mode() -> str:
+    """Return the configured unseen-blocker mode (`off` by default)."""
+    mode = os.environ.get("GO2W_BLOCKER_MODE", "off").strip().lower()
+    if mode not in {"off", "static_terrain", "episode_prop"}:
+        raise ValueError(
+            f"GO2W_BLOCKER_MODE={mode!r}; expected 'off', 'static_terrain' or 'episode_prop'."
+        )
+    if mode != "off" and not detour_reward_enabled():
+        raise ValueError(
+            f"GO2W_BLOCKER_MODE={mode!r} requires GO2W_DETOUR_REWARD=1; otherwise invalid "
+            "segments still receive legacy real-time payment."
+        )
+    return mode
+
+
+def apply_blocker_probability_env(path_cfg) -> None:
+    """Optionally override the v2 blocking-event curriculum from the environment.
+
+    Defaults stay exactly as constructed. These knobs exist so a blocked-diagnostic evaluation can
+    force every plannable path through `inject_blocking_event` without changing the training recipe.
+    """
+    overrides = {
+        "GO2W_BLOCKER_PROB_START": "block_prob_start",
+        "GO2W_BLOCKER_PROB_END": "block_prob_end",
+        "GO2W_BLOCKER_CURRICULUM_ITERS": "block_prob_ramp_iters",
+    }
+    for env_name, attr in overrides.items():
+        raw = os.environ.get(env_name, "").strip()
+        if not raw:
+            continue
+        try:
+            value = float(raw)
+        except ValueError as exc:
+            raise ValueError(f"{env_name} must be numeric, got {raw!r}.") from exc
+        if attr == "block_prob_ramp_iters":
+            if value < 1.0:
+                raise ValueError(f"{env_name} must be at least 1, got {value}.")
+        else:
+            if not 0.0 <= value <= 1.0:
+                raise ValueError(f"{env_name} must be in [0, 1], got {value}.")
+        setattr(path_cfg, attr, int(value) if attr == "block_prob_ramp_iters" else value)
+
+    inject = os.environ.get("GO2W_INJECT_BLOCKING_EVENT", "1").strip() != "0"
+    path_cfg.inject_blocking_event = inject and blocker_mode() == "off"
+
+
+def apply_static_blocker_terrain_env(terrain_generator_cfg) -> None:
+    """Enable H_plan/H_world blockers on flat maze terrains from environment variables."""
+    if blocker_mode() != "static_terrain":
+        return
+    probability = float(os.environ.get("GO2W_STATIC_BLOCKER_PROB", "0.5"))
+    if not 0.0 <= probability <= 1.0:
+        raise ValueError(f"GO2W_STATIC_BLOCKER_PROB must be in [0, 1], got {probability}.")
+    count_min = int(os.environ.get("GO2W_STATIC_BLOCKER_COUNT_MIN", "1"))
+    count_max = int(os.environ.get("GO2W_STATIC_BLOCKER_COUNT_MAX", "3"))
+    if count_min < 1 or count_max < count_min:
+        raise ValueError("GO2W_STATIC_BLOCKER_COUNT_MIN/MAX must satisfy 1 <= min <= max.")
+    for name, sub_cfg in terrain_generator_cfg.sub_terrains.items():
+        if name not in {"maze", "non_maze"}:
+            continue
+        sub_cfg.unmapped_blocker_probability = probability
+        sub_cfg.unmapped_blocker_count_min = count_min
+        sub_cfg.unmapped_blocker_count_max = count_max
+
+
 def insert_obs_terms(group, before: dict | None = None, after: dict | None = None) -> None:
     """Insert observation terms into an `ObsGroup` config, keeping `target_path` as the anchor.
 
@@ -158,6 +225,7 @@ def apply_path_aware_v2(
     path_cfg.path_pipeline = "v2"
     path_cfg.category_weights = list(category_weights or DEFAULT_PATH_CATEGORY_WEIGHTS)
     path_cfg.seg_padding_m = float(seg_padding_m)
+    apply_blocker_probability_env(path_cfg)
 
     # --- goal placement (v1.5-F) ------------------------------------------------------
     # A share of episodes is routed to a focus region (stair platform) so that climbing is an

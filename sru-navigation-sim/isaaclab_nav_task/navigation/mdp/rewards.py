@@ -20,6 +20,7 @@ from isaaclab.assets import Articulation
 from isaaclab.managers import SceneEntityCfg
 
 from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import RobotNavigationGoalCommand
+from isaaclab_nav_task.navigation.mdp.navigation.detour_reward import detour_reward_enabled
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
@@ -30,7 +31,12 @@ def action_rate_l1(env: "ManagerBasedRLEnv") -> torch.Tensor:
     return torch.sum(torch.abs(env.action_manager.action - env.action_manager.prev_action), dim=1)
 
 
-def lateral_movement(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
+def lateral_movement(
+    env: ManagerBasedRLEnv,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    command_name: str = "robot_goal",
+    ignore_when_relaxed: bool = False,
+) -> torch.Tensor:
     """Reward the agent for moving laterally using L1-Kernel.
 
     Args:
@@ -44,6 +50,9 @@ def lateral_movement(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEn
     # compute the reward
     lateral_velocity = asset.data.root_lin_vel_b[:, 1]
     reward = torch.abs(lateral_velocity)
+    if ignore_when_relaxed and detour_reward_enabled():
+        goal_cmd: RobotNavigationGoalCommand = env.command_manager.get_term(command_name)
+        reward = reward * (1.0 - goal_cmd.get_relax_at_nearest().float())
     return reward
 
 
@@ -256,7 +265,11 @@ def episode_time_out(env: "ManagerBasedRLEnv") -> torch.Tensor:
 
 # --- Go2W helpers ported from sru-learning (additive; path-aware code preserved) ---
 
-def progress_to_goal(env: ManagerBasedRLEnv, command_name: str = "robot_goal") -> torch.Tensor:
+def progress_to_goal(
+    env: ManagerBasedRLEnv,
+    command_name: str = "robot_goal",
+    ignore_when_relaxed: bool = False,
+) -> torch.Tensor:
     """Potential-based dense reward for progress toward the goal.
 
     Returns positive reward proportional to distance reduction per unit time.
@@ -280,6 +293,8 @@ def progress_to_goal(env: ManagerBasedRLEnv, command_name: str = "robot_goal") -
 
     # Clamp progress to avoid numerical spikes
     progress = torch.clamp(progress, min=-1.0, max=1.0)
+    if ignore_when_relaxed and detour_reward_enabled():
+        progress = progress * (1.0 - goal_cmd.get_relax_at_nearest().float())
     return progress / env.step_dt
 
 def heading_alignment(
@@ -307,6 +322,23 @@ def heading_progress_to_path(
     lookahead_m: float = 1.5,
     fade_distance_m: float = 1.0,
     max_step_rad: float = 0.2,
+) -> torch.Tensor:
+    """R2 dispatch: legacy by default, blocked-relax freezing when explicitly enabled."""
+    if not detour_reward_enabled():
+        return _heading_progress_to_path_legacy(
+            env, command_name, lookahead_m, fade_distance_m, max_step_rad
+        )
+    return _heading_progress_to_path_detour(
+        env, command_name, lookahead_m, fade_distance_m, max_step_rad
+    )
+
+
+def _heading_progress_to_path_legacy(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    lookahead_m: float,
+    fade_distance_m: float,
+    max_step_rad: float,
 ) -> torch.Tensor:
     """Potential-shaped reward for turning the body towards the *path tangent*.
 
@@ -373,6 +405,46 @@ def heading_progress_to_path(
     return delta / env.step_dt
 
 
+def _heading_progress_to_path_detour(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    lookahead_m: float,
+    fade_distance_m: float,
+    max_step_rad: float,
+) -> torch.Tensor:
+    """R2 heading potential with its reference frozen in the relaxed blocked neighbourhood."""
+    import math  # noqa: PLC0415
+
+    goal_cmd: RobotNavigationGoalCommand = env.command_manager.get_term(command_name)
+    local = goal_cmd.get_path_local(lookahead_m)
+    direction = local[:, -1, :2]
+    err = torch.atan2(direction[:, 1], direction[:, 0]).abs()
+    relax = goal_cmd.get_relax_at_nearest().bool()
+
+    dist_goal = torch.norm(goal_cmd._get_unscaled_command()[:, :2], dim=1)
+    fade = torch.clamp(dist_goal / max(fade_distance_m, 1e-6), 0.0, 1.0)
+    q = fade * err
+
+    ref = getattr(env, "_prev_path_heading_err", None)
+    if ref is None or ref.shape != err.shape:
+        env._prev_path_heading_err = q.clone()
+        env._prev_path_relax = relax.clone()
+        return torch.zeros_like(err)
+
+    prev_relax = getattr(env, "_prev_path_relax", relax)
+    delta = torch.clamp(ref - q, -max_step_rad, max_step_rad)
+    ref = torch.clamp(ref - delta, 0.0, math.pi)
+    hold = relax | (prev_relax & ~relax)
+    ref = torch.where(hold, q, ref)
+    delta = torch.where(hold, torch.zeros_like(delta), delta)
+    fresh = env.episode_length_buf <= 1
+    ref = torch.where(fresh, q, ref)
+    delta = torch.where(fresh, torch.zeros_like(delta), delta)
+    env._prev_path_heading_err = ref
+    env._prev_path_relax = relax.clone()
+    return delta / env.step_dt
+
+
 def velocity_at_goal_penalty(
     env: ManagerBasedRLEnv,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
@@ -422,6 +494,17 @@ def standstill_penalty(env: ManagerBasedRLEnv, command_name: str = "robot_goal")
     """
     goal_cmd: RobotNavigationGoalCommand = env.command_manager.get_term(command_name)
     return goal_cmd.standstill_active
+
+
+def blocked_standstill_penalty(
+    env: ManagerBasedRLEnv, command_name: str = "robot_goal"
+) -> torch.Tensor:
+    """R3 extra standstill cost inside the relaxed blocked neighbourhood."""
+    objective = torch.zeros(env.num_envs, device=env.device)
+    if not detour_reward_enabled():
+        return objective
+    goal_cmd: RobotNavigationGoalCommand = env.command_manager.get_term(command_name)
+    return goal_cmd.standstill_active * goal_cmd.get_relax_at_nearest().float()
 
 
 def reach_goal_direct(

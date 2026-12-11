@@ -22,6 +22,7 @@ import torch
 
 from isaaclab.utils.math import transform_points
 
+from .detour_reward import detour_reward_enabled
 from .prm import MultiPRM, Prm
 
 
@@ -46,14 +47,14 @@ A_STAR_MODES: tuple[str, ...] = (A_STAR_MODE_GRID_FALLBACK, A_STAR_MODE_PRM_ONLY
 def astar_mode() -> str:
     """Return the configured PRM A* fallback policy.
 
-    `grid_fallback` preserves the historical behaviour: after a PRM A* failure, try an 8-connected
-    cell A* before the straight fallback. `prm_only` never performs the grid fallback; callers use
-    it for an A* ablation in which only PRM-searchable episodes are allowed to start.
+    `prm_only` is the default: it never performs the grid fallback and callers only admit
+    PRM-searchable episodes. `grid_fallback` restores the historical behaviour: after a PRM A*
+    failure, try an 8-connected cell A* before the straight fallback.
 
     The environment is read on each call rather than captured at import time so tests and launcher
     scripts can switch modes without restarting Python.
     """
-    mode = os.environ.get("GO2W_ASTAR_MODE", A_STAR_MODE_GRID_FALLBACK).strip().lower()
+    mode = os.environ.get("GO2W_ASTAR_MODE", A_STAR_MODE_PRM_ONLY).strip().lower()
     if mode not in A_STAR_MODES:
         raise ValueError(
             f"Invalid GO2W_ASTAR_MODE={mode!r}; expected one of {A_STAR_MODES}."
@@ -124,6 +125,7 @@ class GlobalPathConfig:
         block_prob_start: float = 0.15,
         block_prob_end: float = 0.30,
         block_prob_ramp_iters: int = 2000,
+        inject_blocking_event: bool = True,
         num_dense_points: int = 64,
     ):
         self.n_waypoints = n_waypoints
@@ -153,6 +155,7 @@ class GlobalPathConfig:
         self.block_prob_start = block_prob_start
         self.block_prob_end = block_prob_end
         self.block_prob_ramp_iters = block_prob_ramp_iters
+        self.inject_blocking_event = inject_blocking_event
         self.num_dense_points = num_dense_points
 
     def copy(self) -> "GlobalPathConfig":
@@ -177,6 +180,7 @@ class GlobalPathConfig:
             block_prob_start=self.block_prob_start,
             block_prob_end=self.block_prob_end,
             block_prob_ramp_iters=self.block_prob_ramp_iters,
+            inject_blocking_event=self.inject_blocking_event,
             num_dense_points=self.num_dense_points,
         )
 
@@ -193,6 +197,11 @@ class MultiPath:
         self.num_seg = max(1, self.size_path - 1)
         self.num_dense = cfg_path.num_dense_points
         self.metrics_v2 = cfg_path.path_pipeline == "v2"
+        self.detour_reward_enabled = detour_reward_enabled()
+        if self.detour_reward_enabled:
+            print("[detour] R1-R3 reward semantics ENABLED", flush=True)
+        else:
+            print("[detour] R1-R3 reward semantics DISABLED (legacy path unchanged)", flush=True)
         # S1b A/B knob (2026-12-09): `GO2W_S1B_DISPLACEMENT_CAP=0` disables the "pay no more than
         # the body actually moved" cap, reproducing the pre-S1b reward for the plain-resume control
         # arm. Default is on, i.e. the committed behaviour is unchanged.
@@ -213,6 +222,11 @@ class MultiPath:
         self.seg_passable: torch.Tensor = torch.ones((num_envs, self.num_seg), dtype=torch.bool, device=self.device)
         self.pinch_mask: torch.Tensor = torch.zeros((num_envs, self.num_seg), dtype=torch.bool, device=self.device)
         self.push_per_seg: torch.Tensor = torch.zeros((num_envs, self.num_seg), dtype=torch.float32, device=self.device)
+        self.world_blocker_mask: torch.Tensor = torch.zeros(
+            (num_envs, self.num_seg), dtype=torch.bool, device=self.device
+        )
+        self.blocker_xy_world: torch.Tensor = torch.zeros((num_envs, 2), dtype=torch.float32, device=self.device)
+        self.blocker_valid: torch.Tensor = torch.zeros((num_envs,), dtype=torch.bool, device=self.device)
         self.seg_gate: torch.Tensor = torch.full(
             (num_envs, self.num_seg), float(cfg_path.gate_normal_m), dtype=torch.float32, device=self.device
         )
@@ -230,6 +244,7 @@ class MultiPath:
         # S1b (2026-12-09): the robot's actual 3D displacement between the two calls to `update`,
         # used to cap the metric progress. `None` on the first call (and for legacy metrics).
         self._prev_robot_pos_w: Optional[torch.Tensor] = None
+        self._current_robot_pos_w: Optional[torch.Tensor] = None
         self.step_displacement: Optional[torch.Tensor] = None
         # S1b refinement (v1.8-rev18): body displacement walked while the payment gate was closed,
         # i.e. since the last payment. Bounds the `jump_over_invalid` lump to real detour metres.
@@ -246,6 +261,20 @@ class MultiPath:
         self._last_metrics: Optional[tuple[torch.Tensor, torch.Tensor]] = None
         self._last_idx_glob: Optional[torch.Tensor] = None
         self._last_advance: Optional[torch.Tensor] = None
+        # Phase 0 diagnostics. These are observational only: `_v2_path_metrics` still returns the
+        # same progress tensor and advances the same state; the breakdown lets callers measure how
+        # much of that payment came from passable vs invalid nearest segments.
+        self._last_nearest_passable: torch.Tensor = torch.ones(
+            (num_envs,), dtype=torch.bool, device=self.device
+        )
+        self._last_paid_valid: torch.Tensor = torch.zeros((num_envs,), dtype=torch.float32, device=self.device)
+        self._last_paid_invalid: torch.Tensor = torch.zeros((num_envs,), dtype=torch.float32, device=self.device)
+        self._block_vertex_index: torch.Tensor = torch.full(
+            (num_envs,), -1, dtype=torch.long, device=self.device
+        )
+        self._last_block_distance: torch.Tensor = torch.full(
+            (num_envs,), float("inf"), dtype=torch.float32, device=self.device
+        )
 
         self.build_all(cfg_path.copy())
 
@@ -319,6 +348,24 @@ class MultiPath:
         self.seg_passable[env_id] = torch.as_tensor(path.seg_passable, device=self.device, dtype=torch.bool)
         self.pinch_mask[env_id] = torch.as_tensor(path.pinch_mask, device=self.device, dtype=torch.bool)
         self.push_per_seg[env_id] = torch.as_tensor(path.push_per_seg, device=self.device, dtype=torch.float32)
+        self.world_blocker_mask[env_id] = torch.as_tensor(
+            path.world_blocker_mask, device=self.device, dtype=torch.bool
+        )
+        if path.blocker_anchor_h is None:
+            self.blocker_valid[env_id] = False
+            self.blocker_xy_world[env_id] = 0.0
+        else:
+            anchor = torch.tensor(
+                [path.blocker_anchor_h[0], path.blocker_anchor_h[1], 0.0],
+                dtype=torch.float32,
+                device=self.device,
+            )
+            anchor_world = path.prm.rescale_points_to_world(anchor.unsqueeze(0)).squeeze(0)
+            self.blocker_xy_world[env_id] = anchor_world[:2]
+            self.blocker_valid[env_id] = True
+        self._block_vertex_index[env_id] = (
+            int(path.blocker_vertex_index) if path.blocker_vertex_index is not None else -1
+        )
         # Recompute the derived masks over the whole batch: they are (num_envs x 14) tensor ops, far
         # cheaper than maintaining a second per-env code path with different tensor ranks.
         self.relax_mask = self._compute_relax(self.seg_passable, self.pinch_mask)
@@ -377,6 +424,61 @@ class MultiPath:
             return torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         return self.relax_mask.gather(1, self._last_idx_glob.unsqueeze(1)).squeeze(1)
 
+    def get_nearest_passable(self) -> torch.Tensor:
+        """Whether each env's most recently projected path segment is physically passable.
+
+        This is diagnostic state only. It aliases the nearest-segment criterion used by the Phase 1
+        payment semantics, so the metric is already available while the legacy payment path is still
+        active.
+        """
+        return self._last_nearest_passable
+
+    def get_last_paid_breakdown(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return `(paid_m_valid, paid_m_invalid)` for the most recent `_v2_path_metrics` call."""
+        return self._last_paid_valid, self._last_paid_invalid
+
+    def get_block_distance(self) -> torch.Tensor:
+        """XY distance from each robot to its injected blocker waypoint, or `inf` without one."""
+        return self._last_block_distance
+
+    def mark_episode_blocker(
+        self,
+        env_ids: torch.Tensor,
+        vertex_indices: Sequence[int | None],
+        blocker_xy_world: Sequence[tuple[float, float] | None],
+        cfg_path: GlobalPathConfig,
+    ) -> None:
+        """Mark the path segments covered by a per-episode physical blocker."""
+        for env_id, vertex, blocker_xy in zip(
+            env_ids.tolist(), vertex_indices, blocker_xy_world, strict=False
+        ):
+            if vertex is None:
+                continue
+            path = self.paths[int(env_id)]
+            for seg in (vertex - 1, vertex):
+                if 0 <= seg < self.num_seg:
+                    self.world_blocker_mask[int(env_id), seg] = True
+                    self.seg_passable[int(env_id), seg] = False
+                    path.world_blocker_mask[seg] = True
+                    path.seg_passable[seg] = False
+            path.blocker_vertex_index = int(vertex)
+            self._block_vertex_index[int(env_id)] = int(vertex)
+            if blocker_xy is not None:
+                self.blocker_xy_world[int(env_id)] = torch.tensor(
+                    blocker_xy, dtype=torch.float32, device=self.device
+                )
+                self.blocker_valid[int(env_id)] = True
+                anchor_world = torch.tensor(
+                    [[blocker_xy[0], blocker_xy[1]]], dtype=torch.float32, device=self.device
+                )
+                path.blocker_anchor_h = (
+                    path.prm.rescale_points_to_heightmap(anchor_world)[0, :2].detach().cpu().numpy()
+                )
+        self.relax_mask = self._compute_relax(self.seg_passable, self.pinch_mask)
+        self.seg_gate = self._compute_gates(
+            self.seg_passable, self.relax_mask, self.push_per_seg, cfg_path
+        )
+
     def get(self, env_id: int) -> "GlobalPath":
         """Access a specific `GlobalPath`."""
         return self.paths[env_id]
@@ -411,6 +513,7 @@ class MultiPath:
         else:
             self.step_displacement = torch.norm(robot_pos_w - self._prev_robot_pos_w, dim=1)
         self._prev_robot_pos_w = robot_pos_w.clone()
+        self._current_robot_pos_w = robot_pos_w
 
         distances = torch.norm(path_b_unscaled, dim=-1, keepdim=True) + 1e-9
         path_dirs = path_b_unscaled / distances
@@ -515,6 +618,12 @@ class MultiPath:
         return self._legacy_path_metrics()
 
     def _v2_path_metrics(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Dispatch to the opt-in detour semantics or the bit-for-bit legacy implementation."""
+        if self.detour_reward_enabled:
+            return self._v2_path_metrics_detour()
+        return self._v2_path_metrics_legacy()
+
+    def _v2_path_metrics_legacy(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Metre-based progress with a rate-limited tracker and a three-tier payment gate.
 
         The tracker (`s_track`) follows the robot's projection onto the path at no more than
@@ -558,6 +667,7 @@ class MultiPath:
         s_track_new = self.s_track + torch.clamp(s_glob - self.s_track, min=-rate, max=rate)
 
         gate = self.seg_gate.gather(1, idx_glob.unsqueeze(1)).squeeze(1)
+        nearest_passable = self.seg_passable.gather(1, idx_glob.unsqueeze(1)).squeeze(1)
         # v1.8: a path A* could not build is the straight spawn->goal fallback. Following it drives
         # the robot into a wall or off a ledge, and the policy has no depth-free way to tell a bad
         # path from a good one (measured 2026-12-07: on stairs tiles A* failed so often that the
@@ -599,6 +709,119 @@ class MultiPath:
         self.s_track = s_track_new
         self._last_idx_glob = idx_glob
         self._last_advance = advance
+        self._last_nearest_passable = nearest_passable
+        self._last_paid_valid = torch.where(nearest_passable, progress, torch.zeros_like(progress))
+        self._last_paid_invalid = torch.where(nearest_passable, torch.zeros_like(progress), progress)
+        robot_xy = (
+            self._current_robot_pos_w[:, :2]
+            if self._current_robot_pos_w is not None
+            else torch.zeros_like(self.blocker_xy_world)
+        )
+        self._last_block_distance = torch.where(
+            self.blocker_valid,
+            torch.norm(self.blocker_xy_world - robot_xy, dim=1),
+            torch.full((self.num_envs,), float("inf"), device=self.device),
+        )
+        return d_glob, progress
+
+    def _v2_path_metrics_detour(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """R1: disable real-time payment on invalid segments and settle the detour on a jump.
+
+        This path is reached only when `GO2W_DETOUR_REWARD=1`. The enabled implementation still
+        records the Phase 0 valid/invalid split, but `payable` now also requires the nearest segment
+        to be passable. Displacement accumulated while blocked is settled by `jump_over_invalid`.
+        """
+        sync_rate, cont_tol, pay_cap, eps = SYNC_RATE, CONT_TOL, PAY_CAP, EPS
+
+        a = self.paths_unscaled[:, :-1, :]
+        b = self.paths_unscaled[:, 1:, :]
+        seg_vecs = b - a
+        seg_lens = torch.norm(seg_vecs, dim=-1) + 1e-9
+
+        t = (-torch.sum(a * seg_vecs, dim=-1)) / (seg_lens**2)
+        t_clamped = torch.clamp(t, 0.0, 1.0)
+        proj = a + t_clamped.unsqueeze(-1) * seg_vecs
+        dist = torch.norm(proj, dim=-1)
+        d_glob, idx_glob = torch.min(dist, dim=1)
+
+        cum_end = torch.cumsum(seg_lens, dim=1)
+        cum_start = cum_end - seg_lens
+        s_glob = (cum_start + t_clamped * seg_lens).gather(1, idx_glob.unsqueeze(1)).squeeze(1)
+
+        num_seg = seg_lens.shape[1]
+        idx_track = (cum_end < self.s_track.unsqueeze(1)).sum(dim=1).clamp(max=num_seg - 1)
+        vc = torch.cat(
+            [
+                torch.zeros((seg_lens.shape[0], 1), device=seg_lens.device),
+                torch.cumsum(self.seg_passable.float(), dim=1),
+            ],
+            dim=1,
+        )
+        lo = torch.minimum(idx_track, idx_glob)
+        hi = torch.maximum(idx_track, idx_glob)
+        n_valid_interior = (
+            vc.gather(1, hi.unsqueeze(1))
+            - vc.gather(1, (lo + 1).clamp(max=num_seg).unsqueeze(1))
+        ).squeeze(1).clamp(min=0)
+        jump_over_invalid = (n_valid_interior <= 0) & ((s_glob - self.s_track).abs() > sync_rate)
+
+        rate = torch.where(
+            jump_over_invalid, torch.full_like(s_glob, 1.0e9), torch.full_like(s_glob, sync_rate)
+        )
+        s_track_new = self.s_track + torch.clamp(s_glob - self.s_track, min=-rate, max=rate)
+
+        gate = self.seg_gate.gather(1, idx_glob.unsqueeze(1)).squeeze(1)
+        nearest_passable = self.seg_passable.gather(1, idx_glob.unsqueeze(1)).squeeze(1)
+        payable = (
+            ((s_glob - s_track_new).abs() <= cont_tol)
+            & (d_glob <= gate)
+            & ~self.a_star_failed
+            & nearest_passable
+        )
+
+        advance = torch.clamp(s_track_new - self.s_reward, min=0.0, max=pay_cap)
+        if getattr(self, "s1b_displacement_cap", True) and getattr(self, "step_displacement", None) is not None:
+            disp = self.step_displacement
+            slide = (advance > S1B_CAP_TRIGGER_RATIO * disp) & ~jump_over_invalid
+            advance = torch.where(
+                slide, torch.minimum(advance, S1B_CAP_RATIO * disp + S1B_CAP_SLACK_M), advance
+            )
+
+        # R1 settlement is part of the reward semantics, independent of whether S1b's per-step
+        # inflation guard is enabled. A genuine jump pays at most the displacement walked while the
+        # gate was closed, plus a small slack.
+        jump_credit = torch.clamp(self._unpaid_disp + S1B_JUMP_SLACK_M, max=float(pay_cap))
+        advance = torch.where(jump_over_invalid, torch.minimum(advance, jump_credit), advance)
+        progress = torch.where(payable & (advance > eps), advance, torch.zeros_like(advance))
+
+        if getattr(self, "step_displacement", None) is not None:
+            self._unpaid_disp = torch.where(
+                progress > 0.0,
+                torch.zeros_like(self._unpaid_disp),
+                torch.where(
+                    payable,
+                    self._unpaid_disp,
+                    self._unpaid_disp + self.step_displacement.clamp(max=float(pay_cap)),
+                ),
+            )
+
+        self.s_reward = torch.maximum(self.s_reward, s_track_new)
+        self.s_track = s_track_new
+        self._last_idx_glob = idx_glob
+        self._last_advance = advance
+        self._last_nearest_passable = nearest_passable
+        self._last_paid_valid = torch.where(nearest_passable, progress, torch.zeros_like(progress))
+        self._last_paid_invalid = torch.where(nearest_passable, torch.zeros_like(progress), progress)
+        robot_xy = (
+            self._current_robot_pos_w[:, :2]
+            if self._current_robot_pos_w is not None
+            else torch.zeros_like(self.blocker_xy_world)
+        )
+        self._last_block_distance = torch.where(
+            self.blocker_valid,
+            torch.norm(self.blocker_xy_world - robot_xy, dim=1),
+            torch.full((self.num_envs,), float("inf"), device=self.device),
+        )
         return d_glob, progress
 
     def get_path_local(
@@ -727,6 +950,9 @@ class GlobalPath:
         self.seg_passable = np.ones(num_seg, dtype=bool)
         self.pinch_mask = np.zeros(num_seg, dtype=bool)
         self.push_per_seg = np.zeros(num_seg, dtype=np.float32)
+        self.world_blocker_mask = np.zeros(num_seg, dtype=bool)
+        self.blocker_vertex_index: Optional[int] = None
+        self.blocker_anchor_h: Optional[np.ndarray] = None
         self.path_dense = np.zeros((cfg.num_dense_points, 3), dtype=np.float64)
         self.block_event: Optional[tuple[int, float]] = None
         self.category: Optional[str] = None
@@ -894,7 +1120,9 @@ class GlobalPath:
 
         # 3) at most one structured local blocking event per episode
         self.block_event = None
-        if choice == "infeasible" or random.random() < self._block_probability():
+        if self.cfg.inject_blocking_event and (
+            choice == "infeasible" or random.random() < self._block_probability()
+        ):
             self.block_event = self.inject_blocking_event(path)
 
         # 4) per-segment feasibility / pinch masks (after noise + injection, before z_offset)
@@ -1100,9 +1328,19 @@ class GlobalPath:
         seg_passable = np.zeros(num_seg, dtype=bool)
         pinch_mask = np.zeros(num_seg, dtype=bool)
         push_per_seg = np.zeros(num_seg, dtype=np.float32)
+        world_blocker_mask = np.zeros(num_seg, dtype=bool)
+        blocker_anchor_h = None
         for i in range(num_seg):
-            seg_passable[i] = self.prm.segment_passable(path[i], path[i + 1], self.cfg.seg_padding_m)
-            pinch_mask[i] = self.prm.segment_min_clearance(path[i], path[i + 1]) < self.cfg.pinch_clearance_m
+            seg_passable[i] = self.prm.world_segment_passable(
+                path[i], path[i + 1], self.cfg.seg_padding_m
+            )
+            pinch_mask[i] = (
+                self.prm.world_segment_min_clearance(path[i], path[i + 1])
+                < self.cfg.pinch_clearance_m
+            )
+            world_blocker_mask[i] = self.prm.segment_has_unmapped_blocker(path[i], path[i + 1])
+            if world_blocker_mask[i] and blocker_anchor_h is None:
+                blocker_anchor_h = self.prm.segment_unmapped_blocker_center(path[i], path[i + 1])
 
         if self.block_event is not None:
             i, push_m = self.block_event
@@ -1110,10 +1348,16 @@ class GlobalPath:
                 if 0 <= seg < num_seg:
                     seg_passable[seg] = False
                     push_per_seg[seg] = push_m
+                    world_blocker_mask[seg] = True
+            blocker_anchor_h = np.asarray(path[i, :2], dtype=np.float64)
 
         self.seg_passable = seg_passable
         self.pinch_mask = pinch_mask
         self.push_per_seg = push_per_seg
+        self.world_blocker_mask = world_blocker_mask
+        blocked_segments = np.flatnonzero(world_blocker_mask)
+        self.blocker_vertex_index = int(blocked_segments[0]) if blocked_segments.size else None
+        self.blocker_anchor_h = blocker_anchor_h
 
     def build_dense_path(self, path: np.ndarray) -> None:
         """Equal-arc-length dense path in height-map coordinates, with `z_offset` already applied."""

@@ -354,11 +354,22 @@ class EpisodeTracker:
         self._freeze_run = torch.zeros(n, device=self.unwrapped.device)
         self._d_path_at_freeze = torch.zeros(n, device=self.unwrapped.device)
         self._paid_m = torch.zeros(n, device=self.unwrapped.device)
+        self._paid_m_valid = torch.zeros(n, device=self.unwrapped.device)
+        self._paid_m_invalid = torch.zeros(n, device=self.unwrapped.device)
+        self._blocked_steps = torch.zeros(n, device=self.unwrapped.device)
+        self._invalid_nearest_steps = torch.zeros(n, device=self.unwrapped.device)
+        self._valid_nearest_steps = torch.zeros(n, device=self.unwrapped.device)
+        self._blocked_standstill_steps = torch.zeros(n, device=self.unwrapped.device)
+        self._detour_distance = torch.zeros(n, device=self.unwrapped.device)
+        self._dist_block_min = torch.full((n,), float("inf"), device=self.unwrapped.device)
+        self._blocked_seen = torch.zeros(n, dtype=torch.bool, device=self.unwrapped.device)
+        self._rejoined = torch.zeros(n, device=self.unwrapped.device)
         self._pitch = [[] for _ in range(n)]
         self._head_err0 = torch.full((n,), float("nan"), device=self.unwrapped.device)
         self._path_pts = None
         self._seg_pass = None
         self._pinch = None
+        self._push = None
         self._seg_gate = None
 
     @property
@@ -408,6 +419,30 @@ class EpisodeTracker:
         onset = (self._freeze_run == 3.0) & (self._d_path_at_freeze == 0.0)
         self._d_path_at_freeze = torch.where(onset, dist_to_path, self._d_path_at_freeze)
         self._paid_m += torch.where(live, path_progress.clamp(min=0.0), torch.zeros_like(path_progress))
+        pm = cmd.paths_manager
+        paid_valid, paid_invalid = pm.get_last_paid_breakdown()
+        nearest_passable = pm.get_nearest_passable()
+        blocked_now = pm.get_relax_at_nearest() & live
+        self._paid_m_valid += torch.where(
+            live, torch.clamp(paid_valid, min=0.0), torch.zeros_like(paid_valid)
+        )
+        self._paid_m_invalid += torch.where(
+            live, torch.clamp(paid_invalid, min=0.0), torch.zeros_like(paid_invalid)
+        )
+        self._blocked_steps += blocked_now.float()
+        self._invalid_nearest_steps += ((~nearest_passable) & live).float()
+        self._valid_nearest_steps += (nearest_passable & live).float()
+        self._blocked_standstill_steps += (blocked_now & cmd.standstill_active.gt(0.0)).float()
+        self._detour_distance = torch.maximum(
+            self._detour_distance,
+            torch.where(blocked_now, dist_to_path, torch.zeros_like(dist_to_path)),
+        )
+        self._dist_block_min = torch.minimum(self._dist_block_min, pm.get_block_distance())
+        self._rejoined = torch.maximum(
+            self._rejoined,
+            (self._blocked_seen & live & ~blocked_now).float(),
+        )
+        self._blocked_seen = blocked_now.clone()
         for i in torch.where(live & (torch.abs(pitch) > 0.0))[0].tolist():
             if len(self._pitch[i]) < 4000:
                 self._pitch[i].append(float(pitch[i]))
@@ -445,11 +480,13 @@ class EpisodeTracker:
                 self._path_pts = torch.zeros(nx, n_pts, 3, device=device)
                 self._seg_pass = torch.zeros(nx, n_pts - 1, dtype=torch.bool, device=device)
                 self._pinch = torch.zeros(nx, n_pts - 1, dtype=torch.bool, device=device)
+                self._push = torch.zeros(nx, n_pts - 1, dtype=torch.bool, device=device)
                 self._seg_gate = torch.zeros(nx, n_pts - 1, device=device)
             pm = cmd.paths_manager
             self._path_pts[ids] = paths_w[ids]
             self._seg_pass[ids] = pm.seg_passable[ids]
             self._pinch[ids] = pm.pinch_mask[ids]
+            self._push[ids] = pm.world_blocker_mask[ids]
             self._seg_gate[ids] = pm.seg_gate[ids]
             tangent = paths_w[ids, 1, :2] - paths_w[ids, 0, :2]
             self._head_err0[ids] = wrap_angle(
@@ -484,6 +521,8 @@ class EpisodeTracker:
         required = int(self.cmd.required_steps_at_goal)
         completed_dwell = ended_early and int(self._run_max[env_id]) >= required - 1
         success = completed_dwell
+        blocked_steps = int(self._blocked_steps[env_id])
+        total_paid = float(self._paid_m_valid[env_id] + self._paid_m_invalid[env_id])
         self.records.append(
             {
                 "success": bool(success),
@@ -512,6 +551,33 @@ class EpisodeTracker:
                 "reverse_frac": float(self._reverse_steps[env_id]) / max(steps, 1),
                 "d_path_at_freeze": float(self._d_path_at_freeze[env_id]) if self._d_path_at_freeze[env_id] > 0 else None,
                 "paid_m": float(self._paid_m[env_id]),
+                "paid_m_valid": float(self._paid_m_valid[env_id]),
+                "paid_m_invalid": float(self._paid_m_invalid[env_id]),
+                "invalid_nearest_steps": int(self._invalid_nearest_steps[env_id]),
+                "valid_nearest_steps": int(self._valid_nearest_steps[env_id]),
+                "paid_m_invalid_per_step": (
+                    float(self._paid_m_invalid[env_id]) / max(int(self._invalid_nearest_steps[env_id]), 1)
+                ),
+                "paid_m_valid_per_step": (
+                    float(self._paid_m_valid[env_id]) / max(int(self._valid_nearest_steps[env_id]), 1)
+                ),
+                "invalid_payment_share": (
+                    float(self._paid_m_invalid[env_id]) / total_paid if total_paid > 0.0 else 0.0
+                ),
+                "blocked_steps": blocked_steps,
+                "blocked_step_frac": float(self._blocked_steps[env_id]) / max(steps, 1),
+                "blocked_standstill_frac": (
+                    float(self._blocked_standstill_steps[env_id]) / blocked_steps
+                    if blocked_steps > 0
+                    else 0.0
+                ),
+                "detour_distance": float(self._detour_distance[env_id]),
+                "dist_block_min": (
+                    float(self._dist_block_min[env_id])
+                    if torch.isfinite(self._dist_block_min[env_id])
+                    else None
+                ),
+                "rejoined": bool(self._rejoined[env_id] > 0.0),
                 "pitch_p95_deg": float(np.percentile(self._pitch[env_id], 95) * 180.0 / np.pi)
                 if self._pitch[env_id]
                 else float("nan"),
@@ -540,6 +606,7 @@ class EpisodeTracker:
         pts = self._path_pts[env_id].cpu().numpy()
         ok = self._seg_pass[env_id].cpu().numpy()
         pinch = self._pinch[env_id].cpu().numpy()
+        push = self._push[env_id].cpu().numpy()
         gate = self._seg_gate[env_id].cpu().numpy()
         seg = pts[1:] - pts[:-1]
         seg_len = np.linalg.norm(seg, axis=1)
@@ -580,6 +647,7 @@ class EpisodeTracker:
         return {
             "invalid_frac": float(invalid.mean()),
             "pinch_frac": float(pinch.mean()),
+            "path_through_blocker_frac": float(push.mean()),
             "n_invalid": int(invalid.sum()),
             "n_invalid_corner": int((invalid & corner).sum()),
             "n_invalid_straight": int((invalid & ~corner).sum()),
@@ -600,6 +668,16 @@ class EpisodeTracker:
         self._freeze_run[env_id] = 0.0
         self._d_path_at_freeze[env_id] = 0.0
         self._paid_m[env_id] = 0.0
+        self._paid_m_valid[env_id] = 0.0
+        self._paid_m_invalid[env_id] = 0.0
+        self._blocked_steps[env_id] = 0.0
+        self._invalid_nearest_steps[env_id] = 0.0
+        self._valid_nearest_steps[env_id] = 0.0
+        self._blocked_standstill_steps[env_id] = 0.0
+        self._detour_distance[env_id] = 0.0
+        self._dist_block_min[env_id] = float("inf")
+        self._blocked_seen[env_id] = False
+        self._rejoined[env_id] = 0.0
         self._pitch[env_id] = []
         self._head_err0[env_id] = float("nan")
 
@@ -624,6 +702,16 @@ def summarise(records):
             r["success"] * min(r["start_dist"] / max(r["traveled"], 1e-6), 1.0) for r in rows
         )
         speeds = [r["in_goal_speed_p50"] for r in rows if r["in_goal_speed_p50"] == r["in_goal_speed_p50"]]
+        blocked_rows = [r for r in rows if r["blocked_steps"] > 0]
+        blocker_rows = [r for r in rows if r["path_through_blocker_frac"] > 0.0]
+        near_blocker_rows = [
+            r
+            for r in blocker_rows
+            if r["dist_block_min"] is not None and r["dist_block_min"] < 2.0
+        ]
+        total_paid_valid = sum(r["paid_m_valid"] for r in near_blocker_rows)
+        total_paid_invalid = sum(r["paid_m_invalid"] for r in near_blocker_rows)
+        total_paid = total_paid_valid + total_paid_invalid
         return {
             "n": n,
             "sr": sr,
@@ -639,6 +727,50 @@ def summarise(records):
             "in_goal_speed_p50": statistics.median(speeds) if speeds else float("nan"),
             "max_dwell_run_p50": statistics.median(r["max_dwell_run"] for r in rows),
             "max_dwell_run_p90": float(np.percentile([r["max_dwell_run"] for r in rows], 90)),
+            "blocked_frac": len(blocked_rows) / n,
+            "blocker_episode_frac": len(blocker_rows) / n,
+            "near_blocker_episode_frac": len(near_blocker_rows) / n,
+            "paid_m_valid": statistics.median(r["paid_m_valid"] for r in near_blocker_rows)
+            if near_blocker_rows
+            else float("nan"),
+            "paid_m_invalid": statistics.median(r["paid_m_invalid"] for r in near_blocker_rows)
+            if near_blocker_rows
+            else float("nan"),
+            "paid_m_invalid_per_step": (
+                sum(r["paid_m_invalid"] for r in near_blocker_rows)
+                / max(sum(r["invalid_nearest_steps"] for r in near_blocker_rows), 1)
+                if near_blocker_rows
+                else float("nan")
+            ),
+            "paid_m_valid_per_step": (
+                sum(r["paid_m_valid"] for r in near_blocker_rows)
+                / max(sum(r["valid_nearest_steps"] for r in near_blocker_rows), 1)
+                if near_blocker_rows
+                else float("nan")
+            ),
+            "invalid_payment_share": total_paid_invalid / total_paid if total_paid > 0.0 else float("nan"),
+            "blocked_step_frac": statistics.median(r["blocked_step_frac"] for r in near_blocker_rows)
+            if near_blocker_rows
+            else float("nan"),
+            "path_through_blocker_frac": statistics.median(
+                r["path_through_blocker_frac"] for r in blocker_rows
+            )
+            if blocker_rows
+            else float("nan"),
+            "blocked_standstill_frac": statistics.median(
+                r["blocked_standstill_frac"] for r in near_blocker_rows
+            )
+            if near_blocker_rows
+            else float("nan"),
+            "detour_distance_p50": statistics.median(r["detour_distance"] for r in near_blocker_rows)
+            if near_blocker_rows
+            else float("nan"),
+            "detour_distance_p90": float(np.percentile([r["detour_distance"] for r in near_blocker_rows], 90))
+            if near_blocker_rows
+            else float("nan"),
+            "rejoin_frac": sum(1 for r in near_blocker_rows if r["rejoined"]) / len(near_blocker_rows)
+            if near_blocker_rows
+            else float("nan"),
         }
 
     return {"all": agg(records), **{tile: agg(rows) for tile, rows in by_tile.items()}}
@@ -1162,6 +1294,66 @@ def main():
                 f"{row['d_path_median']:.2f} | {row['d_path_p90']:.2f} | {row['start_dist']:.1f} | "
                 f"{row['path_len']:.1f} | {row['traveled']:.1f} | {row['in_goal_steps']:.0f} | "
                 f"{row['in_goal_speed_p50']:.2f} | {row['max_dwell_run_p50']:.0f} / {row['max_dwell_run_p90']:.0f} |"
+            )
+        lines.extend(
+            [
+                "",
+                "## Blocked / payment diagnostics",
+                "",
+                "| bucket | relax-blocked episode frac | path-blocker episode frac | path-blocker-near episode frac | path-through-blocker seg frac p50 | invalid payment share | paid valid m/step | paid invalid m/step | blocked step frac | blocked standstill frac | detour distance p50 / p90 | rejoin frac |",
+                "|---|---|---|---|---|---|---|---|---|---|---|---|",
+            ]
+        )
+        for key in ["all"] + [t for t in TILE_NAMES if t in summary]:
+            row = summary[key]
+            if row is None:
+                continue
+            standstill = (
+                "nan"
+                if math.isnan(row["blocked_standstill_frac"])
+                else f"{row['blocked_standstill_frac']:.3f}"
+            )
+            detour_p50 = (
+                "nan"
+                if math.isnan(row["detour_distance_p50"])
+                else f"{row['detour_distance_p50']:.2f}"
+            )
+            detour_p90 = (
+                "nan"
+                if math.isnan(row["detour_distance_p90"])
+                else f"{row['detour_distance_p90']:.2f}"
+            )
+            rejoin = "nan" if math.isnan(row["rejoin_frac"]) else f"{row['rejoin_frac']:.3f}"
+            path_blocker = (
+                "nan"
+                if math.isnan(row["path_through_blocker_frac"])
+                else f"{row['path_through_blocker_frac']:.3f}"
+            )
+            invalid_share = (
+                "nan"
+                if math.isnan(row["invalid_payment_share"])
+                else f"{row['invalid_payment_share']:.3f}"
+            )
+            paid_valid = (
+                "nan"
+                if math.isnan(row["paid_m_valid_per_step"])
+                else f"{row['paid_m_valid_per_step']:.3f}"
+            )
+            paid_invalid = (
+                "nan"
+                if math.isnan(row["paid_m_invalid_per_step"])
+                else f"{row['paid_m_invalid_per_step']:.3f}"
+            )
+            blocked_step = (
+                "nan"
+                if math.isnan(row["blocked_step_frac"])
+                else f"{row['blocked_step_frac']:.3f}"
+            )
+            lines.append(
+                f"| {key} | {row['blocked_frac']:.3f} | {row['blocker_episode_frac']:.3f} | "
+                f"{row['near_blocker_episode_frac']:.3f} | {path_blocker} | {invalid_share} | "
+                f"{paid_valid} | {paid_invalid} | {blocked_step} | {standstill} | "
+                f"{detour_p50} / {detour_p90} | {rejoin} |"
             )
         os.makedirs(os.path.dirname(args_cli.out) or ".", exist_ok=True)
         with open(args_cli.out, "w") as f:

@@ -10,6 +10,7 @@ Run with:
 
 from __future__ import annotations
 
+import math
 from types import SimpleNamespace
 
 import numpy as np
@@ -49,6 +50,9 @@ def make_prm(height_map: np.ndarray) -> Prm:
     prm = Prm.__new__(Prm)
     prm.cfg = PrmConfig(fpr=0.0, fnr=0.0, padding=4, max_height_diff=50.0, N=10)
     prm._height_np = height_map
+    prm.height_map = torch.from_numpy(height_map)
+    prm.world_height_map = torch.from_numpy(height_map.copy())
+    prm._world_height_np = height_map
     prm.h_scale = H_SCALE
     prm.v_scale = V_SCALE
     prm.size = (height_map.shape[0] * H_SCALE, height_map.shape[1] * H_SCALE)
@@ -58,6 +62,9 @@ def make_prm(height_map: np.ndarray) -> Prm:
     prm._free_np = free
     prm._padding_np = np.zeros_like(free)
     prm.compute_clearance_map()
+    prm.world_free_mask = prm.free_mask
+    prm._world_free_np = free
+    prm._world_clearance_np = prm._clearance_np.copy()
     return prm
 
 
@@ -277,12 +284,16 @@ def make_multi_path(points, seg_passable=None, gate=0.8):
     mp.num_seg = n - 1
     mp.num_dense = 64
     mp.metrics_v2 = True
+    mp.detour_reward_enabled = False
     mp.paths_unscaled = torch.zeros(1, n, 3)
     mp.seg_passable = (
         torch.ones(1, n - 1, dtype=torch.bool) if seg_passable is None else torch.tensor([seg_passable], dtype=torch.bool)
     )
     mp.seg_gate = torch.full((1, n - 1), float(gate))
     mp.relax_mask = torch.zeros(1, n - 1, dtype=torch.bool)
+    mp.pinch_mask = torch.zeros(1, n - 1, dtype=torch.bool)
+    mp.push_per_seg = torch.zeros(1, n - 1)
+    mp.world_blocker_mask = torch.zeros(1, n - 1, dtype=torch.bool)
     mp.s_track = torch.zeros(1)
     mp.s_reward = torch.zeros(1)
     mp._last_idx_glob = None
@@ -292,6 +303,11 @@ def make_multi_path(points, seg_passable=None, gate=0.8):
     mp.s1b_displacement_cap = True
     mp._unpaid_disp = torch.zeros(1)
     mp._world_points = np.asarray(points, dtype=np.float64)
+    mp._block_vertex_index = torch.full((1,), -1, dtype=torch.long)
+    mp._last_block_distance = torch.full((1,), float("inf"))
+    mp.blocker_xy_world = torch.zeros(1, 2)
+    mp.blocker_valid = torch.zeros(1, dtype=torch.bool)
+    mp._current_robot_pos_w = None
     return mp
 
 
@@ -300,6 +316,7 @@ def place(mp, x, y=0.0):
     shifted = mp._world_points[:, :2] - np.array([x, y])
     mp.paths_unscaled[0, :, :2] = torch.tensor(shifted, dtype=torch.float32)
     mp.paths_unscaled[0, :, 2] = 0.0
+    mp._current_robot_pos_w = torch.tensor([[x, y, 0.0]], dtype=torch.float32)
 
 
 def straight_points(length_m=14.0, step=1.0):
@@ -401,6 +418,253 @@ def test_s1b_can_be_disabled():
     mp.s1b_displacement_cap = False
     _, paid = mp._v2_path_metrics()
     assert float(paid) == pytest.approx(0.6, abs=1e-5)
+
+
+def test_phase0_paid_breakdown_is_observational_and_sums_to_progress():
+    """The valid/invalid split must describe payment without changing its value."""
+    points = straight_points()
+    seg_passable = [True, False, False] + [True] * 10
+    mp = make_multi_path(points, seg_passable=seg_passable)
+    place(mp, 0.2)
+    mp._v2_path_metrics()
+
+    place(mp, 1.5)
+    mp.step_displacement = torch.tensor([0.2])
+    _, paid = mp._v2_path_metrics()
+    paid_valid, paid_invalid = mp.get_last_paid_breakdown()
+
+    assert bool(mp.get_nearest_passable()[0]) is False
+    torch.testing.assert_close(paid_valid + paid_invalid, paid, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(paid_valid, torch.zeros_like(paid), rtol=0.0, atol=0.0)
+    torch.testing.assert_close(paid_invalid, paid, rtol=0.0, atol=0.0)
+
+    mp.blocker_xy_world[0] = torch.tensor([3.0, 0.0])
+    mp.blocker_valid[0] = True
+    place(mp, 0.5)
+    _, paid_valid_step = mp._v2_path_metrics()
+    paid_valid, paid_invalid = mp.get_last_paid_breakdown()
+    assert bool(mp.get_nearest_passable()[0]) is True
+    assert float(mp.get_block_distance()[0]) == pytest.approx(2.5)
+    torch.testing.assert_close(paid_valid + paid_invalid, paid_valid_step, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(paid_invalid, torch.zeros_like(paid_invalid), rtol=0.0, atol=0.0)
+
+
+def test_r1_disabled_uses_legacy_and_valid_segments_are_bitwise_identical(monkeypatch):
+    """R1 default-off and its valid-segment branch must not perturb legacy progress."""
+    monkeypatch.delenv("GO2W_DETOUR_REWARD", raising=False)
+    points = straight_points(length_m=20.0)
+    legacy = make_multi_path(points)
+    disabled = make_multi_path(points)
+    enabled = make_multi_path(points)
+    enabled.detour_reward_enabled = True
+
+    x = 0.0
+    for x in (0.0, 0.2, 0.5, 0.9, 1.4, 2.0):
+        place(legacy, x)
+        place(disabled, x)
+        place(enabled, x)
+        paid_legacy = legacy._v2_path_metrics()[1]
+        paid_disabled = disabled._v2_path_metrics()[1]
+        paid_enabled = enabled._v2_path_metrics()[1]
+        torch.testing.assert_close(paid_disabled, paid_legacy, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(paid_enabled, paid_legacy, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(disabled.s_track, legacy.s_track, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(enabled.s_reward, legacy.s_reward, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(enabled._unpaid_disp, legacy._unpaid_disp, rtol=0.0, atol=0.0)
+
+
+def test_r1_invalid_segments_stop_realtime_payment_and_settle_after_rejoin():
+    points = straight_points()
+    seg_passable = [True, False, False] + [True] * 10
+    mp = make_multi_path(points, seg_passable=seg_passable)
+    mp.detour_reward_enabled = True
+    place(mp, 0.2)
+    mp._v2_path_metrics()
+
+    place(mp, 1.5)
+    mp.step_displacement = torch.tensor([0.3])
+    _, paid = mp._v2_path_metrics()
+    assert float(paid) == pytest.approx(0.0)
+    assert float(mp._unpaid_disp) > 0.0
+
+    place(mp, 3.2)
+    mp.step_displacement = torch.tensor([0.2])
+    unpaid_before_jump = float(mp._unpaid_disp)
+    _, paid = mp._v2_path_metrics()
+    assert float(paid) > 0.0
+    assert float(paid) <= unpaid_before_jump + 0.1 + 1e-6
+
+
+def test_r1_lateral_detour_outside_gate_accumulates_without_payment_then_settles():
+    points = straight_points()
+    seg_passable = [True, False, False] + [True] * 10
+    mp = make_multi_path(points, seg_passable=seg_passable, gate=1.6)
+    mp.detour_reward_enabled = True
+    place(mp, 0.2)
+    mp._v2_path_metrics()
+
+    place(mp, 1.5, y=2.0)
+    mp.step_displacement = torch.tensor([0.4])
+    _, paid = mp._v2_path_metrics()
+    assert float(paid) == pytest.approx(0.0)
+    unpaid = float(mp._unpaid_disp)
+    assert unpaid > 0.0
+
+    place(mp, 3.2, y=0.2)
+    mp.step_displacement = torch.tensor([0.3])
+    _, paid = mp._v2_path_metrics()
+    assert float(paid) > 0.0
+    assert float(paid) <= unpaid + 0.1 + 1e-6
+
+
+def test_phase2_plan_can_cross_unmapped_blocker_but_world_cannot():
+    plan = np.zeros((200, 200), dtype=np.int16)
+    prm = make_prm(plan)
+    world = plan.copy()
+    world[80:100, 15:25] = WALL
+    blocker_cells = np.zeros_like(plan, dtype=bool)
+    blocker_cells[80:100, 15:25] = True
+    prm.world_height_map = torch.from_numpy(world)
+    prm._world_height_np = world
+    prm.unmapped_blocker_mask = torch.from_numpy(blocker_cells)
+    prm.compute_world_maps()
+
+    p1 = np.array([20.0, 20.0, 0.0])
+    p2 = np.array([180.0, 20.0, 0.0])
+    assert prm.segment_passable(p1, p2, 0.31)
+    assert not prm.world_segment_passable(p1, p2, 0.31)
+
+    detour = np.array([[20.0, 20.0, 0.0], [80.0, 60.0, 0.0], [120.0, 60.0, 0.0]])
+    assert prm.segment_passable(detour[0], detour[1], 0.31)
+    assert prm.world_segment_passable(detour[0], detour[1], 0.31)
+    assert prm.world_segment_passable(detour[1], detour[2], 0.31)
+
+
+def test_phase2_segment_masks_use_world_not_plan():
+    plan = np.zeros((200, 200), dtype=np.int16)
+    prm = make_prm(plan)
+    world = plan.copy()
+    world[80:100, 15:25] = WALL
+    prm.world_height_map = torch.from_numpy(world)
+    prm._world_height_np = world
+    blocker_cells = np.zeros_like(plan, dtype=bool)
+    blocker_cells[80:100, 15:25] = True
+    prm.unmapped_blocker_mask = torch.from_numpy(blocker_cells)
+    prm.compute_world_maps()
+
+    gp = GlobalPath(v2_cfg(), env_id=0, prm=prm)
+    xs = np.linspace(20, 180, 15)
+    path = np.stack([xs, np.full_like(xs, 20.0), np.zeros_like(xs)], axis=1)
+    gp.compute_segment_masks(path)
+    assert not gp.seg_passable.all(), "the world blocker must invalidate a path planned on H_plan"
+    assert gp.world_blocker_mask.any()
+
+
+def test_phase2_injected_blocker_anchor_is_pushed_waypoint_not_segment_start():
+    plan = np.zeros((200, 200), dtype=np.int16)
+    prm = make_prm(plan)
+    gp = GlobalPath(v2_cfg(), env_id=0, prm=prm)
+    xs = np.linspace(20, 180, 15)
+    path = np.stack([xs, np.full_like(xs, 20.0), np.zeros_like(xs)], axis=1)
+    pushed = path.copy()
+    pushed[6, :2] += np.array([0.0, 1.0])
+    gp.block_event = (6, 0.4)
+    gp.compute_segment_masks(pushed)
+    np.testing.assert_allclose(gp.blocker_anchor_h, pushed[6, :2])
+
+
+def test_store_path_converts_nonempty_blocker_anchor_with_path_prm():
+    n = 15
+    seg = n - 1
+    mp = MultiPath.__new__(MultiPath)
+    mp.num_envs = 1
+    mp.device = torch.device("cpu")
+    mp.size_path = n
+    mp.num_seg = seg
+    mp.num_dense = 64
+    mp.paths_tensor = torch.zeros(1, n, 4)
+    mp.paths_w = torch.zeros(1, n, 3)
+    mp.paths_unscaled = torch.zeros(1, n, 3)
+    mp.last_best_progress = torch.zeros(1)
+    mp.s_track = torch.zeros(1)
+    mp.s_reward = torch.zeros(1)
+    mp._unpaid_disp = torch.zeros(1)
+    mp.a_star_failed = torch.zeros(1, dtype=torch.bool)
+    mp.a_star_grid_fallback = torch.zeros(1, dtype=torch.bool)
+    mp.seg_passable = torch.ones(1, seg, dtype=torch.bool)
+    mp.pinch_mask = torch.zeros(1, seg, dtype=torch.bool)
+    mp.push_per_seg = torch.zeros(1, seg)
+    mp.world_blocker_mask = torch.zeros(1, seg, dtype=torch.bool)
+    mp.blocker_xy_world = torch.zeros(1, 2)
+    mp.blocker_valid = torch.zeros(1, dtype=torch.bool)
+    mp._block_vertex_index = torch.full((1,), -1, dtype=torch.long)
+    mp.relax_mask = torch.zeros(1, seg, dtype=torch.bool)
+    mp.seg_gate = torch.zeros(1, seg)
+    mp.paths_dense_w = torch.zeros(1, 64, 3)
+    mp.cum_dense = torch.zeros(1, 64)
+    prm = make_prm(np.zeros((200, 200), dtype=np.int16))
+    mp.paths = [
+        SimpleNamespace(
+            path_b=torch.zeros(n, 4),
+            path_w=torch.zeros(n, 3),
+            path_b_unscaled=torch.zeros(n, 3),
+            a_star_failed=False,
+            a_star_grid_fallback=False,
+            seg_passable=np.ones(seg, dtype=bool),
+            pinch_mask=np.zeros(seg, dtype=bool),
+            push_per_seg=np.zeros(seg, dtype=np.float32),
+            world_blocker_mask=np.zeros(seg, dtype=bool),
+            blocker_anchor_h=np.array([50.0, 60.0]),
+            blocker_vertex_index=5,
+            path_dense=np.zeros((64, 3)),
+            prm=prm,
+        )
+    ]
+    mp._store_path(0, v2_cfg())
+    assert bool(mp.blocker_valid[0])
+    torch.testing.assert_close(mp.blocker_xy_world[0], torch.tensor([-5.0, -4.0]))
+
+
+def test_phase2_static_blockers_write_world_only_and_skip_protected_terrains():
+    from isaaclab_nav_task.terrains.hf_terrains_maze import TerrainData, _add_unmapped_blockers
+
+    terrain = TerrainData.create(200, 200)
+    cfg = SimpleNamespace(
+        horizontal_scale=H_SCALE,
+        vertical_scale=V_SCALE,
+        stairs=False,
+        add_stairs_to_maze=False,
+        doors=False,
+        dynamic_obstacles=False,
+        unmapped_blocker_probability=1.0,
+        unmapped_blocker_count_min=1,
+        unmapped_blocker_count_max=1,
+        unmapped_blocker_width_m=(0.4, 0.8),
+        unmapped_blocker_length_m=(0.4, 0.8),
+        unmapped_blocker_height_m=(0.6, 1.0),
+        unmapped_blocker_center_exclusion_m=2.5,
+        unmapped_blocker_side_clearance_m=1.2,
+    )
+    blockers = _add_unmapped_blockers(np.random.default_rng(7), terrain, cfg)
+    assert blockers.any()
+    assert np.all(terrain.plan_heights == 0)
+    assert np.any(terrain.heights[blockers] > 0)
+    assert np.all(~terrain.valid_mask[blockers])
+
+    for protected in ("stairs", "doors", "dynamic_obstacles"):
+        protected_cfg = SimpleNamespace(**vars(cfg))
+        setattr(protected_cfg, protected, True)
+        clean = TerrainData.create(200, 200)
+        blocked = _add_unmapped_blockers(np.random.default_rng(7), clean, protected_cfg)
+        assert not blocked.any(), f"{protected} must never receive unseen blockers"
+
+    maze_with_stairs = TerrainData.create(200, 200)
+    maze_with_stairs.stair_mask[:] = True
+    stair_cfg = SimpleNamespace(**vars(cfg))
+    stair_cfg.add_stairs_to_maze = True
+    assert not _add_unmapped_blockers(
+        np.random.default_rng(7), maze_with_stairs, stair_cfg
+    ).any()
 
 
 def test_jump_over_invalid_pays_what_the_body_walked_around_the_block():
@@ -1176,7 +1440,7 @@ def test_door_crossing_scenarios_all_four_layouts():
     assert bool((sx > 0).any()) and bool((sx < 0).any())
 
 
-def test_v18_unplannable_episodes_are_resampled_and_capped():
+def test_v18_unplannable_episodes_are_resampled_and_capped(monkeypatch):
     """v1.8 - a reset whose A* cannot connect spawn->goal gets a new goal, keeping the spawn.
 
     Measured 2026-12-07 under difficulty 0.5-1.0: the generator seals parts of a tile's free space
@@ -1187,12 +1451,17 @@ def test_v18_unplannable_episodes_are_resampled_and_capped():
     goal for the failed envs only (never the spawn - an awkward but reachable spawn is a situation
     the policy should learn, not one to sample away), stop at `A_STAR_RESAMPLE_TRIES`, and report
     what is still left.
+
+    This is the historical `grid_fallback` path; the default is now `prm_only`, which redraws both
+    endpoints and is covered by `test_prm_only_astar_redraws_both_endpoints_and_never_keeps_failures`.
     """
     from types import SimpleNamespace
 
     import torch
 
     from isaaclab_nav_task.navigation.mdp.navigation import goal_commands as gc
+
+    monkeypatch.setenv("GO2W_ASTAR_MODE", "grid_fallback")
 
     def make_command():
         cmd = gc.RobotNavigationGoalCommand.__new__(gc.RobotNavigationGoalCommand)
@@ -1519,6 +1788,37 @@ def test_door_tile_prm_connects_through_the_opening():
                 queue.append(j)
     assert (len(prm.nodes) - 1) in seen, "the two door-centerline nodes are not connected"
     assert any(j in seen for j in right), "door opening is not connected in the PRM graph"
+
+
+def test_prm_init_reads_plan_and_unmapped_blocker_fields_from_patches():
+    from isaaclab_nav_task.navigation.mdp.navigation.prm import Prm, PrmConfig
+
+    plan = np.zeros((100, 100), dtype=np.int16)
+    world = plan.copy()
+    world[45:55, 10:20] = WALL
+    unmapped = np.zeros_like(plan, dtype=bool)
+    unmapped[45:55, 10:20] = True
+    gen = SimpleNamespace(horizontal_scale=H_SCALE, vertical_scale=V_SCALE, size=(10.0, 10.0))
+    fake_env = SimpleNamespace(
+        scene=SimpleNamespace(
+            terrain=SimpleNamespace(
+                _height_field_visual=torch.from_numpy(world).unsqueeze(0),
+                _height_field_plan=torch.from_numpy(plan).unsqueeze(0),
+                _height_field_unmapped_blocker_mask=torch.from_numpy(unmapped).unsqueeze(0),
+                _height_field_obstacle_mask=torch.zeros((1, 100, 100), dtype=torch.bool),
+            )
+        ),
+        cfg=SimpleNamespace(
+            scene=SimpleNamespace(terrain=SimpleNamespace(terrain_generator=gen))
+        ),
+    )
+    prm = Prm(PrmConfig(N=100, k=8, padding=0), fake_env, 0, torch.zeros(3))
+    p1 = np.array([20.0, 15.0, 0.0])
+    p2 = np.array([80.0, 15.0, 0.0])
+    assert prm.segment_passable(p1, p2, 0.0)
+    assert not prm.world_segment_passable(p1, p2, 0.0)
+    assert prm.segment_has_unmapped_blocker(p1, p2)
+    np.testing.assert_allclose(prm.segment_unmapped_blocker_center(p1, p2), [49.5, 15.0])
 
 
 
@@ -1955,6 +2255,9 @@ def test_v14_goal_radius_brake_term_and_dwell_agree():
     # the window (and its goal-radius exemption) is wired onto the goal command.
     assert rewards.standstill_penalty.weight == pytest.approx(-0.5)
     assert rewards.standstill_penalty.params == {"command_name": "robot_goal"}
+    assert rewards.blocked_standstill_penalty.weight == pytest.approx(0.0)
+    assert rewards.progress.params["ignore_when_relaxed"] is True
+    assert rewards.lateral_movement.params["ignore_when_relaxed"] is True
     assert rewards.velocity_at_goal.params["distance_threshold"] == pytest.approx(path_aware.GOAL_RADIUS_M)
 
     command_cfg = B2WNavigationEnvCfg().commands.robot_goal
@@ -2105,6 +2408,411 @@ def test_v15_standstill_reward_reads_the_command_terms_window_state():
     assert float(standstill_penalty(env)[0]) == pytest.approx(1.0)
     goal.standstill_active = torch.tensor([0.0])
     assert float(standstill_penalty(env)[0]) == 0.0
+
+
+def test_phase0_command_diagnostics_track_payment_blocking_and_rejoin():
+    from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import (
+        RobotNavigationGoalCommand,
+    )
+
+    class PathProbe:
+        def __init__(self):
+            self.valid_paid = torch.zeros(1)
+            self.invalid_paid = torch.zeros(1)
+            self.passable = torch.ones(1, dtype=torch.bool)
+            self.relaxed = torch.zeros(1, dtype=torch.bool)
+
+        def get_last_paid_breakdown(self):
+            return self.valid_paid, self.invalid_paid
+
+        def get_nearest_passable(self):
+            return self.passable
+
+        def get_relax_at_nearest(self):
+            return self.relaxed
+
+        def get_block_distance(self):
+            return torch.full((1,), float("inf"))
+
+    cmd = RobotNavigationGoalCommand.__new__(RobotNavigationGoalCommand)
+    env = SimpleNamespace(
+        num_envs=1,
+        device="cpu",
+        episode_length_buf=torch.tensor([4.0]),
+    )
+    cmd._env = env
+    cmd.env = env
+    cmd._debug_vis_handle = None
+    cmd._init_detour_diagnostics()
+    cmd.paths_manager = PathProbe()
+    cmd.standstill_active = torch.ones(1)
+    cmd._cached_path_dist = torch.tensor([1.2])
+    cmd.metrics = {
+        "paid_m_valid": torch.zeros(1),
+        "paid_m_invalid": torch.zeros(1),
+        "invalid_nearest_step_frac": torch.zeros(1),
+        "paid_m_invalid_per_step": torch.zeros(1),
+        "paid_m_valid_per_step": torch.zeros(1),
+        "invalid_payment_share": torch.zeros(1),
+        "blocked_step_frac": torch.zeros(1),
+        "blocked_standstill_frac": torch.zeros(1),
+        "detour_distance": torch.zeros(1),
+        "rejoin": torch.zeros(1),
+        "path_through_blocker_frac": torch.zeros(1),
+        "dist_block_min": torch.zeros(1),
+    }
+
+    cmd.paths_manager.passable[0] = False
+    cmd.paths_manager.relaxed[0] = True
+    cmd.paths_manager.invalid_paid[0] = 0.2
+    cmd._update_detour_diagnostics()
+
+    cmd.paths_manager.passable[0] = True
+    cmd.paths_manager.relaxed[0] = False
+    cmd.paths_manager.invalid_paid[0] = 0.0
+    cmd.paths_manager.valid_paid[0] = 0.1
+    cmd.standstill_active[0] = 0.0
+    cmd._cached_path_dist[0] = 0.4
+    cmd._update_detour_diagnostics()
+    cmd._sync_detour_metrics()
+
+    assert cmd.metrics["rejoin"].item() == pytest.approx(1.0)
+    assert cmd.metrics["detour_distance"].item() == pytest.approx(1.2)
+    assert cmd.metrics["invalid_payment_share"].item() == pytest.approx(2.0 / 3.0)
+    assert cmd.metrics["blocked_step_frac"].item() == pytest.approx(0.25)
+    assert cmd.metrics["blocked_standstill_frac"].item() == pytest.approx(1.0)
+    assert cmd.metrics["paid_m_valid"].item() == pytest.approx(0.1)
+    assert cmd.metrics["paid_m_invalid"].item() == pytest.approx(0.2)
+    assert cmd.metrics["paid_m_invalid_per_step"].item() == pytest.approx(0.2)
+    assert cmd.metrics["paid_m_valid_per_step"].item() == pytest.approx(0.1)
+
+    cmd._reset_detour_diagnostics(slice(None))
+    assert cmd._diag_blocked_steps.item() == 0.0
+    assert cmd._diag_rejoined.item() == 0.0
+    # Metrics are the reset hook's snapshots, not aliases of the counters it resets.
+    assert cmd.metrics["paid_m_valid"].item() == pytest.approx(0.1)
+    assert cmd.metrics["paid_m_invalid"].item() == pytest.approx(0.2)
+
+
+def test_phase0_blocker_probability_overrides_are_opt_in(monkeypatch):
+    from isaaclab_nav_task.navigation.config.path_aware import apply_blocker_probability_env
+
+    cfg = SimpleNamespace(
+        block_prob_start=0.15,
+        block_prob_end=0.30,
+        block_prob_ramp_iters=2000,
+    )
+    for name in (
+        "GO2W_BLOCKER_PROB_START",
+        "GO2W_BLOCKER_PROB_END",
+        "GO2W_BLOCKER_CURRICULUM_ITERS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    apply_blocker_probability_env(cfg)
+    assert (cfg.block_prob_start, cfg.block_prob_end, cfg.block_prob_ramp_iters) == (0.15, 0.30, 2000)
+
+    monkeypatch.setenv("GO2W_BLOCKER_PROB_START", "1.0")
+    monkeypatch.setenv("GO2W_BLOCKER_PROB_END", "1.0")
+    monkeypatch.setenv("GO2W_BLOCKER_CURRICULUM_ITERS", "1")
+    apply_blocker_probability_env(cfg)
+    assert (cfg.block_prob_start, cfg.block_prob_end, cfg.block_prob_ramp_iters) == (1.0, 1.0, 1)
+
+    monkeypatch.setenv("GO2W_BLOCKER_PROB_START", "1.5")
+    with pytest.raises(ValueError, match=r"\[0, 1\]"):
+        apply_blocker_probability_env(cfg)
+
+
+def test_phase2_static_mode_switches_path_and_terrain_config_together(monkeypatch):
+    from isaaclab_nav_task.navigation.config.path_aware import (
+        apply_blocker_probability_env,
+        apply_static_blocker_terrain_env,
+    )
+
+    path_cfg = SimpleNamespace(
+        block_prob_start=0.15,
+        block_prob_end=0.30,
+        block_prob_ramp_iters=2000,
+        inject_blocking_event=True,
+    )
+    sub = {
+        name: SimpleNamespace(
+            unmapped_blocker_probability=0.0,
+            unmapped_blocker_count_min=1,
+            unmapped_blocker_count_max=1,
+        )
+        for name in ("maze", "non_maze", "stairs", "pits", "doors")
+    }
+    gen = SimpleNamespace(sub_terrains=sub)
+
+    monkeypatch.setenv("GO2W_BLOCKER_MODE", "static_terrain")
+    monkeypatch.setenv("GO2W_DETOUR_REWARD", "1")
+    monkeypatch.setenv("GO2W_STATIC_BLOCKER_PROB", "1.0")
+    monkeypatch.setenv("GO2W_STATIC_BLOCKER_COUNT_MIN", "1")
+    monkeypatch.setenv("GO2W_STATIC_BLOCKER_COUNT_MAX", "2")
+    apply_blocker_probability_env(path_cfg)
+    apply_static_blocker_terrain_env(gen)
+
+    assert path_cfg.inject_blocking_event is False
+    assert sub["maze"].unmapped_blocker_probability == pytest.approx(1.0)
+    assert sub["non_maze"].unmapped_blocker_probability == pytest.approx(1.0)
+    for protected in ("stairs", "pits", "doors"):
+        assert sub[protected].unmapped_blocker_probability == pytest.approx(0.0)
+
+    monkeypatch.delenv("GO2W_DETOUR_REWARD")
+    with pytest.raises(ValueError, match="requires GO2W_DETOUR_REWARD=1"):
+        apply_blocker_probability_env(path_cfg)
+
+
+def test_phase3_episode_prop_builds_scene_asset(monkeypatch):
+    from isaaclab_nav_task.navigation.config.b2w.navigation_env_cfg import B2WNavigationEnvCfg
+
+    monkeypatch.setenv("GO2W_DETOUR_REWARD", "1")
+    monkeypatch.setenv("GO2W_BLOCKER_MODE", "episode_prop")
+    cfg = B2WNavigationEnvCfg()
+    assert cfg.scene.episode_blocker is not None
+    assert cfg.scene.episode_blocker.prim_path.endswith("/episode_blocker")
+
+
+def test_phase2_inject_switch_disables_old_block_event_even_for_infeasible(monkeypatch):
+    import isaaclab_nav_task.navigation.mdp.navigation.path_generator as pg
+
+    prm = make_prm(make_height_map())
+    index = build_grid_roadmap(prm)
+    prm.cfg.start_idx = index[(10, 10)]
+    prm.cfg.goal_idx = index[(190, 190)]
+    gp = GlobalPath(v2_cfg(inject_blocking_event=False, n_waypoints=1), env_id=0, prm=prm)
+    monkeypatch.setattr(pg.random, "choices", lambda *args, **kwargs: ["infeasible"])
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("old blocking event must not run in static_terrain mode")
+
+    gp.inject_blocking_event = forbidden
+    gp.find_path()
+    assert gp.block_event is None
+
+
+def test_phase3_mark_episode_blocker_updates_segments_relax_and_distance():
+    points = straight_points(length_m=20.0)
+    mp = make_multi_path(points)
+    cfg = v2_cfg()
+    mp.paths = [
+        SimpleNamespace(
+            world_blocker_mask=np.zeros(13, dtype=bool),
+            seg_passable=np.ones(13, dtype=bool),
+            blocker_vertex_index=None,
+            blocker_anchor_h=None,
+            prm=make_prm(np.zeros((200, 200), dtype=np.int16)),
+        )
+    ]
+    mp.mark_episode_blocker(torch.tensor([0]), [5], [(5.0, 0.0)], cfg)
+    assert bool(mp.world_blocker_mask[0, 4]) and bool(mp.world_blocker_mask[0, 5])
+    assert not bool(mp.seg_passable[0, 4]) and not bool(mp.seg_passable[0, 5])
+    assert bool(mp.relax_mask[0, 4]) and bool(mp.relax_mask[0, 5])
+    assert mp.paths[0].blocker_vertex_index == 5
+    assert not bool(mp.paths[0].seg_passable[4]) and not bool(mp.paths[0].seg_passable[5])
+
+    place(mp, 3.0)
+    mp._v2_path_metrics()
+    assert float(mp.get_block_distance()[0]) == pytest.approx(2.0)
+
+
+def _corridor_prm(y0: int, y1: int) -> Prm:
+    heights = np.full((200, 200), WALL, dtype=np.int16)
+    heights[:, y0:y1] = FREE
+    prm = make_prm(heights)
+    prm.height_map = torch.from_numpy(heights.copy())
+    return prm
+
+
+def test_phase3_episode_blocker_requires_a_wide_world_detour():
+    from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import (
+        select_episode_blocker_vertex,
+    )
+
+    xs = np.linspace(20, 180, 15)
+    path_h = np.stack([xs, np.full_like(xs, 20.0), np.zeros_like(xs)], axis=1)
+    path_w = path_h * np.array([H_SCALE, H_SCALE, 0.0])
+
+    narrow = SimpleNamespace(prm=_corridor_prm(15, 25))  # 1.0 m corridor
+    assert select_episode_blocker_vertex(narrow, path_h, path_w) is None
+
+    wide = SimpleNamespace(prm=_corridor_prm(5, 35))  # 3.0 m corridor
+    assert select_episode_blocker_vertex(wide, path_h, path_w) is not None
+
+
+def test_phase3_place_episode_blocker_excludes_stairs_pits_and_doors():
+    from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import (
+        RobotNavigationGoalCommand,
+    )
+
+    class AssetProbe:
+        def write_root_pose_to_sim(self, poses, env_ids):
+            self.poses = poses.clone()
+
+        def write_root_velocity_to_sim(self, velocities, env_ids):
+            self.velocities = velocities.clone()
+
+    class SceneProbe:
+        def __init__(self, terrain, asset):
+            self.terrain = terrain
+            self.asset = asset
+
+        def __getitem__(self, name):
+            assert name == "episode_blocker"
+            return self.asset
+
+    xs = np.linspace(20, 180, 15)
+    path_h = np.stack([xs, np.full_like(xs, 20.0), np.zeros_like(xs)], axis=1)
+    path_w = path_h * np.array([H_SCALE, H_SCALE, 0.0])
+    gp = SimpleNamespace(prm=_corridor_prm(5, 35), path=path_h.tolist())
+    asset = AssetProbe()
+    marked = {}
+    cmd = RobotNavigationGoalCommand.__new__(RobotNavigationGoalCommand)
+    cmd._env = SimpleNamespace(device="cpu")
+    cmd.env = cmd._env
+    cmd._debug_vis_handle = None
+    cmd._episode_blocker_enabled = True
+    cmd.paths_manager = SimpleNamespace(
+        paths=[gp],
+        paths_w=torch.tensor(path_w[None], dtype=torch.float32),
+        mark_episode_blocker=lambda env_ids, vertices, blocker_xy, cfg: marked.update(
+            vertices=vertices, blocker_xy=blocker_xy
+        ),
+    )
+    cmd.cfg = SimpleNamespace(path_cfg=v2_cfg())
+
+    def run_tile(**terrain_overrides):
+        terrain_data = {
+            "_height_field_door_points": torch.full((1, 2, 4), -1.0),
+            "_height_field_stair_mask": torch.zeros((1, 200, 200), dtype=torch.bool),
+            "_height_field_visual": torch.zeros((1, 200, 200), dtype=torch.int16),
+            "_height_field_blocker_eligible": torch.tensor([[True]]),
+        }
+        terrain_data.update(terrain_overrides)
+        terrain = SimpleNamespace(**terrain_data)
+        cmd.env = SimpleNamespace(scene=SceneProbe(terrain, asset))
+        marked.clear()
+        cmd._place_episode_blocker(torch.tensor([0]), torch.tensor([0]))
+        return marked.get("vertices", [None])[0]
+
+    assert run_tile() is not None
+    assert run_tile(_height_field_stair_mask=torch.ones((1, 200, 200), dtype=torch.bool)) is None
+    assert run_tile(_height_field_blocker_eligible=torch.tensor([[False]])) is None
+    door = torch.full((1, 2, 4), -1.0)
+    door[0, 0, 0] = 50.0
+    assert run_tile(_height_field_door_points=door) is None
+
+
+def test_r2_heading_is_bitwise_legacy_off_and_freezes_in_relax(monkeypatch):
+    from isaaclab_nav_task.navigation.mdp import rewards
+
+    class HeadingGoal:
+        def __init__(self):
+            self.relaxed = torch.zeros(1, dtype=torch.bool)
+            self.direction = torch.tensor([1.0, 0.0])
+
+        def get_path_local(self, lookahead_m):
+            del lookahead_m
+            return torch.tensor([[[*self.direction.tolist(), 0.0, 0.0]]])
+
+        def _get_unscaled_command(self):
+            return torch.tensor([[5.0, 0.0, 0.0, 1.8]])
+
+        def get_relax_at_nearest(self):
+            return self.relaxed
+
+    def make_env(goal):
+        env = SimpleNamespace(
+            command_manager=SimpleNamespace(get_term=lambda name: goal),
+            step_dt=0.2,
+            episode_length_buf=torch.tensor([3]),
+        )
+        env._prev_path_heading_err = torch.tensor([0.5])
+        return env
+
+    monkeypatch.delenv("GO2W_DETOUR_REWARD", raising=False)
+    goal_a = HeadingGoal()
+    goal_b = HeadingGoal()
+    legacy_env = make_env(goal_a)
+    disabled_env = make_env(goal_b)
+    legacy = rewards._heading_progress_to_path_legacy(legacy_env, "robot_goal", 1.5, 1.0, 0.2)
+    disabled = rewards.heading_progress_to_path(disabled_env, "robot_goal", 1.5, 1.0, 0.2)
+    torch.testing.assert_close(disabled, legacy, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(
+        disabled_env._prev_path_heading_err,
+        legacy_env._prev_path_heading_err,
+        rtol=0.0,
+        atol=0.0,
+    )
+
+    monkeypatch.setenv("GO2W_DETOUR_REWARD", "1")
+    goal_a = HeadingGoal()
+    goal_b = HeadingGoal()
+    legacy_env = make_env(goal_a)
+    enabled_env = make_env(goal_b)
+    legacy = rewards._heading_progress_to_path_legacy(legacy_env, "robot_goal", 1.5, 1.0, 0.2)
+    enabled = rewards.heading_progress_to_path(enabled_env, "robot_goal", 1.5, 1.0, 0.2)
+    torch.testing.assert_close(enabled, legacy, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(
+        enabled_env._prev_path_heading_err,
+        legacy_env._prev_path_heading_err,
+        rtol=0.0,
+        atol=0.0,
+    )
+
+    goal_b.relaxed[0] = True
+    goal_b.direction = torch.tensor([math.cos(1.0), math.sin(1.0)])
+    frozen = rewards.heading_progress_to_path(enabled_env, "robot_goal", 1.5, 1.0, 0.2)
+    assert float(frozen[0]) == pytest.approx(0.0)
+    assert float(enabled_env._prev_path_heading_err[0]) == pytest.approx(1.0)
+
+    goal_b.relaxed[0] = False
+    goal_b.direction = torch.tensor([1.0, 0.0])
+    switched = rewards.heading_progress_to_path(enabled_env, "robot_goal", 1.5, 1.0, 0.2)
+    assert float(switched[0]) == pytest.approx(0.0), "relax→strict must not back-pay or charge"
+    assert float(enabled_env._prev_path_heading_err[0]) == pytest.approx(0.0)
+
+
+def test_r3_progress_lateral_and_blocked_standstill_are_gated(monkeypatch):
+    from isaaclab_nav_task.navigation.mdp import rewards
+
+    class RelaxGoal:
+        def __init__(self):
+            self.relaxed = torch.zeros(1, dtype=torch.bool)
+            self.command_body = torch.tensor([[2.0, 0.0, 0.0, 1.1]])
+            self.standstill_active = torch.tensor([1.0])
+
+        def _get_unscaled_command(self):
+            return self.command_body
+
+        def get_relax_at_nearest(self):
+            return self.relaxed
+
+    goal = RelaxGoal()
+    robot = SimpleNamespace(data=SimpleNamespace(root_lin_vel_b=torch.tensor([[0.0, 0.8, 0.0]])))
+    env = SimpleNamespace(
+        num_envs=1,
+        device="cpu",
+        scene={"robot": robot},
+        command_manager=SimpleNamespace(get_term=lambda name: goal),
+        step_dt=0.2,
+        episode_length_buf=torch.tensor([3]),
+    )
+
+    monkeypatch.delenv("GO2W_DETOUR_REWARD", raising=False)
+    rewards.progress_to_goal(env)
+    goal.command_body = torch.tensor([[1.0, 0.0, 0.0, 0.7]])
+    assert float(rewards.progress_to_goal(env)[0]) == pytest.approx(5.0)
+    assert float(rewards.lateral_movement(env, ignore_when_relaxed=True)[0]) == pytest.approx(0.8)
+    assert float(rewards.blocked_standstill_penalty(env)[0]) == pytest.approx(0.0)
+
+    monkeypatch.setenv("GO2W_DETOUR_REWARD", "1")
+    goal.relaxed[0] = True
+    goal.command_body = torch.tensor([[0.5, 0.0, 0.0, 0.4]])
+    assert float(rewards.progress_to_goal(env, ignore_when_relaxed=True)[0]) == pytest.approx(0.0)
+    assert float(rewards.lateral_movement(env, ignore_when_relaxed=True)[0]) == pytest.approx(0.0)
+    assert float(rewards.blocked_standstill_penalty(env)[0]) == pytest.approx(1.0)
 
 
 def test_v15_focus_goals_are_drawn_from_the_focus_region_and_spawns_from_outside():
@@ -2432,13 +3140,14 @@ def test_v18_a_star_failure_path_pays_no_progress():
     )
 
 
-def test_v18_grid_astar_fallback_when_prm_disconnects():
+def test_v18_grid_astar_fallback_when_prm_disconnects(monkeypatch):
     """v1.8-rev12 - a narrow gap the sparse PRM missed must get a real path, not a straight line.
 
     With 1.5 m node spacing no roadmap node lands in the 0.8 m doorway, so PRM A* cannot cross the
     wall even though the free grid can. The grid A* fallback must find the doorway route instead of
     handing the policy a straight segment through the wall.
     """
+    monkeypatch.setenv("GO2W_ASTAR_MODE", "grid_fallback")
     prm = make_prm(make_height_map())
     index = build_grid_roadmap(prm, spacing=15)
     prm.cfg.start_idx = index[(15, 15)]
@@ -2454,6 +3163,15 @@ def test_v18_grid_astar_fallback_when_prm_disconnects():
     # the route detours to the door instead of following the straight start->goal chord
     straight_x = 15 + (pts[:, 1] - 15) * (60 - 15) / (180 - 15)
     assert np.max(np.abs(pts[:, 0] - straight_x)) > 2.0
+
+
+def test_astar_mode_defaults_to_prm_only(monkeypatch):
+    from isaaclab_nav_task.navigation.mdp.navigation.path_generator import astar_mode
+
+    monkeypatch.delenv("GO2W_ASTAR_MODE", raising=False)
+    assert astar_mode() == "prm_only"
+    monkeypatch.setenv("GO2W_ASTAR_MODE", "grid_fallback")
+    assert astar_mode() == "grid_fallback"
 
 
 def test_prm_only_mode_disables_grid_astar_fallback(monkeypatch):
@@ -2475,8 +3193,9 @@ def test_prm_only_mode_disables_grid_astar_fallback(monkeypatch):
     assert path.a_star_grid_fallback is False
 
 
-def test_v18_straight_fallback_only_for_sealed_pockets():
+def test_v18_straight_fallback_only_for_sealed_pockets(monkeypatch):
     """v1.8-rev12 - when the free grid is disconnected too, the straight fallback stays."""
+    monkeypatch.setenv("GO2W_ASTAR_MODE", "grid_fallback")
     height = make_height_map()
     height[:, height.shape[1] // 2] = WALL  # seal the doorway (the wall is the y=100 row)
     prm = make_prm(height)

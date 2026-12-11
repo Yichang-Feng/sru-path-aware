@@ -21,6 +21,7 @@ from typing import Optional, TYPE_CHECKING
 
 import numpy as np
 import torch
+from scipy.ndimage import distance_transform_edt
 from scipy.spatial import distance_matrix
 from skimage.draw import line
 
@@ -107,7 +108,16 @@ class MultiPRM:
             origin = self._tile_origin(env, tile_id)
             prm = self.prm_class(prm_cfg.copy(), env, tile_id, origin)
             self.prms.append(prm)
-        print(f"[MultiPRM] Built roadmaps for {self.num_terrains} terrain tiles.")
+        blocker_tiles = sum(
+            int(getattr(prm, "unmapped_blocker_mask", None) is not None)
+            and bool(prm.unmapped_blocker_mask.any())
+            for prm in self.prms
+        )
+        print(
+            f"[MultiPRM] Built roadmaps for {self.num_terrains} terrain tiles; "
+            f"unmapped blockers on {blocker_tiles}.",
+            flush=True,
+        )
 
     def rebuild(self, tile_ids: torch.Tensor, prm_cfg: PrmConfig):
         """Rebuild the roadmap for a subset of terrain tiles (e.g. with a different `PrmConfig`)."""
@@ -140,13 +150,17 @@ class Prm:
     ) -> None:
         self.cfg = cfg
         self.tile_id = tile_id
-        self.height_map = env.scene.terrain._height_field_visual[tile_id]
+        self.world_height_map = env.scene.terrain._height_field_visual[tile_id]
+        plan = getattr(env.scene.terrain, "_height_field_plan", None)
+        self.height_map = self.world_height_map if plan is None else plan[tile_id]
         # v1.5: the generator's own obstacle mask (walls/pillars/pits as *placed*, before any
         # safety padding). Without it the free mask cannot tell a 0.75 m pillar from a stair
         # tread - both sit inside the walkable height band - and the path can be drawn through a
         # low obstacle (measured: 3/200 v1p4 episodes, SR 0.33).
         obstacle = getattr(env.scene.terrain, "_height_field_obstacle_mask", None)
         self.obstacle_mask = None if obstacle is None else obstacle[tile_id]
+        unmapped = getattr(env.scene.terrain, "_height_field_unmapped_blocker_mask", None)
+        self.unmapped_blocker_mask = None if unmapped is None else unmapped[tile_id]
         # v1.6 narrow doors: two centerline nodes stored by the terrain generator. The PRM adds
         # them so a 1.0-1.1 m opening is reachable; pure random sampling cannot thread it at the
         # default node density (docs/archive/2026-12-07/v1p5_obstacle_plan.md section 0.5).
@@ -159,8 +173,14 @@ class Prm:
         # The roadmap build walks these maps cell-by-cell from Python; a host copy keeps every
         # lookup a plain numpy access instead of a GPU synchronisation (millions across all tiles).
         self._height_np = self.height_map.detach().cpu().numpy()
+        self._world_height_np = self.world_height_map.detach().cpu().numpy()
         self._padding_np = self.padding_mask.detach().cpu().numpy()
         self._free_np = self.free_mask.detach().cpu().numpy()
+        self._unmapped_np = (
+            np.zeros_like(self._height_np, dtype=bool)
+            if self.unmapped_blocker_mask is None
+            else self.unmapped_blocker_mask.detach().cpu().numpy()
+        )
 
         self.terrain_origin = terrain_origin
         terrain_gen_cfg = env.cfg.scene.terrain.terrain_generator
@@ -169,6 +189,7 @@ class Prm:
         self.size = terrain_gen_cfg.size
 
         self.compute_clearance_map()
+        self.compute_world_maps()
 
         self.build_prm()
         if self.cfg.visualise:
@@ -214,6 +235,25 @@ class Prm:
             free = free & (h <= THRESHOLDS.PLATFORM_MAX)
         self.free_mask = free
 
+    def compute_world_maps(self):
+        """Build free-space and clearance maps from physics/depth heights, including unseen blockers."""
+        h = self.world_height_map
+        free = h >= THRESHOLDS.GROUND_MIN
+        obstacle = getattr(self, "obstacle_mask", None)
+        unmapped = getattr(self, "unmapped_blocker_mask", None)
+        if obstacle is not None or unmapped is not None:
+            if obstacle is not None:
+                free = free & ~obstacle.to(free.device).bool()
+            if unmapped is not None:
+                free = free & ~unmapped.to(free.device).bool()
+        else:
+            free = free & (h <= THRESHOLDS.PLATFORM_MAX)
+        self.world_free_mask = free
+        self._world_free_np = free.detach().cpu().numpy()
+        self._world_clearance_np = (
+            distance_transform_edt(self._world_free_np) * self.h_scale
+        ).astype(np.float32)
+
     def compute_padding_mask(self):
         """Mark cells near a height "cliff" (large height jump between neighbors) as non-traversable.
 
@@ -249,8 +289,6 @@ class Prm:
         expressed in this quantity. Cell centres inside a free corridor therefore report roughly the
         corridor's **half**-width.
         """
-        from scipy.ndimage import distance_transform_edt
-
         free = self._free_np if hasattr(self, "_free_np") else self.free_mask.detach().cpu().numpy()
         self._clearance_np = (distance_transform_edt(free) * self.h_scale).astype(np.float32)
 
@@ -306,6 +344,50 @@ class Prm:
         if not np.all(np.abs(np.diff(heights)) <= self.cfg.max_height_diff):
             return False
         return float(self._clearance_np[cc, rr].min()) >= clearance_m
+
+    def world_segment_min_clearance(self, p1: np.ndarray, p2: np.ndarray) -> float:
+        """Minimum world clearance over a straight segment, including unseen blockers."""
+        cc, rr = self._segment_cells(p1, p2)
+        return float(self._world_clearance_np[cc, rr].min())
+
+    def world_segment_passable(
+        self, p1: np.ndarray, p2: np.ndarray, clearance_m: float
+    ) -> bool:
+        """Whether a segment is passable in H_world, after the planner produced the path."""
+        if not (self.in_bounds(p1) and self.in_bounds(p2)):
+            return False
+        cc, rr = self._segment_cells(p1, p2)
+        heights = self._world_height_np[cc, rr]
+        if not np.all(np.abs(np.diff(heights)) <= self.cfg.max_height_diff):
+            return False
+        return float(self._world_clearance_np[cc, rr].min()) >= clearance_m
+
+    def segment_has_unmapped_blocker(self, p1: np.ndarray, p2: np.ndarray) -> bool:
+        """Whether a segment crosses any H_world-only blocker cell."""
+        mask = getattr(self, "unmapped_blocker_mask", None)
+        if mask is None:
+            return False
+        cc, rr = self._segment_cells(p1, p2)
+        unmapped = getattr(self, "_unmapped_np", None)
+        if unmapped is None:
+            unmapped = mask.detach().cpu().numpy()
+            self._unmapped_np = unmapped
+        return bool(unmapped[cc, rr].any())
+
+    def segment_unmapped_blocker_center(self, p1: np.ndarray, p2: np.ndarray) -> Optional[np.ndarray]:
+        """Return the centroid of H_world-only blocker cells crossed by a segment."""
+        mask = getattr(self, "unmapped_blocker_mask", None)
+        if mask is None:
+            return None
+        cc, rr = self._segment_cells(p1, p2)
+        unmapped = getattr(self, "_unmapped_np", None)
+        if unmapped is None:
+            unmapped = mask.detach().cpu().numpy()
+            self._unmapped_np = unmapped
+        hit = unmapped[cc, rr]
+        if not hit.any():
+            return None
+        return np.array([float(cc[hit].mean()), float(rr[hit].mean())], dtype=np.float64)
 
     def grid_astar(self, start_xy: np.ndarray, goal_xy: np.ndarray, clearance_m: float) -> Optional[np.ndarray]:
         """Cell-level A* over the same free / padding / clearance constraints as the roadmap.
@@ -378,6 +460,54 @@ class Prm:
         if kept[-1] != cells[-1]:
             kept.append(cells[-1])
         return np.array([[x, y, int(h[x, y])] for x, y in kept], dtype=np.float64)
+
+    def world_detour_exists(
+        self,
+        start_xy: np.ndarray,
+        goal_xy: np.ndarray,
+        extra_obstacle_mask: np.ndarray,
+        clearance_m: float,
+    ) -> bool:
+        """Run cell A* on H_world with the candidate prop footprint added."""
+        h = self._world_height_np
+        rows, cols = h.shape
+        extra = extra_obstacle_mask.astype(bool, copy=False)
+        free = self._world_free_np & ~self._padding_np & ~extra
+        clear = (distance_transform_edt(free) * self.h_scale) >= clearance_m
+        s = (int(round(float(start_xy[0]))), int(round(float(start_xy[1]))))
+        g = (int(round(float(goal_xy[0]))), int(round(float(goal_xy[1]))))
+
+        def ok(cell: tuple[int, int]) -> bool:
+            x, y = cell
+            if x < 0 or y < 0 or x >= rows or y >= cols or not free[x, y]:
+                return False
+            return bool(clear[x, y]) or cell == s or cell == g
+
+        if not ok(s) or not ok(g):
+            return False
+        max_dh = float(self.cfg.max_height_diff)
+        neighbors = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+        g_score = {s: 0.0}
+        heap = [(math.hypot(g[0] - s[0], g[1] - s[1]), 0.0, s)]
+        while heap:
+            _, gc, cur = heapq.heappop(heap)
+            if cur == g:
+                return True
+            if gc > g_score.get(cur, math.inf):
+                continue
+            for dx, dy in neighbors:
+                nb = (cur[0] + dx, cur[1] + dy)
+                if not ok(nb) or abs(float(h[cur[0], cur[1]]) - float(h[nb[0], nb[1]])) > max_dh:
+                    continue
+                if dx != 0 and dy != 0:
+                    if not ok((cur[0] + dx, cur[1])) or not ok((cur[0], cur[1] + dy)):
+                        continue
+                step = math.sqrt(2.0) if dx != 0 and dy != 0 else 1.0
+                ng = gc + step
+                if ng < g_score.get(nb, math.inf):
+                    g_score[nb] = ng
+                    heapq.heappush(heap, (ng + math.hypot(nb[0] - g[0], nb[1] - g[1]), ng, nb))
+        return False
 
     def sample_free_point(self) -> tuple[int, int, int]:
         """Randomly sample a non-padded point from the height map, returning (x, y, height)."""

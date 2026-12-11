@@ -158,6 +158,9 @@ maze 14 / non_maze 10 / stairs 12 / pits 7 / doors 5 块（具体分配由生成
 | `_height_field_focus_mask` | 需要特定行为才能到达的目标区（楼梯平台），供定点采样 |
 | `_height_field_door_points` | 门中心线两个节点 `(x, y)`；PRM 强制配对以穿过 1.1 m 门 |
 | `_height_field_stair_mask` | 可走楼梯**踏面**（两侧墙已剔除；无楼梯的瓦片全 False）；供 `base_contact` 的地形感知豁免读取（§10.1） |
+| `_height_field_plan` | 干净规划高度图；已知墙/楼梯/坑都在，unmapped blockers 不在 |
+| `_height_field_unmapped_blocker_mask` | 只在 H_world/物理/深度中存在、规划不可见的 blocker 格 |
+| `_height_field_blocker_eligible` | 每个子地形一个布尔标量；专用 stairs/doors/pits=False |
 
 楼梯**踏面**自 v1.5 起记为 valid（它们本来就可走）；此前记 invalid 会让平台目标不可达。
 
@@ -167,6 +170,20 @@ maze 14 / non_maze 10 / stairs 12 / pits 7 / doors 5 块（具体分配由生成
 ② 整瓦片生成后做可走连通性检查（4 邻接、高差 ≤ 0.25 m），仍不在主自由分量的平台，沿最近方向
 切一条 1.2 m 宽的地面走廊接过去。两步都在 `height_field_obstacle_mask` 快照**之前**完成，规划器
 才能把走廊当作可走。此前这也是 stairs 瓦片 A* 失败与直线兜底集中的原因之一。
+
+**H_plan / H_world（Phase 2/3，默认 off）**：
+
+- `GO2W_BLOCKER_MODE=static_terrain`：maze/non_maze 地形生成时把 1–3 个 0.4–0.8 m 方块写入
+  H_world，H_plan 保持干净；只有 `blocker_eligible=True` 的瓦片可投放，stairs/doors/pits 专用
+  瓦片为 False。maze 内嵌楼梯允许在其它平地投放，但候选 footprint 不得覆盖 stair mask。
+- `GO2W_BLOCKER_MODE=episode_prop`：场景中为每个 env 创建一个 kinematic 0.6×0.6×0.8 m 方块。
+  每次 path rebuild 后只在 eligible、无 stair/door/pit 的瓦片上选择路径中段点（距两端
+  ≥2.5 m、路径长 ≥6 m）。候选必须满足：footprint 全部在 H_world free、单侧连续净空 ≥1.2 m，
+  并在加入 prop footprint 后通过 H_world cell A*（0.31 m body clearance）的前后点连通校验。
+  通过后 teleport 方块并同步标记相邻两段及 world blocker 坐标。
+- 两种模式都要求 `GO2W_DETOUR_REWARD=1` 才能形成完整的 no-pay/no-punish/rejoin 训练语义；
+  `GO2W_BLOCKER_MODE` 未设置时默认 `off`；若设为 static/prop 但 detour reward 未开启，
+  环境构造直接报错，避免沿穿障路径 legacy 实时付款。
 
 ### 3.2 传感器
 
@@ -234,38 +251,45 @@ Phase/Paper 等旧任务仍是 `"legacy"`，两者不要混。
 
 ### 4.2 生成
 
-1. **free_mask**：高度 `>= GROUND_MIN = 0`（排除坑），并减去生成器的障碍掩码
+1. **plan free_mask**：H_plan 高度 `>= GROUND_MIN = 0`（排除坑），并减去生成器的障碍掩码
    `~_height_field_obstacle_mask`。**有掩码时不设绝对高度上限**：旧上限 `PLATFORM_MAX =
    205`（1.025 m）按 5 级 × 0.2 m 台阶写成，会截断长楼梯 1.5–2.0 m 的平台与上层踏面；
    无掩码的旧环境仍用 `[0, PLATFORM_MAX]` 兜底。掩码在任何 padding 之前快照。
 2. **PRM**：每瓦片 `N = 3000` 个自由样本，`k = 11` 近邻，`padding = 4` 格（0.4 m），
    边的高度差上限 50 单位 = **0.25 m**；门瓦片额外加入门中心线节点并强制配对。
 3. **A***（optimal 类）或 **GBFS**（其它类）。PRM 是**稀疏随机图**：窄走廊（1.35 m 楼梯井、
-   maze 缝）里可能断连。`GO2W_ASTAR_MODE=grid_fallback`（默认）在 PRM A* 失败后先跑一次
-   **网格 A* 兜底**（见第 8 条），再决定是否直线兜底；`GO2W_ASTAR_MODE=prm_only` 禁止网格
-   兜底，只允许 PRM 可搜索的 episode 启动，用于隔离路径分布实验。
+   maze 缝）里可能断连。`GO2W_ASTAR_MODE=prm_only`（默认）禁止网格兜底，只允许 PRM 可搜索的
+   episode 启动，用于隔离路径分布实验；`GO2W_ASTAR_MODE=grid_fallback`（显式开启）在 PRM A*
+   失败后先跑一次**网格 A* 兜底**（见第 8 条），再决定是否直线兜底。
 4. **视线平滑**：反复用直线替换子段，只要直线仍然 `segment_passable`。
 5. **v2 噪声**：在**稀疏点**上加与间隙自适应的高斯噪声（`noise_max_m = 0.35`，
    `noise_clearance_frac = 0.5`，5 次重采样拒绝），**端点锁定**。
-6. **阻塞事件**：`block_prob` 0.15 → 0.30 线性爬升（2000 轮），在路径中段注入一段不可行局部段。
+6. **阻塞事件（legacy）**：仅 `GO2W_BLOCKER_MODE=off` 且 `GO2W_INJECT_BLOCKING_EVENT!=0`
+   时启用；`block_prob` 0.15 → 0.30 线性爬升。static/prop 模式关闭旧注入，避免混合两种机制。
 7. **稠密化**：沿平滑后折线重采样成 64 个点，供进度记账与局部路径使用。
-8. **A* 失败的处理（v1.8-rev12/rev19）**：默认模式下，PRM A* 失败后先在 0.1 m 自由格上跑 8 邻接 A*
+8. **A* 失败的处理（v1.8-rev12/rev19）**：`grid_fallback` 模式下，PRM A* 失败后先在 0.1 m 自由格上跑 8 邻接 A*
    （要求 `free_mask & ~padding_mask`、到障碍的 clearance ≥ `seg_padding_m = 0.31 m`、相邻格高度差
    ≤ `max_height_diff`），把格子连通但 PRM 断连的回合救回来，`a_star_failed` 置 False，
    `a_star_grid_fallback` 置 True。只有网格也断连（spawn 真的在封闭口袋）才退回直线；
    `_v2_path_metrics` 在 `a_star_failed` 为真时把 progress 支付置 0，避免奖励“沿穿墙/掉平台的直线前进”。
-   `prm_only` 模式跳过整个网格兜底；失败 episode 在 reset 阶段成对重抽 spawn/goal，重抽耗尽直接
+   `prm_only`（默认）跳过整个网格兜底；失败 episode 在 reset 阶段成对重抽 spawn/goal，重抽耗尽直接
    报错，不把无效路径放进 rollout。`Metrics/robot_goal/a_star_grid_fallback_frac` 记录最终路径
    来自网格兜底的比例，PRM-only 下必须为 0。
+9. **episode prop（Phase 3）**：路径在 H_plan 上重建后，从稀疏点中选距两端 ≥2.5 m 的中段点，
+   把物理立方体 teleport 到该点；规划路径不修改，只把相邻两段写入 `world_blocker_mask`，
+   因此后续 `seg_passable/relax/gate` 立即反映该障碍。
 
 ### 4.3 可通行性判定
 
-`segment_passable` 对每一小段：
+路径生成/噪声/A* 使用 H_plan 的 `segment_passable`；最终 `compute_segment_masks` 使用 H_world 的
+`world_segment_passable`。因此路径可能是在干净地图上规划、随后穿过物理障碍。
+
+`world_segment_passable` 对每一小段：
 
 - 逐格（Bresenham）检查高度差 ≤ `max_height_diff = 0.25 m`；
 - 最小间隙 ≥ `seg_padding_m = 0.31 m`（实测机身半宽 + 0.05，不是 PRM 的 0.4 m）。
 
-判定结果按**段**给出三个掩码：`seg_passable`、`relax_mask`（被噪声/阻塞夹住的段）、
+判定结果按**段**给出：`seg_passable`、`world_blocker_mask`、`relax_mask`、
 `inv`（真的不可行）。
 
 ### 4.4 支付门（“该走多少路”）
@@ -300,6 +324,11 @@ progress = payable and advance > EPS (0.04) ? advance : 0
 unpaid_disp = progress > 0 ? 0 : payable ? unpaid_disp
                       : unpaid_disp + min(step_displacement, PAY_CAP)
 ```
+
+`GO2W_DETOUR_REWARD=1`（默认 `0`）时，R1 给 `payable` 再加
+`nearest_passable = seg_passable[idx_glob]`：最近段 invalid 时不再实时付款；`unpaid_disp` 无论
+S1b 是否开启都会累计，`jump_over_invalid` 按累计真实位移 + 0.1 m 结算。开关关闭时直接调用
+原 `_v2_path_metrics_legacy`，返回值与 `s_track/s_reward/_unpaid_disp` 均逐位不变。
 
 **按真实位移封顶（v1.8-rev14 → rev18，S1b）**：`step_displacement` 是机器人本体在两次
 `update()` 之间的 3D 位移（含垂直分量，楼梯的竖向米数不被误伤）。路径弧长不是行走距离：在
@@ -352,10 +381,10 @@ rev18 把封顶改成两条：
   6.3 %、pits 10.5 % 的回合端点落在两个分量里——这种局只能拿直线兜底且不付 progress，训练
   什么也学不到。历史模式对 `a_star_failed` 的 env **只重抽 goal**、保留 spawn 与机器人位姿
   （最多 `A_STAR_RESAMPLE_TRIES = 3` 次尝试）；门瓦片按已保留的 spawn 把 goal 镜像到墙的另一侧。
-  v1.8-rev12 起，历史模式在重抽前还会先走网格 A* 兜底（§4.2 第 8 条）。
-  `GO2W_ASTAR_MODE=prm_only`（v1.8-rev19）则每次重抽同时重抽 spawn+goal，默认最多
-  `GO2W_ASTAR_PRM_ONLY_RESAMPLE_TRIES = 32` 次；仍有失败时直接报 reset 错误，保证无效 path
-  不进入训练。最终失败率仍记在 `Metrics/robot_goal/a_star_unplannable_frac`。
+  v1.8-rev12 起，`grid_fallback` 模式在重抽前还会先走网格 A* 兜底（§4.2 第 8 条）。
+  `GO2W_ASTAR_MODE=prm_only`（v1.8-rev19 引入，2026-12-11 起默认）则每次重抽同时重抽 spawn+goal，
+  默认最多 `GO2W_ASTAR_PRM_ONLY_RESAMPLE_TRIES = 32` 次；仍有失败时直接报 reset 错误，保证无效
+  path 不进入训练。最终失败率仍记在 `Metrics/robot_goal/a_star_unplannable_frac`。
 
 ---
 
@@ -639,8 +668,43 @@ Go2W v1.6 使用同一张表。下表中标注 `/米`、`/弧度` 的项在函�
 | `time_out_penalty` | **−250** | 权重 × dt = **−50 / 次** | 90 s 超时 | 权重 −50 实际只付 −10（dt 陷阱） |
 | `episode_termination` | **−250** | 权重 × dt = **−50 / 次** | 撞墙 / 侧翻 | 只付 −10，比超时便宜 5 倍 |
 
+R1–R3 的统一开关是 `GO2W_DETOUR_REWARD`，默认关闭。关闭时 R1/R2 直接分派到 legacy 实现，
+R3 的 `blocked_standstill_penalty` 权重为 0，`progress`/`lateral_movement` 走旧输出；开启后：
+
+| term | 启用后语义 |
+|---|---|
+| `progress_along_path` | 最近段 invalid 不实时付款；绕行 jump 后按真实位移结算 |
+| `heading_progress_to_path` | `relax_at_nearest=True` 时 `delta=0`，参照量跟随当前 `q` |
+| `blocked_standstill_penalty` | 权重 −1.5，仅 `standstill_active × relax` |
+| `lateral_movement` | 权重仍 −0.02，但 relax 区乘 `(1-relax)`，横移免罚 |
+| `progress`（直连） | 权重仍 0.15，但 relax 区乘 `(1-relax)` |
+
 `standstill_penalty` 的判据是**命令项上的 2 s 窗口**：净位移 < 0.25 m 且净偏航 < 0.3 rad
 （即 0.125 m/s / 0.15 rad/s），且不在目标圈内。奖励项只读 `standstill_active`。
+
+Phase 0 绕障诊断（2026-12-11）只增加观测量，不参与奖励：
+`Metrics/robot_goal/{paid_m_valid,paid_m_invalid,invalid_payment_share,blocked_step_frac,
+blocked_standstill_frac,detour_distance,rejoin,path_through_blocker_frac}` 分别记录最近段
+valid/invalid 的已付米数、
+invalid 付款占比、投影落在 relax 段的步数占比、其中的 standstill 占比、blocked 期间最大
+`d_path`，以及本回合是否从 relax 最近段回到非 relax 段。`blocked` 使用
+`relax_at_nearest`，与 Phase 1 的 heading/standstill 门控一致；付款分解仍使用
+`seg_passable`。当前旧注入机制下 `path_through_blocker_frac = mean(push_per_seg > 0)`；
+Phase 2 接入 world blocker mask 后改为真实路径穿障段占比。评测 JSON/Markdown 使用同一口径。
+评测汇总另报 `relax-blocked episode frac` 与 `path-blocker episode frac`：前者是策略实际
+投影进入 relax 邻域的比例，后者才表示路径确实包含 blocker（旧注入或物理 prop）。
+训练侧 `Metrics/robot_goal/blocked_episode` 也随之改为 `world_blocker_mask.any()`，不再只表示
+`push_per_seg > 0`；依赖旧“仅注入事件”语义的 dashboard/脚本需同步。
+历史 69% 付款口径还要求 `dist_block_min < 2 m`；命令项记录到注入 waypoint 的逐局最小 XY
+距离，汇总的付款占比、blocked step/standstill、detour 与 rejoin 都在
+`injected-blocker-near` 子集上计算，避免远离障碍的步稀释基线。
+该距离现在来自 blocker 的真实世界坐标：旧注入取被推入墙的 waypoint（`i`，不是 blocked
+segment 的起点 `i-1`），静态 blocker 取穿越段内 blocker cell 的质心，episode prop 取
+teleport 后的实际 body centre。
+最近段 passability 另分 valid/invalid 步数累计，汇总 `paid_m_valid_per_step` /
+`paid_m_invalid_per_step`，直接对应 2026-12-09 的 0.070 / 0.140 m per step 诊断。
+强制 blocked 诊断时可设置 `GO2W_BLOCKER_PROB_START=1`、`GO2W_BLOCKER_PROB_END=1`、
+`GO2W_BLOCKER_CURRICULUM_ITERS=1`；变量未设置时 training 配置逐值不变。
 
 ### 9.2 三条势函数不变量（新加势函数时必须满足）
 
@@ -658,6 +722,10 @@ delta = clamp(ref − q, ±0.2)               ref 是被积分的参照量
 ref   = clamp(ref − delta, 0, π)           只在“实付”时移动
 pay   = delta / dt                         （再乘 dt 抵消）
 ```
+
+启用 R2 后保存 `prev_relax`。`relax_at_nearest=True` 时令 `delta=0` 且 `ref=q`：blocked
+期间朝障碍物方向偏转既不付款也不受罚；在 `relax → strict` 的首步也强制 `delta=0, ref=q`，
+再下一步才从当前朝向继续，不补付或追罚。
 
 - `fade` 让“离目标越近，朝向越不重要”，否则它会在终点附近和目标吸引力打架；
 - `fade` 必须乘在**状态**上，不能乘在支付上（否则总额不再是 `q₀ − qT`）；
@@ -841,7 +909,7 @@ Go2W v1.6 : runner 与 B2W 完全相同（seed 60, 6000 it）| env 与 B2W 统�
 | `GO2W_NOISE_STD_FLOOR` | 把动作噪声墙压到给定 σ 并关闭尾段 | — |
 | `GO2W_GOAL_NOISE_RADIUS/_RAMP/_MIN` | 目标圈内动作噪声缩放；默认 `0`（关闭，r3 配方）；续训可设 `0.8/1.5/0.05` | 否（`act_inference` 不受影响） |
 | `GO2W_STAIR_VERTICAL_EXEMPT` | 楼梯 base/hip/thigh **垂直接触**豁免；默认 `0`（base-only，= r3 规则）；`1` 开启 rev11 规则 | 否 |
-| `GO2W_ASTAR_MODE` | PRM A* 失败后的模式：`grid_fallback`（默认）/ `prm_only`（禁止网格兜底，成对重抽 spawn+goal） | 否 |
+| `GO2W_ASTAR_MODE` | PRM A* 失败后的模式：`prm_only`（默认；禁止网格兜底，成对重抽 spawn+goal）/ `grid_fallback`（显式开启网格兜底） | 否 |
 | `GO2W_S1B_DISPLACEMENT_CAP` | S1b 位移封顶；默认 `1`；`0` 关闭（复现 S1b 之前的付款） | 否 |
 
 ### 11.1 训练与评测命令
@@ -902,6 +970,23 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
   n ≥ 150 的专项评测 + Wilson 区间。
 - **未做**：观测补 `s_track/L`、`s_reward/L`、`gate`（与“不加观测维”的决定冲突）；
   重写 `step()` 让度量与奖励对齐当步；`time_step_cost` 接线。
+- **自主绕障 Phase 0 基线（2026-12-11）**：`model_3998`、maze 专项 400 局、强制旧
+  `block_prob=1`，其中 176 局为 injected-blocker 且 `dist_block_min < 2 m`。该子集 SR 0.778、
+  timeout 0.165、invalid payment share 0.313、valid/invalid 每步付款 0.187/0.052 m、
+  detour p50/p90 0.43/0.72 m，横向 >1.2 m 为 **0 局**，rejoin 0.756。强制事件下也只有
+  44.8% 的路径真正注入 blocker，旧机制无法提供稳定的“路径必穿障”分布。
+- **自主绕障 Phase 1 A/B（`_store_path` 修复后）**：同一 checkpoint、maze seed 7、400 局、
+  强制旧 blocker。A 组 inject&near 194 局、B 组 160 局。invalid payment share 0.316→0，
+  valid 每步付款 0.175→0.173 m，invalid 每步 0.058→0；SR 0.784→0.750、
+  timeout 0.155→0.163，rejoin 0.784→0.738，detour p50 0.43→0.41 m。两组横向 >1.2 m
+  均为 0；该 A/B 只验证付款语义修复不崩、valid 段不退化。
+- **自主绕障 Phase 2/3 环境（2026-12-11）**：静态双高度场模式在 48/48 个 maze tile 生成了
+  blocker；`_store_path` 修复后 200 局中 path-blocker episode frac 2.5%，路径穿障率仍低，
+  因此主环境改用路径中点 prop。修正净空/A* 后的 non_maze 20 局中 17 局投放且路径全部穿过，
+  旧 `model_3998` SR 0.15。该结果验证环境正确，不代表策略已会绕行。
+- **P0 安全修正后的 prop smoke（2026-12-11）**：加入 tile eligibility、1.2 m 单侧净空、
+  footprint 冲突和 H_world A* 后，non_maze 20 局中 17 局成功投放，17 局路径均穿过 blocker；
+  旧 `model_3998` SR 0.15、横向 >1.2 m 仍为 0。无解封路样本被跳过，未进入 rollout。
 - **文档纪律**：`docs/reports/` 自 2026-12-07 起不提交；报告只留本地。
 
 ---
@@ -940,3 +1025,9 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **v1.8-rev18** | — | **S1b 精细化**：① 位移封顶改为比率触发——仅 `advance > 2×位移` 时封顶，上限 `1.5×位移 + 0.02 m`（旧 `位移 + 0.05` 在爬行速度是 10 倍位移、在 1 m/s 只有 0.25 倍，低速挡不住滑行、高速给切角上税）；② `jump_over_invalid` 补付改为按“gate 关闭以来累计本体位移 + 0.1 m”封顶（`_unpaid_disp`，付款清零、单步累加封在 `PAY_CAP`），停在障碍旁让投影翻面最多付 0.1 m。单测覆盖比率触发两侧与 jump 结算。见 §4.5 |
 | **v1.8-rev19** | `d73825f` | **PRM-only A* 实验模式**：`GO2W_ASTAR_MODE=prm_only` 禁止网格 A* 兜底；reset 对 PRM 搜索失败的 episode 成对重抽 spawn+goal（默认最多 32 次），耗尽后报错而不是把无效路径放进 rollout。默认 `grid_fallback` 保持原行为；新增 `Metrics/robot_goal/a_star_grid_fallback_frac`。见 §4.2、§4.7 |
 | **v1.8-rev20** | — | **回退两处从零训练有害的默认项，恢复 r3 配方**：① `GO2W_GOAL_NOISE_RADIUS` 默认 `0.8`→`0`（目标圈噪声抑制改为 opt-in，续训时显式开启）；r3 训练未开启，从零开启后在 2026-12-11 的确定性 eval 出现 17 局到点超时、in-goal 体速 p50 0.21–0.22（r3：0 局 / 0.17），训练侧 `in_goal_at_timeout` 看不出来。② 楼梯**垂直接触豁免**默认关闭，回到 r3 的 base-only（`GO2W_STAIR_VERTICAL_EXEMPT=1` 可开启）；从零带它训练后 stairs 失败中早停占比 77%（r3 65%）、freeze 0.07（r3 0.16）。楼梯地形/网格 A* 修复保留。单测已改为默认断言语义。见 §7、§10.1 |
+| **Phase 0 detour metrics** | 未提交 | 新增 valid/invalid 付款分解、invalid payment share、blocked step/standstill 占比、blocked 最大 `d_path` 与 rejoin 的纯观测指标；训练 `Metrics/` 与 eval JSON/Markdown 同口径，不改变奖励、终止、路径生成或 RNG。见 §9.1 |
+| **Phase 1 detour rewards** | 未提交 | `GO2W_DETOUR_REWARD` 默认关闭；启用 R1（invalid 最近段停止实时付款 + jump 按真实位移结算）、R2（relax heading 冻结）、R3（blocked standstill −1.5、relax 区免除 lateral/direct progress）。关闭时 R1/R2 分派到 legacy、R3 权重为 0；单测锁定逐位一致。见 §4.5、§9。 |
+| **Phase 2/3 blocker environments** | 未提交 | 新增 H_plan/H_world、patches/mask、PRM world clearance/passability；static terrain 与 episode kinematic prop 两种模式，默认 off。stairs/doors/pits 0 静态投放，prop 距端点 ≥2.5 m；旧 inject 在非 off 模式关闭。见 §3.1、§4.2/4.3。 |
+| **Detour safety fixes** | 未提交 | blocker 模式强制 `GO2W_DETOUR_REWARD=1`；episode prop 增加 blocker eligibility、单侧 1.2 m 净空、footprint 检查和 H_world A*；R2 增加 relax→strict 切换冻结；blocker 距离改用真实世界坐标（注入 waypoint/静态质心/prop centre）；episode prop 同步 per-env segment mask。见 §3.1、§4、§9。 |
+| **Store-path anchor regression fix** | 未提交 | `_store_path` 用 `path.prm` 转换 blocker anchor，修复旧 inject/static 首次 rebuild 的 `NameError`；新增非空 `blocker_anchor_h` 回归测试。修复后重跑 Phase 1 A/B 与 static smoke。见 §4.5、§13。 |
+| **v1.8-rev21** | — | **A* 默认模式改为 `prm_only`**：不设 `GO2W_ASTAR_MODE` 时禁止网格 A* 兜底，失败 episode 在 reset 成对重抽 spawn+goal（默认 `GO2W_ASTAR_PRM_ONLY_RESAMPLE_TRIES = 32`），耗尽报错，不把直线兜底放进 rollout；`GO2W_ASTAR_MODE=grid_fallback` 显式恢复旧行为。评测若不想被单局不可规划 abort，需显式设 `grid_fallback`。`astar_mode()` 默认值单测改为显式设置两种模式，既有的 grid-fallback 测试显式设回 `grid_fallback`。见 §4.2、§4.7、§11。 |

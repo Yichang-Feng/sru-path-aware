@@ -24,6 +24,7 @@ import os
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Tuple, Optional
 
+import numpy as np
 import torch
 
 import isaaclab.utils.math as math_utils
@@ -46,6 +47,7 @@ from .path_generator import (
     astar_mode,
     set_path_curriculum_iteration,
 )
+from .detour_reward import episode_blocker_prop_enabled
 from .prm import MultiPRM
 
 if TYPE_CHECKING:
@@ -469,6 +471,75 @@ def window_displacement(
     return displacement, torch.abs(dyaw)
 
 
+def select_episode_blocker_vertex(gp, path_h, path_w) -> int | None:
+    """Choose a path vertex with a free prop footprint and a ≥1.2 m side detour.
+
+    The check is performed on H_world. Existing mapped/unmapped blockers participate through
+    `world_free_mask`; the candidate footprint is then added and a cell A* must connect the
+    waypoints immediately before and after it.
+    """
+    prm = gp.prm
+    n = len(path_h)
+    if n < 7:
+        return None
+    path_len = float(np.linalg.norm(np.diff(path_w[:, :2], axis=0), axis=1).sum())
+    if path_len < 6.0:
+        return None
+    cumulative = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(path_w[:, :2], axis=0), axis=1))])
+    h_scale = float(prm.h_scale)
+    half_cells = int(np.ceil(0.3 / h_scale))
+    footprint_radius_cells = int(np.ceil((0.3 + 0.05) / h_scale))
+    side_required_cells = int(np.ceil(1.2 / h_scale))
+    rows, cols = prm._world_free_np.shape
+
+    candidates = list(range(3, n - 3))
+    candidates.sort(key=lambda idx: abs(idx - n / 2))
+    for idx in candidates:
+        if cumulative[idx] < 2.5 or path_len - cumulative[idx] < 2.5:
+            continue
+        point = path_h[idx]
+        if not prm.in_bounds(point):
+            continue
+        x = int(round(float(point[0])))
+        y = int(round(float(point[1])))
+        if int(prm._height_np[x, y]) != 0 or int(prm._world_height_np[x, y]) != 0:
+            continue
+
+        x0, x1 = max(0, x - half_cells), min(rows, x + half_cells + 1)
+        y0, y1 = max(0, y - half_cells), min(cols, y + half_cells + 1)
+        footprint = np.zeros_like(prm._world_free_np, dtype=bool)
+        footprint[x0:x1, y0:y1] = True
+        if prm._padding_np[footprint].any() or not prm._world_free_np[footprint].all():
+            continue
+
+        tangent = path_h[min(idx + 1, n - 1), :2] - path_h[max(idx - 1, 0), :2]
+        norm = float(np.linalg.norm(tangent))
+        if norm < 1e-6:
+            continue
+        normal = np.array([-tangent[1], tangent[0]]) / norm
+        side_counts = []
+        for sign in (-1.0, 1.0):
+            count = 0
+            for step in range(footprint_radius_cells, max(rows, cols)):
+                px = int(round(x + sign * normal[0] * step))
+                py = int(round(y + sign * normal[1] * step))
+                if px < 0 or py < 0 or px >= rows or py >= cols or not prm._world_free_np[px, py]:
+                    break
+                count += 1
+            side_counts.append(count)
+        if max(side_counts) < side_required_cells:
+            continue
+
+        if prm.world_detour_exists(
+            path_h[idx - 1, :2],
+            path_h[idx + 1, :2],
+            footprint,
+            clearance_m=0.31,
+        ):
+            return idx
+    return None
+
+
 class RobotNavigationGoalCommand(CommandTerm):
     """Command generator for robot navigation goal positions.
 
@@ -493,12 +564,16 @@ class RobotNavigationGoalCommand(CommandTerm):
         self._init_command_buffers()
         self._init_tracking_buffers()
         self._init_standstill_buffers()
+        self._init_detour_diagnostics()
         self._init_metrics()
 
         # Position sampling (lazy initialization)
         self._sampling_initialized = False
         self._position_sampler: Optional[PositionSampler] = None
         self.paths_manager: Optional[MultiPath] = None
+        self._episode_blocker_enabled = (
+            episode_blocker_prop_enabled() and "episode_blocker" in self.env.scene.keys()
+        )
 
     def _init_command_buffers(self):
         """Initialize command state buffers."""
@@ -577,6 +652,110 @@ class RobotNavigationGoalCommand(CommandTerm):
         # Steps of the current episode spent under an active standstill (for `standstill_frac`).
         self._standstill_steps = torch.zeros(self.num_envs, device=self.device)
 
+    def _init_detour_diagnostics(self):
+        """Initialize observation-only counters for the autonomous-detour baseline."""
+        self._diag_paid_m_valid = torch.zeros(self.num_envs, device=self.device)
+        self._diag_paid_m_invalid = torch.zeros(self.num_envs, device=self.device)
+        self._diag_blocked_steps = torch.zeros(self.num_envs, device=self.device)
+        self._diag_invalid_nearest_steps = torch.zeros(self.num_envs, device=self.device)
+        self._diag_valid_nearest_steps = torch.zeros(self.num_envs, device=self.device)
+        self._diag_blocked_standstill_steps = torch.zeros(self.num_envs, device=self.device)
+        self._diag_detour_distance = torch.zeros(self.num_envs, device=self.device)
+        self._diag_block_dist_min = torch.full((self.num_envs,), float("inf"), device=self.device)
+        self._diag_blocked_seen = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._diag_rejoined = torch.zeros(self.num_envs, device=self.device)
+
+    def _reset_detour_diagnostics(self, env_ids: Sequence[int]):
+        """Reset the Phase 0 counters for environments starting a new episode."""
+        self._diag_paid_m_valid[env_ids] = 0.0
+        self._diag_paid_m_invalid[env_ids] = 0.0
+        self._diag_blocked_steps[env_ids] = 0.0
+        self._diag_invalid_nearest_steps[env_ids] = 0.0
+        self._diag_valid_nearest_steps[env_ids] = 0.0
+        self._diag_blocked_standstill_steps[env_ids] = 0.0
+        self._diag_detour_distance[env_ids] = 0.0
+        self._diag_block_dist_min[env_ids] = float("inf")
+        self._diag_blocked_seen[env_ids] = False
+        self._diag_rejoined[env_ids] = 0.0
+
+    def _update_detour_diagnostics(self):
+        """Accumulate blocked/payment/rejoin diagnostics without changing any control state."""
+        pm = self.paths_manager
+        if pm is None:
+            return
+
+        paid_valid, paid_invalid = pm.get_last_paid_breakdown()
+        nearest_passable = pm.get_nearest_passable()
+        # Use the same `relax_at_nearest` flag that the Phase 1 heading/standstill gates will use.
+        # `seg_passable` alone is too narrow: the two-sided relax dilation also covers the valid
+        # neighbour where a 1-2 m detour starts. The paid valid/invalid split remains tied to the
+        # physically passable nearest segment.
+        blocked = pm.get_relax_at_nearest()
+        self._diag_paid_m_valid += torch.clamp(paid_valid, min=0.0)
+        self._diag_paid_m_invalid += torch.clamp(paid_invalid, min=0.0)
+        self._diag_invalid_nearest_steps += (~nearest_passable).float()
+        self._diag_valid_nearest_steps += nearest_passable.float()
+        self._diag_blocked_steps += blocked.float()
+        self._diag_blocked_standstill_steps += (blocked & self.standstill_active.gt(0.0)).float()
+        self._diag_block_dist_min = torch.minimum(self._diag_block_dist_min, pm.get_block_distance())
+
+        distance = self._cached_path_dist
+        if distance is not None:
+            self._diag_detour_distance = torch.maximum(
+                self._diag_detour_distance,
+                torch.where(blocked, distance, torch.zeros_like(distance)),
+            )
+
+        # A rejoin is the first transition from the relaxed neighbourhood back to the strict path in
+        # this episode. It is a binary episode metric; repeated blocked events still count once.
+        self._diag_rejoined = torch.maximum(
+            self._diag_rejoined,
+            (self._diag_blocked_seen & ~blocked).float(),
+        )
+        self._diag_blocked_seen = blocked.clone()
+
+    def _sync_detour_metrics(self):
+        """Mirror the Phase 0 counters into the standard metrics tensor dictionary."""
+        total_paid = self._diag_paid_m_valid + self._diag_paid_m_invalid
+        steps = torch.clamp(self.env.episode_length_buf.float(), min=1.0)
+        blocked_steps = torch.clamp(self._diag_blocked_steps, min=1.0)
+        # Copy rather than alias: `reset()` reads these metrics and then zeros the target tensors.
+        # Aliasing the counters would zero the episode totals before `extras` could report them.
+        self.metrics["paid_m_valid"].copy_(self._diag_paid_m_valid)
+        self.metrics["paid_m_invalid"].copy_(self._diag_paid_m_invalid)
+        self.metrics["invalid_nearest_step_frac"].copy_(self._diag_invalid_nearest_steps / steps)
+        self.metrics["paid_m_invalid_per_step"].copy_(
+            self._diag_paid_m_invalid
+            / torch.clamp(self._diag_invalid_nearest_steps, min=1.0)
+        )
+        self.metrics["paid_m_valid_per_step"].copy_(
+            self._diag_paid_m_valid / torch.clamp(self._diag_valid_nearest_steps, min=1.0)
+        )
+        self.metrics["invalid_payment_share"].copy_(
+            torch.where(
+                total_paid > 0.0,
+                self._diag_paid_m_invalid / torch.clamp(total_paid, min=1e-6),
+                torch.zeros_like(total_paid),
+            )
+        )
+        self.metrics["blocked_step_frac"].copy_(self._diag_blocked_steps / steps)
+        self.metrics["blocked_standstill_frac"].copy_(
+            torch.where(
+                self._diag_blocked_steps > 0.0,
+                self._diag_blocked_standstill_steps / blocked_steps,
+                torch.zeros_like(self._diag_blocked_steps),
+            )
+        )
+        self.metrics["detour_distance"].copy_(self._diag_detour_distance)
+        self.metrics["rejoin"].copy_(self._diag_rejoined)
+        self.metrics["dist_block_min"].copy_(
+            torch.where(
+                torch.isfinite(self._diag_block_dist_min),
+                self._diag_block_dist_min,
+                torch.full_like(self._diag_block_dist_min, -1.0),
+            )
+        )
+
     def _init_metrics(self):
         """Initialize performance metrics."""
         self.metrics["velocity_toward_goal"] = torch.zeros(self.num_envs, device=self.device)
@@ -600,6 +779,21 @@ class RobotNavigationGoalCommand(CommandTerm):
         # 1 when the final path came from the cell-grid fallback rather than a PRM search. This must
         # remain exactly 0 in `GO2W_ASTAR_MODE=prm_only`.
         self.metrics["a_star_grid_fallback_frac"] = torch.zeros(self.num_envs, device=self.device)
+        # Phase 0 autonomous-detour instrumentation. `blocked_episode` (defined in `_update_metrics`)
+        # says the planned path contains a pushed segment; these metrics describe what happened when
+        # the robot projected into its relaxed neighbourhood.
+        self.metrics["paid_m_valid"] = torch.zeros(self.num_envs, device=self.device)
+        self.metrics["paid_m_invalid"] = torch.zeros(self.num_envs, device=self.device)
+        self.metrics["invalid_nearest_step_frac"] = torch.zeros(self.num_envs, device=self.device)
+        self.metrics["paid_m_invalid_per_step"] = torch.zeros(self.num_envs, device=self.device)
+        self.metrics["paid_m_valid_per_step"] = torch.zeros(self.num_envs, device=self.device)
+        self.metrics["invalid_payment_share"] = torch.zeros(self.num_envs, device=self.device)
+        self.metrics["blocked_step_frac"] = torch.zeros(self.num_envs, device=self.device)
+        self.metrics["blocked_standstill_frac"] = torch.zeros(self.num_envs, device=self.device)
+        self.metrics["detour_distance"] = torch.zeros(self.num_envs, device=self.device)
+        self.metrics["rejoin"] = torch.zeros(self.num_envs, device=self.device)
+        self.metrics["path_through_blocker_frac"] = torch.zeros(self.num_envs, device=self.device)
+        self.metrics["dist_block_min"] = torch.full((self.num_envs,), -1.0, device=self.device)
 
     # =========================================================================
     # Command Interface
@@ -783,6 +977,59 @@ class RobotNavigationGoalCommand(CommandTerm):
         if not hasattr(self.env, "prm_manager"):
             setattr(self.env, "prm_manager", MultiPRM(self.cfg.prm_cfg, self.env))
         self.paths_manager = MultiPath(self.num_envs, self.cfg.path_cfg, self.env.prm_manager, self.device)
+
+    def _place_episode_blocker(self, env_ids_tensor: torch.Tensor, terrain_indices: torch.Tensor) -> None:
+        """Place one kinematic 0.6 x 0.6 x 0.8 m blocker on each eligible generated path."""
+        if not self._episode_blocker_enabled:
+            return
+
+        asset = self.env.scene["episode_blocker"]
+        n = len(env_ids_tensor)
+        poses = torch.zeros((n, 7), device=self.device)
+        poses[:, 2] = -20.0
+        poses[:, 3] = 1.0
+        vertices: list[int | None] = [None] * n
+        terrain = self.env.scene.terrain
+        door_points = getattr(terrain, "_height_field_door_points", None)
+        stair_mask = getattr(terrain, "_height_field_stair_mask", None)
+        blocker_eligible = getattr(terrain, "_height_field_blocker_eligible", None)
+
+        for i, (env_id, tile_id) in enumerate(
+            zip(env_ids_tensor.tolist(), terrain_indices.tolist(), strict=False)
+        ):
+            if door_points is not None and float(door_points[tile_id, 0, 0]) >= 0:
+                continue
+            if stair_mask is not None and bool(stair_mask[tile_id].any()):
+                continue
+            if blocker_eligible is not None and not bool(blocker_eligible[tile_id].any()):
+                continue
+
+            gp = self.paths_manager.paths[int(env_id)]
+            path_h = np.asarray(gp.path, dtype=np.float64)
+            path_w = self.paths_manager.paths_w[int(env_id), : len(path_h)].cpu().numpy()
+            selected = select_episode_blocker_vertex(gp, path_h, path_w)
+            if selected is None:
+                continue
+
+            point = path_h[selected]
+            x = int(round(float(point[0])))
+            y = int(round(float(point[1])))
+            ground_z = float(gp.prm.height_map[x, y].item()) * float(gp.prm.v_scale)
+            poses[i, :2] = self.paths_manager.paths_w[int(env_id), selected, :2]
+            poses[i, 2] = ground_z + 0.41
+            vertices[i] = selected
+
+        asset.write_root_pose_to_sim(poses, env_ids=env_ids_tensor)
+        asset.write_root_velocity_to_sim(
+            torch.zeros((n, 6), device=self.device), env_ids=env_ids_tensor
+        )
+        blocker_xy_world = [
+            (float(poses[i, 0]), float(poses[i, 1])) if vertices[i] is not None else None
+            for i in range(n)
+        ]
+        self.paths_manager.mark_episode_blocker(
+            env_ids_tensor, vertices, blocker_xy_world, self.cfg.path_cfg
+        )
 
     def _get_terrain_indices(self, env_ids: torch.Tensor) -> torch.Tensor:
         """Get terrain indices for given environment IDs.
@@ -1067,6 +1314,7 @@ class RobotNavigationGoalCommand(CommandTerm):
             tile_ids=terrain_indices,
             env_ids=env_ids_tensor,
         )
+        self._place_episode_blocker(env_ids_tensor, terrain_indices)
 
         # Initialize distance metrics (from the spawn the robot was just placed at)
         self.initial_distance_to_goal[env_ids] = torch.norm(
@@ -1090,6 +1338,7 @@ class RobotNavigationGoalCommand(CommandTerm):
         self._standstill_steps[env_ids] = 0.0
         self._standstill_disp[env_ids] = 0.0
         self._standstill_dyaw[env_ids] = 0.0
+        self._reset_detour_diagnostics(env_ids)
 
     def _update_command(self):
         """Update command in body frame."""
@@ -1130,6 +1379,7 @@ class RobotNavigationGoalCommand(CommandTerm):
 
         self._update_distance_tracking()
         self._update_standstill_state()
+        self._update_detour_diagnostics()
 
     def _update_standstill_state(self):
         """Close a motion window every `standstill_window_s` and flag the ones that went nowhere.
@@ -1218,6 +1468,7 @@ class RobotNavigationGoalCommand(CommandTerm):
         # v1.8: running maximum of the consecutive dwell streak (written by
         # `terminations.at_goal_navigation` through `steps_at_goal`). Reported per episode at reset.
         self.metrics["dwell_run_max"] = torch.maximum(self.metrics["dwell_run_max"], self.steps_at_goal)
+        self._sync_detour_metrics()
 
         # Path *quality* diagnostics, straight off the per-episode segment masks. `invalid_seg_frac`
         # is the assertion on path quality (dilation does not change it); `relax_frac` is the part of
@@ -1227,7 +1478,8 @@ class RobotNavigationGoalCommand(CommandTerm):
             self.metrics["invalid_seg_frac"] = (~pm.seg_passable).float().mean(dim=1)
             self.metrics["relax_frac"] = pm.relax_mask.float().mean(dim=1)
             self.metrics["pinch_frac"] = pm.pinch_mask.float().mean(dim=1)
-            self.metrics["blocked_episode"] = pm.push_per_seg.gt(0.0).any(dim=1).float()
+            self.metrics["blocked_episode"] = pm.world_blocker_mask.any(dim=1).float()
+            self.metrics["path_through_blocker_frac"] = pm.world_blocker_mask.float().mean(dim=1)
             # Share of episodes whose path is a straight spawn->goal fallback because A* could not
             # connect start to goal on that tile's roadmap. Such a path runs through walls, so the
             # episode teaches nothing about following a route - keep this near zero.

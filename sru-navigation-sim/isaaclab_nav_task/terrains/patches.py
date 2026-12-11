@@ -11,6 +11,9 @@ This module patches TerrainGenerator and TerrainImporter to:
 
 The patches add these attributes to TerrainImporter (accessed via env.scene.terrain):
 - _height_field_visual: Heights for Z-lookup (num_terrains, W, H)
+- _height_field_plan: Clean planner height field; excludes unseen blockers
+- _height_field_unmapped_blocker_mask: Physics/depth-only blocker cells
+- _height_field_blocker_eligible: Whether this sub-terrain may host unseen blockers
 - _height_field_valid_mask: Valid goal positions with safety padding
 - _height_field_platform_mask: Platform positions for curriculum
 - _height_field_spawn_mask: Valid spawn positions with larger padding
@@ -38,6 +41,9 @@ _patches_applied = False
 # Works because TerrainImporter creates TerrainGenerator synchronously in __init__
 _height_field_storage = {
     "height_field_visual": None,
+    "height_field_plan": None,
+    "height_field_unmapped_blocker_mask": None,
+    "height_field_blocker_eligible": None,
     "height_field_valid_mask": None,
     "height_field_platform_mask": None,
     "height_field_stair_mask": None,
@@ -252,6 +258,9 @@ def _patch_terrain_generator():
     # Height field attribute names we collect
     _HEIGHT_FIELD_ATTRS = [
         "height_field_visual",
+        "height_field_plan",
+        "height_field_unmapped_blocker_mask",
+        "height_field_blocker_eligible",
         "height_field_valid_mask",
         "height_field_platform_mask",
         "height_field_stair_mask",
@@ -413,6 +422,9 @@ def _patch_terrain_importer():
     # Attribute names (with underscore prefix for storage on importer)
     _HEIGHT_FIELD_ATTRS = [
         "height_field_visual",
+        "height_field_plan",
+        "height_field_unmapped_blocker_mask",
+        "height_field_blocker_eligible",
         "height_field_valid_mask",
         "height_field_platform_mask",
         "height_field_stair_mask",
