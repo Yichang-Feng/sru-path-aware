@@ -20,6 +20,7 @@ The terrain module handles:
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Tuple, Optional
 
@@ -39,7 +40,12 @@ from isaaclab.utils.math import subtract_frame_transforms, transform_points, yaw
 from isaaclab_nav_task.navigation.mdp.math_utils import vec_to_quat
 from isaaclab_nav_task.terrains.terrain_constants import VERTICAL_SCALE
 
-from .path_generator import MultiPath, set_path_curriculum_iteration
+from .path_generator import (
+    A_STAR_MODE_PRM_ONLY,
+    MultiPath,
+    astar_mode,
+    set_path_curriculum_iteration,
+)
 from .prm import MultiPRM
 
 if TYPE_CHECKING:
@@ -72,6 +78,15 @@ exactly the tight spots it needs to handle. Episodes whose *spawn* is sealed in 
 fixed this way; they keep the straight fallback and are reported as
 `Metrics/robot_goal/a_star_unplannable_frac` (1.0 per such episode) so the terrain problem stays
 visible. Re-drawing is cheap: the PRM is shared per tile.
+"""
+
+A_STAR_PRM_ONLY_RESAMPLE_TRIES: int = 32
+"""Retry budget when `GO2W_ASTAR_MODE=prm_only`.
+
+PRM-only training must not start an episode whose spawn and goal are graph-disconnected. Unlike the
+historical retry, every attempt re-draws both endpoints because a sealed spawn can never be fixed by
+re-drawing the goal alone. If no pair succeeds within this budget the reset fails loudly instead of
+silently injecting a straight fallback into the rollout.
 """
 
 DWELL_EMA_WINDOW_EPISODES: float = 2000.0
@@ -582,6 +597,9 @@ class RobotNavigationGoalCommand(CommandTerm):
         # from `a_star_failed_frac` (which reflects the *final* rebuild and is 0 after a successful
         # retry) so the terrain problem stays visible while it stops costing rollouts.
         self.metrics["a_star_unplannable_frac"] = torch.zeros(self.num_envs, device=self.device)
+        # 1 when the final path came from the cell-grid fallback rather than a PRM search. This must
+        # remain exactly 0 in `GO2W_ASTAR_MODE=prm_only`.
+        self.metrics["a_star_grid_fallback_frac"] = torch.zeros(self.num_envs, device=self.device)
 
     # =========================================================================
     # Command Interface
@@ -845,12 +863,32 @@ class RobotNavigationGoalCommand(CommandTerm):
 
         A* runs on the tile's roadmap, so it can only connect endpoints that lie in the same
         connected component of that roadmap - and the masks encode obstacle clearance, not
-        connectivity. A reset whose path failed gets the goal re-drawn up to `A_STAR_RESAMPLE_TRIES`
-        attempts, with the spawn kept (see `_sample_and_place`); anything still unplannable keeps the
-        straight fallback (and pays no progress), exactly as before, and is reported by
-        `Metrics/robot_goal/a_star_unplannable_frac`.
+        connectivity. The historical mode re-draws only the goal up to `A_STAR_RESAMPLE_TRIES`
+        attempts, with the spawn kept (see `_sample_and_place`).
+
+        `GO2W_ASTAR_MODE=prm_only` is the strict ablation: each retry re-draws both endpoints and the
+        reset never admits an episode whose PRM search failed. Exhausting the retry budget raises an
+        error rather than silently starting a straight-fallback episode; such an episode would still
+        enter the actor/critic rollout even when its progress reward was disabled.
         """
         self._initialize_position_sampling()
+        strict_prm_only = astar_mode() == A_STAR_MODE_PRM_ONLY
+        if strict_prm_only:
+            raw_tries = os.environ.get(
+                "GO2W_ASTAR_PRM_ONLY_RESAMPLE_TRIES", str(A_STAR_PRM_ONLY_RESAMPLE_TRIES)
+            )
+            try:
+                resample_tries = int(raw_tries)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid GO2W_ASTAR_PRM_ONLY_RESAMPLE_TRIES={raw_tries!r}; expected an integer."
+                ) from exc
+            if resample_tries < 1:
+                raise ValueError(
+                    "GO2W_ASTAR_PRM_ONLY_RESAMPLE_TRIES must be at least 1."
+                )
+        else:
+            resample_tries = A_STAR_RESAMPLE_TRIES
 
         if isinstance(env_ids, torch.Tensor):
             env_ids_tensor = env_ids.clone().to(device=self.device, dtype=torch.long)
@@ -862,12 +900,14 @@ class RobotNavigationGoalCommand(CommandTerm):
         self._reset_tracking_state(env_ids)
 
         remaining = env_ids_tensor
-        for attempt in range(A_STAR_RESAMPLE_TRIES):
-            # The first draw places a whole episode; a retry keeps that spawn and only re-draws the
-            # goal (see `A_STAR_RESAMPLE_TRIES`), so a spawn in an awkward but reachable spot - the
-            # kind of situation the policy should learn to get out of - is not sampled away.
+        for attempt in range(resample_tries):
+            # Historical mode keeps the first spawn and only redraws the goal. PRM-only mode redraws
+            # the complete endpoint pair on every attempt: a spawn in a disconnected component is
+            # invariant to any number of goal-only retries.
             remaining = remaining[
-                self._sample_and_place(remaining, resample_spawn=(attempt == 0))
+                self._sample_and_place(
+                    remaining, resample_spawn=(strict_prm_only or attempt == 0)
+                )
             ]
             if remaining.numel() == 0:
                 break
@@ -875,6 +915,12 @@ class RobotNavigationGoalCommand(CommandTerm):
         self.metrics["a_star_unplannable_frac"][env_ids_tensor] = 0.0
         if remaining.numel() > 0:
             self.metrics["a_star_unplannable_frac"][remaining] = 1.0
+            if strict_prm_only:
+                raise RuntimeError(
+                    f"PRM-only A* could not connect {remaining.numel()} environment(s) after "
+                    f"{resample_tries} paired redraws: env_ids={remaining.tolist()}. "
+                    "Refusing to start straight-fallback episodes in the training rollout."
+                )
 
     def _sample_and_place(
         self, env_ids_tensor: torch.Tensor, resample_spawn: bool = True
@@ -1186,6 +1232,7 @@ class RobotNavigationGoalCommand(CommandTerm):
             # connect start to goal on that tile's roadmap. Such a path runs through walls, so the
             # episode teaches nothing about following a route - keep this near zero.
             self.metrics["a_star_failed_frac"] = pm.a_star_failed.float()
+            self.metrics["a_star_grid_fallback_frac"] = pm.a_star_grid_fallback.float()
 
     def reset(self, env_ids: Sequence[int] | None = None) -> dict[str, float]:
         """Reset command generator and compute episode metrics."""

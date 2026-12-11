@@ -18,5 +18,8 @@ videos/
 # Research papers (keep locally, not in git)
 *.pdf
 
-# Analysis reports stay local (2026-12-07)
-docs/reports/
+# Docs stay local, not uploaded (2026-12-11) — architecture.md is the exception
+docs/*
+!docs/specs/
+docs/specs/*
+!docs/specs/architecture.md

@@ -37,6 +37,30 @@ def set_path_curriculum_iteration(iteration: int) -> None:
     _PATH_CURRICULUM_ITERATION = int(iteration)
 
 
+# --- A* fallback policy ---
+A_STAR_MODE_GRID_FALLBACK: str = "grid_fallback"
+A_STAR_MODE_PRM_ONLY: str = "prm_only"
+A_STAR_MODES: tuple[str, ...] = (A_STAR_MODE_GRID_FALLBACK, A_STAR_MODE_PRM_ONLY)
+
+
+def astar_mode() -> str:
+    """Return the configured PRM A* fallback policy.
+
+    `grid_fallback` preserves the historical behaviour: after a PRM A* failure, try an 8-connected
+    cell A* before the straight fallback. `prm_only` never performs the grid fallback; callers use
+    it for an A* ablation in which only PRM-searchable episodes are allowed to start.
+
+    The environment is read on each call rather than captured at import time so tests and launcher
+    scripts can switch modes without restarting Python.
+    """
+    mode = os.environ.get("GO2W_ASTAR_MODE", A_STAR_MODE_GRID_FALLBACK).strip().lower()
+    if mode not in A_STAR_MODES:
+        raise ValueError(
+            f"Invalid GO2W_ASTAR_MODE={mode!r}; expected one of {A_STAR_MODES}."
+        )
+    return mode
+
+
 # --- v2 progress accounting (metres) ---
 SYNC_RATE: float = 1.0
 """Max distance (m) the path tracker may follow the robot's projection in a single step."""
@@ -214,6 +238,11 @@ class MultiPath:
         # fallback, i.e. useless as a guide). Surfaced as a metric so the rate is visible instead of
         # being buried in a console warning storm.
         self.a_star_failed: torch.Tensor = torch.zeros((num_envs,), dtype=torch.bool, device=self.device)
+        self.a_star_grid_fallback: torch.Tensor = torch.zeros(
+            (num_envs,), dtype=torch.bool, device=self.device
+        )
+        self.astar_mode = astar_mode()
+        print(f"[A*] mode={self.astar_mode}", flush=True)
         self._last_metrics: Optional[tuple[torch.Tensor, torch.Tensor]] = None
         self._last_idx_glob: Optional[torch.Tensor] = None
         self._last_advance: Optional[torch.Tensor] = None
@@ -285,6 +314,7 @@ class MultiPath:
         self.s_reward[env_id] = 0.0
         self._unpaid_disp[env_id] = 0.0
         self.a_star_failed[env_id] = bool(path.a_star_failed)
+        self.a_star_grid_fallback[env_id] = bool(path.a_star_grid_fallback)
 
         self.seg_passable[env_id] = torch.as_tensor(path.seg_passable, device=self.device, dtype=torch.bool)
         self.pinch_mask[env_id] = torch.as_tensor(path.pinch_mask, device=self.device, dtype=torch.bool)
@@ -834,7 +864,7 @@ class GlobalPath:
 
         self.a_star_failed = path_segment.size == 0
         self.a_star_grid_fallback = False
-        if self.a_star_failed:
+        if self.a_star_failed and astar_mode() == A_STAR_MODE_GRID_FALLBACK:
             # The PRM is a sparse random graph; a narrow corridor it failed to thread can still be
             # connected on the free grid. Try the deterministic cell-level A* before the straight
             # fallback (which is only for genuinely unreachable spawn/goal pairs).

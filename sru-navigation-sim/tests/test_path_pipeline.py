@@ -1235,6 +1235,58 @@ def test_v18_unplannable_episodes_are_resampled_and_capped():
     )
 
 
+def test_prm_only_astar_redraws_both_endpoints_and_never_keeps_failures(monkeypatch):
+    """PRM-only training must not admit an episode with a graph-disconnected endpoint pair.
+
+    The historical retry keeps the spawn and only changes the goal, so a spawn in a sealed component
+    remains unplannable forever. In PRM-only mode every attempt redraws both endpoints; exhaustion is
+    a hard error so a straight fallback cannot quietly enter the rollout.
+    """
+    from isaaclab_nav_task.navigation.mdp.navigation import goal_commands as gc
+
+    monkeypatch.setenv("GO2W_ASTAR_MODE", "prm_only")
+    monkeypatch.setenv("GO2W_ASTAR_PRM_ONLY_RESAMPLE_TRIES", "4")
+
+    def make_command():
+        cmd = gc.RobotNavigationGoalCommand.__new__(gc.RobotNavigationGoalCommand)
+        cmd._env = SimpleNamespace(num_envs=5, device=torch.device("cpu"))
+        cmd.metrics = {
+            "a_star_unplannable_frac": torch.zeros(5),
+            "a_star_grid_fallback_frac": torch.zeros(5),
+        }
+        cmd._initialize_position_sampling = lambda: None
+        cmd._reset_tracking_state = lambda ids: None
+        return cmd, []
+
+    # The first two paired draws fail for env 1/3; the third succeeds.
+    cmd, calls = make_command()
+
+    def sample_and_place(ids, resample_spawn=True):
+        calls.append((ids.tolist(), resample_spawn))
+        fail = {1, 3} if len(calls) < 3 else set()
+        return torch.tensor([i in fail for i in ids.tolist()], dtype=torch.bool)
+
+    cmd._sample_and_place = sample_and_place
+    cmd._resample_command(torch.arange(5))
+    assert calls == [
+        ([0, 1, 2, 3, 4], True),
+        ([1, 3], True),
+        ([1, 3], True),
+    ], f"PRM-only retries must redraw the full endpoint pair, got {calls}"
+    assert float(cmd.metrics["a_star_unplannable_frac"].sum()) == 0.0
+
+    # Persistent failure is not converted into a training episode.
+    cmd, calls = make_command()
+    cmd._sample_and_place = lambda ids, resample_spawn=True: (
+        calls.append((ids.tolist(), resample_spawn)) or torch.ones(len(ids), dtype=torch.bool)
+    )
+    with pytest.raises(RuntimeError, match="PRM-only A\\* could not connect"):
+        cmd._resample_command(torch.tensor([0, 2, 4]))
+    assert len(calls) == 4
+    assert all(resample_spawn for _, resample_spawn in calls)
+    assert cmd.metrics["a_star_unplannable_frac"].tolist() == [1.0, 0.0, 1.0, 0.0, 1.0]
+
+
 def _stairs_tile_reachable(cfg) -> tuple[bool, bool]:
     """(has platforms, every platform cell is in the largest walkable component).
 
@@ -2401,6 +2453,25 @@ def test_v18_grid_astar_fallback_when_prm_disconnects():
     # the route detours to the door instead of following the straight start->goal chord
     straight_x = 15 + (pts[:, 1] - 15) * (60 - 15) / (180 - 15)
     assert np.max(np.abs(pts[:, 0] - straight_x)) > 2.0
+
+
+def test_prm_only_mode_disables_grid_astar_fallback(monkeypatch):
+    """`GO2W_ASTAR_MODE=prm_only` must leave a failed PRM search as failed.
+
+    This is the isolation arm for the path-distribution experiment: the cell-grid repair is useful
+    for general training, but it creates a different episode set. PRM-only must not silently turn a
+    failed PRM search into a paid path.
+    """
+    monkeypatch.setenv("GO2W_ASTAR_MODE", "prm_only")
+    prm = make_prm(make_height_map())
+    index = build_grid_roadmap(prm, spacing=15)
+    prm.cfg.start_idx = index[(15, 15)]
+    prm.cfg.goal_idx = index[(60, 180)]
+    path = GlobalPath(v2_cfg(), env_id=0, prm=prm)
+    path.find_path()
+
+    assert path.a_star_failed is True
+    assert path.a_star_grid_fallback is False
 
 
 def test_v18_straight_fallback_only_for_sealed_pockets():
