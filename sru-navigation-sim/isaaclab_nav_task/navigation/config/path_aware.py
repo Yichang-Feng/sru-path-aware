@@ -41,7 +41,10 @@ import isaaclab_nav_task.navigation.mdp as mdp
 from isaaclab.managers import ObservationTermCfg as ObsTerm
 
 from isaaclab_nav_task.navigation.mdp.custom_noise import DeltaTransformPathNoiseCfg
-from isaaclab_nav_task.navigation.mdp.navigation.detour_reward import detour_reward_enabled
+from isaaclab_nav_task.navigation.mdp.navigation.detour_reward import (
+    detour_reward_enabled,
+    world_path_enabled,
+)
 
 # `optimal / mildly_non_optimal / highly_non_optimal / infeasible`.
 # v1.5-F (2026-11-30): `[0.45, 0.25, 0.20, 0.10]` -> `[0.60, 0.25, 0.05, 0.10]`. The deployment
@@ -62,6 +65,17 @@ DEFAULT_EPISODE_LENGTH_S = 90.0
 # keep their old sampling; this term passes the new values explicitly.
 LOCAL_PATH_HORIZON_M = 2.0
 LOCAL_PATH_NUM_POINTS = 5
+# Actor-local-only layout (2026-12-14, opt-in `GO2W_ACTOR_LOCAL_ONLY=1`): the actor sees only the
+# next few metres of the planned route, sampled non-uniformly so the near field keeps its 0.4 m
+# resolution while the mid field reaches 4.5 m. The global path stays in the critic group (and in
+# the reward/planner); the probe on model_5999/4999/3998 found the actor used it at 0.5-31 % with no
+# behavioural benefit, while the 2 m local block dominated the action.
+ACTOR_LOCAL_DISTANCES_M = (0.4, 0.8, 1.2, 2.0, 3.0, 4.5)
+
+
+def actor_local_only_enabled() -> bool:
+    """Whether the actor-local-only observation layout is requested (`GO2W_ACTOR_LOCAL_ONLY=1`)."""
+    return os.environ.get("GO2W_ACTOR_LOCAL_ONLY", "0").strip().lower() in {"1", "true", "yes", "on"}
 # Lookahead used by `heading_progress_to_path` (the reward only - there is deliberately no
 # `[cos, sin]` observation term): ~1.8 s of travel at 0.8 m/s, so the heading term leads the corner
 # instead of chasing it. The policy already sees the path points in body frame and can infer the
@@ -262,20 +276,7 @@ def apply_path_aware_v2(
 
     # --- observations ---------------------------------------------------------------
     def local_path_term():
-        return ObsTerm(
-            func=mdp.generated_path_local_reshaped,
-            params={
-                "command_name": "robot_goal",
-                "flatten": True,
-                "horizon_m": LOCAL_PATH_HORIZON_M,
-                "num_points": LOCAL_PATH_NUM_POINTS,
-                "include_start": False,
-                "raw_log_distance": True,
-            },
-            # 0.5 m of translation noise on a 0.4 m anchor is a 125% perturbation; the near query
-            # would jitter to the point of being useless. The global path keeps its 0.5 m/0.1 rad.
-            noise=DeltaTransformPathNoiseCfg(rotation=0.05, translation=0.15, noise_prob=0.1, remove_dist=False),
-        )
+        return make_local_path_term()
 
     # v1.8 rev 9 (2026-12-07): `distance_to_path` is **not** an observation any more. It is the 3D
     # offset of the base from the planned polyline, and on the robot that number is only as good as
@@ -286,3 +287,98 @@ def apply_path_aware_v2(
     # only its 1-dim observation slot is gone. Proprioceptive block: 3+3+3+3+4 = 16.
     for group in (env_cfg.observations.policy, env_cfg.observations.critic):
         insert_obs_terms(group, after={"target_path_local": local_path_term()})
+
+
+def make_local_path_term(*, with_noise: bool = True, distances_m=None) -> ObsTerm:
+    """The local-path observation term, uniformly sampled or at explicit arc-length offsets."""
+    params = {
+        "command_name": "robot_goal",
+        "flatten": True,
+        "include_start": False,
+        "raw_log_distance": True,
+    }
+    if distances_m is None:
+        params["horizon_m"] = LOCAL_PATH_HORIZON_M
+        params["num_points"] = LOCAL_PATH_NUM_POINTS
+    else:
+        params["distances_m"] = list(distances_m)
+    # 0.5 m of translation noise on a 0.4 m anchor is a 125 % perturbation; the near query would
+    # jitter to the point of being useless. The global path keeps its 0.5 m / 0.1 rad.
+    noise = (
+        DeltaTransformPathNoiseCfg(rotation=0.05, translation=0.15, noise_prob=0.1, remove_dist=False)
+        if with_noise
+        else None
+    )
+    return ObsTerm(func=mdp.generated_path_local_reshaped, params=params, noise=noise)
+
+
+def _set_term(group, name: str, term, after: str) -> None:
+    """Replace/insert an observation term at a fixed position in a group's concatenation order."""
+    items = [(k, v) for k, v in group.__dict__.items() if k != name]
+    rebuilt, placed = [], False
+    for key, value in items:
+        rebuilt.append((key, value))
+        if key == after:
+            rebuilt.append((name, term))
+            placed = True
+    if not placed:
+        rebuilt.append((name, term))
+    group.__dict__.clear()
+    group.__dict__.update(rebuilt)
+
+
+def apply_actor_local_only(env_cfg) -> None:
+    """Switch a path-aware env config to the actor-local-only observation layout.
+
+    Actor: the 15 global points are removed and replaced by six non-uniform local points
+    (`ACTOR_LOCAL_DISTANCES_M`, noisy - `0.4-4.5 m`). Critic: keeps its global path and gets a
+    **noise-free** local term (the 2 m / 5 point layout it already had, minus the observation noise
+    that `apply_path_aware_v2` currently gives both groups). Deployment only exports the actor, so
+    the critic-side path stays a training-time utility.
+
+    Called by `Go2WNavigationEnvCfg_PathAwareV1p6` after `apply_path_aware_v2`, gated by
+    `GO2W_ACTOR_LOCAL_ONLY=1`; the runner config applies the matching `path_length` / near-query
+    dimensions in `Go2WNavMDPORunnerPathAwareV1p6Cfg`.
+    """
+    policy = copy.deepcopy(env_cfg.observations.policy)
+    critic = copy.deepcopy(env_cfg.observations.critic)
+    env_cfg.observations.policy = policy
+    env_cfg.observations.critic = critic
+    # Keep the dataclass field but disable it: `dataclasses.asdict` (wandb config logging) reads
+    # every declared field via `getattr`, so deleting the attribute crashes it. The
+    # ObservationManager skips `None` entries, which is exactly the "term removed" semantics.
+    policy.__dict__["target_path"] = None
+    _set_term(
+        policy,
+        "target_path_local",
+        make_local_path_term(with_noise=True, distances_m=ACTOR_LOCAL_DISTANCES_M),
+        after="target_position",
+    )
+    _set_term(
+        critic,
+        "target_path_local",
+        make_local_path_term(with_noise=False),
+        after="target_path",
+    )
+
+
+def apply_world_path_observations(env_cfg) -> None:
+    """Point the critic's path terms at the privileged world-valid route (2026-12-14, change 2).
+
+    Actor untouched: it keeps the stale, noisy local path (deployment sees the old map). The
+    critic's global and local path observations read `RobotNavigationGoalCommand.get_reward_path_*`,
+    which fall back to the nominal path on episodes without a placed prop, so the shapes and the
+    non-prop distribution are unchanged. The reward side is switched separately: the reward terms
+    already call the `get_reward_path_*` accessors, which are nominal when `GO2W_WORLD_PATH` is off.
+    """
+    critic = copy.deepcopy(env_cfg.observations.critic)
+    env_cfg.observations.critic = critic
+    global_term = critic.__dict__.get("target_path")
+    if global_term is not None:
+        global_term.func = mdp.generated_path_world_reshaped
+        global_term.params = {"command_name": "robot_goal", "flatten": True}
+        global_term.noise = None
+    local_term = critic.__dict__.get("target_path_local")
+    if local_term is not None:
+        local_term.func = mdp.generated_path_local_world_reshaped
+        local_term.noise = None

@@ -461,14 +461,19 @@ class Prm:
             kept.append(cells[-1])
         return np.array([[x, y, int(h[x, y])] for x, y in kept], dtype=np.float64)
 
-    def world_detour_exists(
+    def world_astar_path(
         self,
         start_xy: np.ndarray,
         goal_xy: np.ndarray,
         extra_obstacle_mask: np.ndarray,
         clearance_m: float,
-    ) -> bool:
-        """Run cell A* on H_world with the candidate prop footprint added."""
+    ) -> Optional[np.ndarray]:
+        """Cell A* on H_world with the extra footprint; returns decimated `(x, y, height)` points.
+
+        Same constraints as `grid_astar`, but on the world maps plus `extra_obstacle_mask` (the
+        episode prop footprint). `None` means no route at this clearance. `world_detour_exists`
+        is the boolean form of this call.
+        """
         h = self._world_height_np
         rows, cols = h.shape
         extra = extra_obstacle_mask.astype(bool, copy=False)
@@ -484,15 +489,18 @@ class Prm:
             return bool(clear[x, y]) or cell == s or cell == g
 
         if not ok(s) or not ok(g):
-            return False
+            return None
         max_dh = float(self.cfg.max_height_diff)
         neighbors = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
         g_score = {s: 0.0}
+        came_from: dict[tuple[int, int], tuple[int, int]] = {}
         heap = [(math.hypot(g[0] - s[0], g[1] - s[1]), 0.0, s)]
+        found = s == g
         while heap:
             _, gc, cur = heapq.heappop(heap)
             if cur == g:
-                return True
+                found = True
+                break
             if gc > g_score.get(cur, math.inf):
                 continue
             for dx, dy in neighbors:
@@ -506,8 +514,28 @@ class Prm:
                 ng = gc + step
                 if ng < g_score.get(nb, math.inf):
                     g_score[nb] = ng
+                    came_from[nb] = cur
                     heapq.heappush(heap, (ng + math.hypot(nb[0] - g[0], nb[1] - g[1]), ng, nb))
-        return False
+        if not found:
+            return None
+        cells = [g]
+        while cells[-1] != s:
+            cells.append(came_from[cells[-1]])
+        cells.reverse()
+        kept = cells[::3]
+        if kept[-1] != cells[-1]:
+            kept.append(cells[-1])
+        return np.array([[x, y, int(h[x, y])] for x, y in kept], dtype=np.float64)
+
+    def world_detour_exists(
+        self,
+        start_xy: np.ndarray,
+        goal_xy: np.ndarray,
+        extra_obstacle_mask: np.ndarray,
+        clearance_m: float,
+    ) -> bool:
+        """Run cell A* on H_world with the candidate prop footprint added."""
+        return self.world_astar_path(start_xy, goal_xy, extra_obstacle_mask, clearance_m) is not None
 
     def sample_free_point(self) -> tuple[int, int, int]:
         """Randomly sample a non-padded point from the height map, returning (x, y, height)."""

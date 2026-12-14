@@ -96,6 +96,8 @@ class ActorCriticSRU(nn.Module):
         near_far_attention: bool = False,
         local_path_points: int = 0,
         local_path_horizon_m: float = 2.0,
+        local_path_distances_m: Optional[list[float]] = None,
+        critic_path_length: Optional[int] = None,
         log_std_min: float = -2.5,
         log_std_max: float = 0.2,
         **kwargs,
@@ -128,6 +130,16 @@ class ActorCriticSRU(nn.Module):
         if path_length % path_input_dim != 0:
             raise ValueError(f"path_length ({path_length}) must be a multiple of path_input_dim ({path_input_dim})")
         self.num_waypoints = path_length // path_input_dim
+        # 2026-12-14, actor-local-only layout: the actor path block can be smaller than the critic's
+        # (six local points vs 15 global + 5 local). Keep both lengths explicit; `None` means the
+        # shared pre-2026-12-14 layout.
+        self.critic_path_length = int(critic_path_length) if critic_path_length is not None else int(path_length)
+        if self.critic_path_length % path_input_dim != 0:
+            raise ValueError(
+                f"critic_path_length ({self.critic_path_length}) must be a multiple of "
+                f"path_input_dim ({path_input_dim})"
+            )
+        self.critic_num_waypoints = self.critic_path_length // path_input_dim
 
         # v1.6 near/far image attention: the local path block feeds a set of near query tokens.
         # `local_path_points` is the number of trailing path waypoints that belong to the local path.
@@ -144,10 +156,20 @@ class ActorCriticSRU(nn.Module):
                 )
 
         # Fixed forward anchors used when path dropout removes the path (and its near tokens). The
-        # arc lengths match `get_path_local(include_start=False)` so the fallback is in-distribution.
+        # arc lengths match `get_path_local(include_start=False)` (or the explicit `distances_m`),
+        # so the fallback is in-distribution.
+        self.local_path_distances_m = tuple(float(d) for d in local_path_distances_m) if local_path_distances_m else None
+        if self.local_path_distances_m is not None and len(self.local_path_distances_m) != self.local_path_points:
+            raise ValueError(
+                f"local_path_distances_m has {len(self.local_path_distances_m)} entries but "
+                f"local_path_points is {self.local_path_points}"
+            )
         fallback = torch.zeros(self.local_path_points, self.path_input_dim)
         for point_index in range(self.local_path_points):
-            distance = (point_index + 1) * self.local_path_horizon_m / max(self.local_path_points, 1)
+            if self.local_path_distances_m is not None:
+                distance = self.local_path_distances_m[point_index]
+            else:
+                distance = (point_index + 1) * self.local_path_horizon_m / max(self.local_path_points, 1)
             fallback[point_index, 0] = 1.0
             fallback[point_index, 3] = math.log1p(distance)
         self.register_buffer("local_path_fallback", fallback.reshape(-1), persistent=False)
@@ -167,7 +189,7 @@ class ActorCriticSRU(nn.Module):
         self.goal_block_width = 4
         self.near_info_prefix_dim = self.actor_proprioceptive_input_dim - self.goal_block_width
         self.critic_proprioceptive_input_dim = (
-            num_critic_obs - self.num_height_features - self.num_image_features * self.num_cameras - 1 - path_length
+            num_critic_obs - self.num_height_features - self.num_image_features * self.num_cameras - 1 - self.critic_path_length
         )
 
         assert self.actor_proprioceptive_input_dim == self.critic_proprioceptive_input_dim, (
@@ -221,7 +243,7 @@ class ActorCriticSRU(nn.Module):
             input_dim=path_input_dim,
             d_model=path_embed_dim,
             num_heads=4,
-            max_len=self.num_waypoints,
+            max_len=self.critic_num_waypoints,
         )
 
         # RNN memory modules (plain LSTM_SRU without attention)
@@ -379,7 +401,8 @@ class ActorCriticSRU(nn.Module):
             Path latent, shape (B, path_embed_dim) or unpadded (N, path_embed_dim).
         """
         leading_dims = path_obs.shape[:2]
-        flat_path = path_obs.reshape(-1, self.num_waypoints, self.path_input_dim)
+        num_waypoints = path_obs.shape[-1] // self.path_input_dim
+        flat_path = path_obs.reshape(-1, num_waypoints, self.path_input_dim)
         path_embed = path_net(flat_path)
         if batch_mode:
             path_embed = path_embed.view(*leading_dims, -1)
@@ -515,8 +538,8 @@ class ActorCriticSRU(nn.Module):
         height_obs = observations[..., -(height_start + self.num_height_features) : -height_start]
         image_list = self._extract_image_observations(observations)
 
-        path_obs = other_obs[..., -self.path_length :]
-        other_obs = other_obs[..., : -self.path_length]
+        path_obs = other_obs[..., -self.critic_path_length :]
+        other_obs = other_obs[..., : -self.critic_path_length]
 
         # Reshape tensors
         other_obs = other_obs.reshape(-1, self.critic_proprioceptive_input_dim)

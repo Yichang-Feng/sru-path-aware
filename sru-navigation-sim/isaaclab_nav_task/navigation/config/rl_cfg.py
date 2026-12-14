@@ -77,6 +77,21 @@ class RslRlPpoActorCriticCfg:
     """Lookahead of the local path term; used only for the fixed forward anchor that path dropout
     substitutes when it removes the path. Must match `path_aware.LOCAL_PATH_HORIZON_M`."""
 
+    local_path_distances_m: list[float] | None = None
+    """Explicit arc-length offsets of the local path points (metres), when they are not uniform.
+
+    Used by path dropout to build the forward-anchor fallback with the same distances as the
+    observation; `None` keeps the uniform `(i + 1) * local_path_horizon_m / local_path_points`
+    anchors. Must match the `distances_m` passed to `generated_path_local_reshaped`."""
+
+    critic_path_length: int | None = None
+    """Flattened length of the critic's path block when it differs from the actor's.
+
+    The actor-local-only layout (2026-12-14) gives the actor 6 local points (24 floats) while the
+    critic keeps the 15 global + 5 local block (80). `None` keeps one shared `path_length` for both,
+    which is the pre-2026-12-14 layout.
+    """
+
     # Action noise bounds, applied by ActorCriticSRU.update_distribution.
     # Left unbounded, log_std is pushed up by the entropy bonus with no restoring force: the B2W
     # run of 2026-11-23 reached std = 8.49 by iteration 3000, saturating tanh and making

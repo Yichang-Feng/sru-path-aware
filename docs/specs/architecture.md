@@ -177,10 +177,15 @@ maze 14 / non_maze 10 / stairs 12 / pits 7 / doors 5 块（具体分配由生成
   H_world，H_plan 保持干净；只有 `blocker_eligible=True` 的瓦片可投放，stairs/doors/pits 专用
   瓦片为 False。maze 内嵌楼梯允许在其它平地投放，但候选 footprint 不得覆盖 stair mask。
 - `GO2W_BLOCKER_MODE=episode_prop`：场景中为每个 env 创建一个 kinematic 0.6×0.6×0.8 m 方块。
+  方块投放现在服从 `block_probability` 课程：默认使用 path cfg 的 0.15→0.30；评测强制
+  `GO2W_BLOCKER_PROB_START=END=1` 时保持每局必投。2026-12-13 的从 0 训练使用
+  0.10→0.50 / 4000 轮，避免开局同时面对全部导航和全部 blocker。
   每次 path rebuild 后只在 eligible、无 stair/door/pit 的瓦片上选择路径中段点（距两端
   ≥2.5 m、路径长 ≥6 m）。候选必须满足：footprint 全部在 H_world free、单侧连续净空 ≥1.2 m，
-  并在加入 prop footprint 后通过 H_world cell A*（0.31 m body clearance）的前后点连通校验。
-  通过后 teleport 方块并同步标记相邻两段及 world blocker 坐标。
+  并在加入 prop footprint 后通过 H_world cell A*（0.31 m body clearance）的**局部前后点**与
+  **全程 spawn→goal** 两项连通校验；全程最多尝试 2 次，失败则本局不投放（2026-12-14：
+  局部 100% 但全程在体宽净空档只有 89%，不能只保证局部）。通过后 teleport 方块并同步标记
+  相邻两段及 world blocker 坐标。
 - 两种模式都要求 `GO2W_DETOUR_REWARD=1` 才能形成完整的 no-pay/no-punish/rejoin 训练语义；
   `GO2W_BLOCKER_MODE` 未设置时默认 `off`；若设为 static/prop 但 detour reward 未开启，
   环境构造直接报错，避免沿穿障路径 legacy 实时付款。
@@ -441,6 +446,10 @@ actor  = [proprio 16] [path 80] [image 2560]
 critic = [proprio 16] [path 80] [time 1] [height 3136] [image 2560]
 ```
 
+`GO2W_ACTOR_LOCAL_ONLY=1` 时 actor 的布局变成 `[proprio 16] [local path 24] [image 2560]`
+（总数 2600），critic 不变（5793）。`ActorCriticSRU` 用 `path_length`（actor）与
+`critic_path_length` 两个长度分别切片；PathEncoder 的 `max_len` 也随之不同（6 vs 20）。
+
 actor proprio 索引：
 
 ```
@@ -468,6 +477,29 @@ actor proprio 索引：
 v1.1 曾讨论加 2 维（1.5 m 处路径的 cos/sin），**被否决**：部署时单独给一个“1.5 m 处路径
 角度”既不直观也不可靠，而路径点已经在机体系里，角度可以从相对坐标推出来。朝向信息只用
 在一个纯训练期的奖励项里（§9.3）。
+
+### 5.4 actor-local-only 观测（opt-in，2026-12-14）
+
+`GO2W_ACTOR_LOCAL_ONLY=1` 时（默认关闭；只由 Go2W `PathAwareV1p6` 环境与
+`Go2WNavMDPORunnerPathAwareV1p6Cfg` 读取，Play/View/eval 继承同一开关）：
+
+| # | term | 维度 | policy | critic | 噪声 |
+|---|---|---:|---:|---:|---|
+| 1–5 | proprio（同 §5 表 1–5） | 16 | ✓ | ✓ | 同 §5 |
+| 6 | `target_path`（15 点全局） | 60 | **✗** | ✓ | 仅 policy 侧原本有噪声 |
+| 7 | `target_path_local` | 24（policy）/ 20（critic） | ✓ | ✓ | policy：6 点非均匀 `[0.4,0.8,1.2,2.0,3.0,4.5] m`，0.05 rad / 0.15 m / p 0.1；**critic：5 点 2 m，无噪声** |
+| 8–10 | time / height / depth | — | — | ✓ / ✓ | 同 §5 |
+| | **合计** | | **2600** | **5793** | |
+
+- actor 的 6 个局部点仍是图像 near query 的 6 个 token（`local_path_points = 6`）；
+- actor `PathEncoder.max_len = 6`，critic 仍为 20（`critic_path_length = 80`）；
+- path dropout 的 fallback 锚点按 `local_path_distances_m` 构造（方向 +x，`log(1+d)`）；
+- 旧 checkpoint 不兼容（actor 路径切片 80→24、PathEncoder 20→6）；exporter 从模块读取
+  `path_length`/`num_waypoints`/`local_path_points`，无需额外分支；
+- `GO2W_WORLD_PATH=1`（默认关闭）时 **critic** 的 `target_path` / `target_path_local` 改读
+  投放时的全程 H_world 路径（`WorldPathTracker`，无噪声；非 prop 回合回退 nominal）；actor 不变。
+- 依据：离线探针（`docs/reports/go2w_sru_architecture_diagnosis_2026-12-14.md`）显示 actor 的
+  全局路径注意力只有 0.5–31 % 且无行为收益，而 32 维 `path_embed` 旁路占首层输入 67 %。
 
 ---
 
@@ -551,6 +583,8 @@ path (80 = 20 点 × 4) ──► PathEncoder(d_model=32, heads=4, max_len=20) �
   B2W**，near/far 与 dropout 都开启。
 - 路径用自注意力编码器，输出 32 维隐向量，**旁路 RNN** 直接接到 MLP 输入端（路径不需要记忆，
   它是当前帧的静态地图）；RNN 只吃视觉 + 本体，所以记忆里存的是“我在哪、我在干什么”，不是地图。
+  `GO2W_ACTOR_LOCAL_ONLY=1` 时 actor 的 PathEncoder 只有 6 个 token（24 维局部路径），critic 仍为
+  20 个 token（80 维），两者通过 `path_length` / `critic_path_length` 分别切片。
 - `dropout = 0.2`，掩码在时序上保持一致（`SimpleConsistentDropout`）。
 - 动作噪声是可学习的 `log_std`（不是状态相关），`init_noise_std = 1.0`，`log_std_min = −2.5`，
   上界由 §8.3 的日程移动。
@@ -676,21 +710,39 @@ R3 的 `blocked_standstill_penalty` 权重为 0，`progress`/`lateral_movement` 
 | `progress_along_path` | 最近段 invalid 不实时付款；绕行 jump 后按真实位移结算 |
 | `heading_progress_to_path` | `relax_at_nearest=True` 时 `delta=0`，参照量跟随当前 `q` |
 | `blocked_standstill_penalty` | 权重 −1.5，仅 `standstill_active × relax` |
+
+**`GO2W_WORLD_PATH=1`（2026-12-14，changes 2/3，默认关闭）**：prop 回合在放置时已由全程 H_world
+A* 给出世界可行路径（投放门控复用同一次调用并把路径记入 `WorldPathTracker`）。开启后：
+
+- **critic** 的 `target_path` / `target_path_local` 改读该世界路径（无噪声；无 prop 回合回退到
+  nominal，形状与维度不变，actor 完全不变——它仍看 stale、带噪的本地路段，保持部署契约）；
+- `progress_along_path`、`path_deviation_penalty`、`heading_progress_to_path` 改以世界路径为参考
+  （连续付款；世界路径全段可行，所以没有 invalid/relax/settlement，`get_reward_relax_at_nearest`
+  对 active 回合返回 False）；
+- `rejoin_bonus` 对 active 回合置 0（连续付款已覆盖，避免重复支付）；`blocked_standstill_penalty`
+  仍按 nominal relax 生效（站在障碍区附近仍要罚）；
+- `MultiPath` 的 nominal 路径、R1 诊断、`Metrics/robot_goal/*` 仍照旧计算，只用于观测/日志。
 | `lateral_movement` | 权重仍 −0.02，但 relax 区乘 `(1-relax)`，横移免罚 |
 | `progress`（直连） | 权重仍 0.15，但 relax 区乘 `(1-relax)` |
+| `rejoin_bonus`（R4） | 配置权重 1.0；成功汇入后一次性 **+0.5/回合**（函数返回 `bonus/dt`，manager 再乘 dt）。触发条件：最近段 `nearest_passable` 由 False→True、blocked 持续 ≥2 步、且 `s_track` 已越过进入 blocked 时的弧长 +0.1 m；每回合最多一次，防振荡刷分 |
 
 `standstill_penalty` 的判据是**命令项上的 2 s 窗口**：净位移 < 0.25 m 且净偏航 < 0.3 rad
 （即 0.125 m/s / 0.15 rad/s），且不在目标圈内。奖励项只读 `standstill_active`。
 
 Phase 0 绕障诊断（2026-12-11）只增加观测量，不参与奖励：
 `Metrics/robot_goal/{paid_m_valid,paid_m_invalid,invalid_payment_share,blocked_step_frac,
-blocked_standstill_frac,detour_distance,rejoin,path_through_blocker_frac}` 分别记录最近段
+blocked_standstill_frac,detour_distance,rejoin,path_through_blocker_frac,
+jump_over_invalid_frac,jump_paid_m,unpaid_disp_m}` 分别记录最近段
 valid/invalid 的已付米数、
 invalid 付款占比、投影落在 relax 段的步数占比、其中的 standstill 占比、blocked 期间最大
 `d_path`，以及本回合是否从 relax 最近段回到非 relax 段。`blocked` 使用
 `relax_at_nearest`，与 Phase 1 的 heading/standstill 门控一致；付款分解仍使用
 `seg_passable`。当前旧注入机制下 `path_through_blocker_frac = mean(push_per_seg > 0)`；
 Phase 2 接入 world blocker mask 后改为真实路径穿障段占比。评测 JSON/Markdown 使用同一口径。
+`jump_over_invalid_frac` 是发生 jump-over-invalid 的决策步占比；`jump_paid_m` 是该 jump 实际
+付出的米数（`min(路径弧长进度, 真实位移+0.1, PAY_CAP)`，不是绕行总长度）；`unpaid_disp_m`
+是截至该步仍未结算的真实位移 credit 峰值。三者用于验证“blocked 停付 → 绕行 → 重逢结算”
+是否在训练中实际发生。
 评测汇总另报 `relax-blocked episode frac` 与 `path-blocker episode frac`：前者是策略实际
 投影进入 relax 邻域的比例，后者才表示路径确实包含 blocker（旧注入或物理 prop）。
 训练侧 `Metrics/robot_goal/blocked_episode` 也随之改为 `world_blocker_mask.any()`，不再只表示
@@ -1031,3 +1083,8 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **Detour safety fixes** | 未提交 | blocker 模式强制 `GO2W_DETOUR_REWARD=1`；episode prop 增加 blocker eligibility、单侧 1.2 m 净空、footprint 检查和 H_world A*；R2 增加 relax→strict 切换冻结；blocker 距离改用真实世界坐标（注入 waypoint/静态质心/prop centre）；episode prop 同步 per-env segment mask。见 §3.1、§4、§9。 |
 | **Store-path anchor regression fix** | 未提交 | `_store_path` 用 `path.prm` 转换 blocker anchor，修复旧 inject/static 首次 rebuild 的 `NameError`；新增非空 `blocker_anchor_h` 回归测试。修复后重跑 Phase 1 A/B 与 static smoke。见 §4.5、§13。 |
 | **v1.8-rev21** | — | **A* 默认模式改为 `prm_only`**：不设 `GO2W_ASTAR_MODE` 时禁止网格 A* 兜底，失败 episode 在 reset 成对重抽 spawn+goal（默认 `GO2W_ASTAR_PRM_ONLY_RESAMPLE_TRIES = 32`），耗尽报错，不把直线兜底放进 rollout；`GO2W_ASTAR_MODE=grid_fallback` 显式恢复旧行为。评测若不想被单局不可规划 abort，需显式设 `grid_fallback`。`astar_mode()` 默认值单测改为显式设置两种模式，既有的 grid-fallback 测试显式设回 `grid_fallback`。见 §4.2、§4.7、§11。 |
+| **Phase 3 R4 rejoin bonus + settlement diagnostics** | 未提交 | 新增 `rejoin_bonus`：最近段 `nearest_passable` invalid→valid、blocked ≥2 步且 `s_track` 越过 entry+0.1 m 时一次性 +0.5/回合（每回合最多一次）；新增 `Metrics/robot_goal/{jump_over_invalid_frac,jump_paid_m,unpaid_disp_m}` 与 eval 同名字段。2026-12-12 forced-prop 400 局发现 222 个 blocker&near 回合仅结算 0.1 m、`unpaid_disp_m` 中位 4.13 m：R1 在 blocked 段仍 ratchet `s_reward`，导致 rejoin 时弧长已被记作付过。现在 detour 分支只在 `payable` 步推进 paid frontier；settlement 在“跨 invalid interior 的投影跳变”或“paid frontier 后方仍有未付弧长的 invalid→valid 小步 rejoin”时触发。eval Markdown 直接报 near n、结算 episode 比例、每局实付和未结算位移。见 §9.1 |
+| **Episode-prop probability curriculum** | 未提交 | 2026-12-13 从 0 的 settlefix run 在 2000 轮检测到完成率 0.22→0.13、timeout 0.25→0.46、rejoin 0.29→0.16，删除碰撞未上升，判定为过早持续物理 blocker 导致的保守失败退出。`episode_prop` 不再无条件投放，改为复用 `block_prob_start/end/ramp_iters` 做逐局概率课程；默认 0.15→0.30，强制评测仍设 1→1。见 §3.1、§14 |
+| **World-valid reference path (changes 2/3)** | 未提交 | `GO2W_WORLD_PATH=1`（默认关闭）：prop 投放时保存全程 H_world A* 路径到 `WorldPathTracker`；critic 的 global/local path 观测改读该路径（无噪声，非 prop 回合回退 nominal）；`progress_along_path`/`path_deviation_penalty`/`heading_progress_to_path` 改以世界路径为参考（连续付款），active 回合 `rejoin_bonus=0`、`get_reward_relax_at_nearest=False`；actor 与部署契约不变。单测：tracker 进度/编码、世界 A* 返回路径、critic term 切换、默认关闭语义。见 §4、§5.4、§9、§14 |
+| **Episode-prop full-route gate** | 未提交 | 投放检查从“局部前后点连通”扩展为“局部 + 全程 spawn→goal H_world A*（0.31 m clearance）”：2026-12-14 实测已投放 prop 的回合局部 100%、全程仅 89%（0.2 m 档 97%、几何连通 97.8%），失败来自路线其余窄点；全程每局最多尝试 2 次，失败不投放。门控后复测：投放率 350/720 = 48.6%（门控前 62.6%），已投放样本的全程 A* 在 0.31–0 m 全部阈值下 100%。prop 密度下降约 22%，可用 `block_prob_end` 0.50→~0.62 补偿，不需要备用 env。新增单测：宽走廊 + 别处 0.4 m 窄缝 → 不投放。见 §3.1 |
+| **Actor-local-only observations** | 未提交 | `GO2W_ACTOR_LOCAL_ONLY=1`（默认关闭，仅 Go2W PathAwareV1p6）：actor 删除 15 点全局路径，改为 6 个非均匀局部点 `distances_m=[0.4,0.8,1.2,2.0,3.0,4.5]`（24 维，仍作 6 个 near query），critic 保留 60 维全局路径且其局部路径改为无噪声 5 点 2 m。`ActorCriticSRU` 新增 `critic_path_length` / `local_path_distances_m`，actor/critic 的 PathEncoder max_len 分别为 6 / 20，path-dropout fallback 按显式距离构造；`get_path_local`/`generated_path_local_reshaped` 支持 `distances_m`。维度 policy 2600 / critic 5793，旧 checkpoint 不兼容。依据：离线探针显示 actor 全局路径注意力 0.5–31 % 且无行为收益、32 维旁路占首层输入 67 %。见 §5.2、§5.4、§7 |

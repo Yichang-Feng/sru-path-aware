@@ -364,6 +364,9 @@ class EpisodeTracker:
         self._dist_block_min = torch.full((n,), float("inf"), device=self.unwrapped.device)
         self._blocked_seen = torch.zeros(n, dtype=torch.bool, device=self.unwrapped.device)
         self._rejoined = torch.zeros(n, device=self.unwrapped.device)
+        self._jump_steps = torch.zeros(n, device=self.unwrapped.device)
+        self._jump_paid_m = torch.zeros(n, device=self.unwrapped.device)
+        self._unpaid_disp_m = torch.zeros(n, device=self.unwrapped.device)
         self._pitch = [[] for _ in range(n)]
         self._head_err0 = torch.full((n,), float("nan"), device=self.unwrapped.device)
         self._path_pts = None
@@ -421,6 +424,12 @@ class EpisodeTracker:
         self._paid_m += torch.where(live, path_progress.clamp(min=0.0), torch.zeros_like(path_progress))
         pm = cmd.paths_manager
         paid_valid, paid_invalid = pm.get_last_paid_breakdown()
+        jump_over_invalid, jump_paid, unpaid_disp = pm.get_last_settlement_diagnostics()
+        self._jump_steps += (jump_over_invalid & live).float()
+        self._jump_paid_m += torch.where(live, torch.clamp(jump_paid, min=0.0), torch.zeros_like(jump_paid))
+        self._unpaid_disp_m = torch.maximum(
+            self._unpaid_disp_m, torch.where(live, unpaid_disp, torch.zeros_like(unpaid_disp))
+        )
         nearest_passable = pm.get_nearest_passable()
         blocked_now = pm.get_relax_at_nearest() & live
         self._paid_m_valid += torch.where(
@@ -578,6 +587,10 @@ class EpisodeTracker:
                     else None
                 ),
                 "rejoined": bool(self._rejoined[env_id] > 0.0),
+                "jump_steps": int(self._jump_steps[env_id]),
+                "jump_over_invalid_frac": float(self._jump_steps[env_id]) / max(steps, 1),
+                "jump_paid_m": float(self._jump_paid_m[env_id]),
+                "unpaid_disp_m": float(self._unpaid_disp_m[env_id]),
                 "pitch_p95_deg": float(np.percentile(self._pitch[env_id], 95) * 180.0 / np.pi)
                 if self._pitch[env_id]
                 else float("nan"),
@@ -678,6 +691,9 @@ class EpisodeTracker:
         self._dist_block_min[env_id] = float("inf")
         self._blocked_seen[env_id] = False
         self._rejoined[env_id] = 0.0
+        self._jump_steps[env_id] = 0.0
+        self._jump_paid_m[env_id] = 0.0
+        self._unpaid_disp_m[env_id] = 0.0
         self._pitch[env_id] = []
         self._head_err0[env_id] = float("nan")
 
@@ -730,6 +746,7 @@ def summarise(records):
             "blocked_frac": len(blocked_rows) / n,
             "blocker_episode_frac": len(blocker_rows) / n,
             "near_blocker_episode_frac": len(near_blocker_rows) / n,
+            "near_blocker_n": len(near_blocker_rows),
             "paid_m_valid": statistics.median(r["paid_m_valid"] for r in near_blocker_rows)
             if near_blocker_rows
             else float("nan"),
@@ -769,6 +786,27 @@ def summarise(records):
             if near_blocker_rows
             else float("nan"),
             "rejoin_frac": sum(1 for r in near_blocker_rows if r["rejoined"]) / len(near_blocker_rows)
+            if near_blocker_rows
+            else float("nan"),
+            "jump_paid_m": sum(r["jump_paid_m"] for r in near_blocker_rows)
+            if near_blocker_rows
+            else float("nan"),
+            "jump_episode_frac": (
+                sum(1 for r in near_blocker_rows if r["jump_steps"] > 0) / len(near_blocker_rows)
+                if near_blocker_rows
+                else float("nan")
+            ),
+            "jump_paid_m_per_episode": (
+                sum(r["jump_paid_m"] for r in near_blocker_rows) / len(near_blocker_rows)
+                if near_blocker_rows
+                else float("nan")
+            ),
+            "jump_over_invalid_frac": statistics.median(
+                r["jump_over_invalid_frac"] for r in near_blocker_rows
+            )
+            if near_blocker_rows
+            else float("nan"),
+            "unpaid_disp_m": statistics.median(r["unpaid_disp_m"] for r in near_blocker_rows)
             if near_blocker_rows
             else float("nan"),
         }
@@ -1300,8 +1338,8 @@ def main():
                 "",
                 "## Blocked / payment diagnostics",
                 "",
-                "| bucket | relax-blocked episode frac | path-blocker episode frac | path-blocker-near episode frac | path-through-blocker seg frac p50 | invalid payment share | paid valid m/step | paid invalid m/step | blocked step frac | blocked standstill frac | detour distance p50 / p90 | rejoin frac |",
-                "|---|---|---|---|---|---|---|---|---|---|---|---|",
+                "| bucket | relax-blocked episode frac | path-blocker episode frac | path-blocker-near episode frac | path-blocker-near n | path-through-blocker seg frac p50 | invalid payment share | paid valid m/step | paid invalid m/step | blocked step frac | blocked standstill frac | detour distance p50 / p90 | rejoin frac | settlement episode frac | settlement paid m/episode | unpaid displacement p50 |",
+                "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
             ]
         )
         for key in ["all"] + [t for t in TILE_NAMES if t in summary]:
@@ -1349,11 +1387,26 @@ def main():
                 if math.isnan(row["blocked_step_frac"])
                 else f"{row['blocked_step_frac']:.3f}"
             )
+            settlement_episode = (
+                "nan"
+                if math.isnan(row["jump_episode_frac"])
+                else f"{row['jump_episode_frac']:.3f}"
+            )
+            settlement_paid = (
+                "nan"
+                if math.isnan(row["jump_paid_m_per_episode"])
+                else f"{row['jump_paid_m_per_episode']:.3f}"
+            )
+            unpaid_disp = (
+                "nan" if math.isnan(row["unpaid_disp_m"]) else f"{row['unpaid_disp_m']:.2f}"
+            )
             lines.append(
                 f"| {key} | {row['blocked_frac']:.3f} | {row['blocker_episode_frac']:.3f} | "
-                f"{row['near_blocker_episode_frac']:.3f} | {path_blocker} | {invalid_share} | "
+                f"{row['near_blocker_episode_frac']:.3f} | {row['near_blocker_n']} | "
+                f"{path_blocker} | {invalid_share} | "
                 f"{paid_valid} | {paid_invalid} | {blocked_step} | {standstill} | "
-                f"{detour_p50} / {detour_p90} | {rejoin} |"
+                f"{detour_p50} / {detour_p90} | {rejoin} | {settlement_episode} | "
+                f"{settlement_paid} | {unpaid_disp} |"
             )
         os.makedirs(os.path.dirname(args_cli.out) or ".", exist_ok=True)
         with open(args_cli.out, "w") as f:

@@ -38,6 +38,20 @@ def set_path_curriculum_iteration(iteration: int) -> None:
     _PATH_CURRICULUM_ITERATION = int(iteration)
 
 
+def path_curriculum_iteration() -> int:
+    """Return the approximate training iteration shared by path-distribution curricula."""
+    return _PATH_CURRICULUM_ITERATION
+
+
+def blocker_probability(path_cfg: GlobalPathConfig) -> float:
+    """Return the ramped blocker probability configured on a path pipeline."""
+    ramp = max(1, int(path_cfg.block_prob_ramp_iters))
+    progress = min(max(path_curriculum_iteration() / ramp, 0.0), 1.0)
+    return float(path_cfg.block_prob_start) + (
+        float(path_cfg.block_prob_end) - float(path_cfg.block_prob_start)
+    ) * progress
+
+
 # --- A* fallback policy ---
 A_STAR_MODE_GRID_FALLBACK: str = "grid_fallback"
 A_STAR_MODE_PRM_ONLY: str = "prm_only"
@@ -269,6 +283,13 @@ class MultiPath:
         )
         self._last_paid_valid: torch.Tensor = torch.zeros((num_envs,), dtype=torch.float32, device=self.device)
         self._last_paid_invalid: torch.Tensor = torch.zeros((num_envs,), dtype=torch.float32, device=self.device)
+        # R1 settlement diagnostics: which steps jumped over an invalid stretch, how many metres
+        # that jump actually paid, and how much displacement credit is still stranded.
+        self._last_jump_over_invalid: torch.Tensor = torch.zeros(
+            (num_envs,), dtype=torch.bool, device=self.device
+        )
+        self._last_jump_paid: torch.Tensor = torch.zeros((num_envs,), dtype=torch.float32, device=self.device)
+        self._last_unpaid_disp: torch.Tensor = torch.zeros((num_envs,), dtype=torch.float32, device=self.device)
         self._block_vertex_index: torch.Tensor = torch.full(
             (num_envs,), -1, dtype=torch.long, device=self.device
         )
@@ -436,6 +457,15 @@ class MultiPath:
     def get_last_paid_breakdown(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Return `(paid_m_valid, paid_m_invalid)` for the most recent `_v2_path_metrics` call."""
         return self._last_paid_valid, self._last_paid_invalid
+
+    def get_last_settlement_diagnostics(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return `(jump_over_invalid, jump_paid_m, unpaid_disp_m)` for the latest step.
+
+        `jump_paid_m` is the part of this step's `progress` that was paid by the
+        `jump_over_invalid` settlement; `unpaid_disp_m` is the displacement credit still waiting
+        for a rejoin. Both are observation-only.
+        """
+        return self._last_jump_over_invalid, self._last_jump_paid, self._last_unpaid_disp
 
     def get_block_distance(self) -> torch.Tensor:
         """XY distance from each robot to its injected blocker waypoint, or `inf` without one."""
@@ -705,6 +735,9 @@ class MultiPath:
                 ),
             )
 
+        self._last_jump_over_invalid = jump_over_invalid
+        self._last_jump_paid = torch.where(jump_over_invalid, progress, torch.zeros_like(progress))
+        self._last_unpaid_disp = self._unpaid_disp
         self.s_reward = torch.maximum(self.s_reward, s_track_new)
         self.s_track = s_track_new
         self._last_idx_glob = idx_glob
@@ -750,6 +783,11 @@ class MultiPath:
 
         num_seg = seg_lens.shape[1]
         idx_track = (cum_end < self.s_track.unsqueeze(1)).sum(dim=1).clamp(max=num_seg - 1)
+        gate = self.seg_gate.gather(1, idx_glob.unsqueeze(1)).squeeze(1)
+        nearest_passable = self.seg_passable.gather(1, idx_glob.unsqueeze(1)).squeeze(1)
+        # Test doubles may bypass `__init__`; the first call has no prior nearest segment and must
+        # not manufacture a rejoin event.
+        previous_passable = getattr(self, "_last_nearest_passable", torch.ones_like(nearest_passable))
         vc = torch.cat(
             [
                 torch.zeros((seg_lens.shape[0], 1), device=seg_lens.device),
@@ -763,15 +801,25 @@ class MultiPath:
             vc.gather(1, hi.unsqueeze(1))
             - vc.gather(1, (lo + 1).clamp(max=num_seg).unsqueeze(1))
         ).squeeze(1).clamp(min=0)
-        jump_over_invalid = (n_valid_interior <= 0) & ((s_glob - self.s_track).abs() > sync_rate)
+        projection_jump = (s_glob - self.s_track).abs() > sync_rate
+        # A settlement starts either when the projection crosses a no-passable interior in one
+        # step, or when the nearest segment changes invalid -> valid while the paid frontier is
+        # still behind the robot. The latter must not require a large projection jump: robots
+        # usually rejoin the path gradually, so a `SYNC_RATE`-sized final correction is still the
+        # settlement event that releases the displacement accumulated while blocked.
+        crossed_invalid_interior = (n_valid_interior <= 0) & projection_jump
+        rejoined_with_unpaid_arc = (
+            ~previous_passable
+            & nearest_passable
+            & ((s_glob - self.s_reward) > eps)
+        )
+        jump_over_invalid = crossed_invalid_interior | rejoined_with_unpaid_arc
 
         rate = torch.where(
             jump_over_invalid, torch.full_like(s_glob, 1.0e9), torch.full_like(s_glob, sync_rate)
         )
         s_track_new = self.s_track + torch.clamp(s_glob - self.s_track, min=-rate, max=rate)
 
-        gate = self.seg_gate.gather(1, idx_glob.unsqueeze(1)).squeeze(1)
-        nearest_passable = self.seg_passable.gather(1, idx_glob.unsqueeze(1)).squeeze(1)
         payable = (
             ((s_glob - s_track_new).abs() <= cont_tol)
             & (d_glob <= gate)
@@ -805,7 +853,16 @@ class MultiPath:
                 ),
             )
 
-        self.s_reward = torch.maximum(self.s_reward, s_track_new)
+        self._last_jump_over_invalid = jump_over_invalid
+        self._last_jump_paid = torch.where(jump_over_invalid, progress, torch.zeros_like(progress))
+        self._last_unpaid_disp = self._unpaid_disp
+        # R1's paid frontier must stop at the invalid segment. Ratcheting it while blocked made the
+        # eventual `s_track_new - s_reward` advance look already paid, so the real detour metres
+        # could never settle (measured: 0.1 m paid and 4.1 m stranded over 222 forced blocker
+        # episodes). Only a payable step may move the paid frontier.
+        self.s_reward = torch.where(
+            payable, torch.maximum(self.s_reward, s_track_new), self.s_reward
+        )
         self.s_track = s_track_new
         self._last_idx_glob = idx_glob
         self._last_advance = advance
@@ -830,6 +887,7 @@ class MultiPath:
         num_points: Optional[int] = None,
         include_start: bool = True,
         raw_log_distance: bool = False,
+        distances_m: Optional[list[float]] = None,
     ) -> torch.Tensor:
         """`(num_envs, num_points, 4)` body-frame path from the tracker forward `horizon_m` metres.
 
@@ -842,23 +900,33 @@ class MultiPath:
         on the robot, whose direction is degenerate (`[-0.05, 0.03, 0.998]` on a straight path). The
         last sample stays at `horizon_m` in both modes, which `heading_progress_to_path` relies on.
 
+        `distances_m` samples explicit arc-length offsets instead of the uniform spacing (the
+        actor-local-only layout uses `[0.4, 0.8, 1.2, 2.0, 3.0, 4.5]` so the near field keeps its
+        0.4 m resolution while the mid field reaches 4.5 m). `horizon_m`/`num_points`/`include_start`
+        are then ignored.
+
         `raw_log_distance=True` returns `log(1 + d)` instead of dividing it by the largest log
         distance in the row. The query token shares `info_proj` with the goal command, whose distance
         slot is raw `log(1 + d)` (`goal_commands.py::_update_command`); the normalised value would be
         a different scale in the same slot.
         """
-        num_points = num_points or self.size_path
+        if distances_m is not None and len(distances_m) > 0:
+            offsets = torch.as_tensor(list(distances_m), dtype=torch.float32, device=self.device).unsqueeze(0)
+            num_points = int(offsets.shape[1])
+        else:
+            num_points = num_points or self.size_path
+            if include_start:
+                fraction = torch.linspace(0.0, 1.0, num_points, device=self.device)
+            else:
+                fraction = (
+                    torch.arange(1, num_points + 1, device=self.device, dtype=torch.float32) / num_points
+                )
+            offsets = (fraction * horizon_m).unsqueeze(0)
         if self._last_inv_pos is None:
             return torch.zeros((self.num_envs, num_points, 4), dtype=torch.float32, device=self.device)
 
         dense_b = transform_points(self.paths_dense_w, self._last_inv_pos, self._last_inv_rot)  # (B, M, 3)
-        if include_start:
-            fraction = torch.linspace(0.0, 1.0, num_points, device=self.device)
-        else:
-            fraction = (
-                torch.arange(1, num_points + 1, device=self.device, dtype=torch.float32) / num_points
-            )
-        targets = self.s_track.unsqueeze(1) + (fraction * horizon_m).unsqueeze(0)
+        targets = self.s_track.unsqueeze(1) + offsets
         idx = torch.searchsorted(self.cum_dense.contiguous(), targets.contiguous()).clamp(1, self.num_dense - 1)
         i1 = idx
         i0 = idx - 1
@@ -1146,9 +1214,7 @@ class GlobalPath:
 
     def _block_probability(self) -> float:
         """Ramped probability of injecting a blocking event (0.15 -> 0.30 over `block_prob_ramp_iters`)."""
-        ramp = max(1, self.cfg.block_prob_ramp_iters)
-        progress = min(max(_PATH_CURRICULUM_ITERATION / ramp, 0.0), 1.0)
-        return self.cfg.block_prob_start + (self.cfg.block_prob_end - self.cfg.block_prob_start) * progress
+        return blocker_probability(self.cfg)
 
     def smooth_path_los_with_indices(self, path: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """`smooth_path_los`, also returning which nodes of `path` each kept point came from.
@@ -1541,3 +1607,152 @@ class GlobalPath:
         if self.cfg.n_waypoints > 0 and print_wp:
             waypoint_coords = [self.prm.nodes[idx] for idx in self.waypoints]
             print("Waypoints (bin coords):", waypoint_coords)
+
+
+class WorldPathTracker:
+    """Privileged per-episode H_world reference path (2026-12-14, changes 2/3).
+
+    The full spawn->goal cell-A* route on H_world with the placed episode prop's footprint is
+    recorded at placement time (`set`). The actor never sees it; the critic's path observations and
+    the progress/deviation/heading rewards use it on prop episodes (`active=True`). Inactive
+    episodes fall back to the nominal path at every call site, so both layouts share one code path.
+
+    Progress uses the same rate limit and per-step cap as the nominal v2 tracker: the projection is
+    followed at most `SYNC_RATE` m/step and credit is paid at most `PAY_CAP` m/step, so a U-shaped
+    detour cannot bank metres it never walked. The world path is always passable, so there is no
+    invalid/relax/settlement machinery here - continuous payment is the intended teacher signal.
+    """
+
+    def __init__(self, num_envs: int, max_points: int, device: torch.device):
+        self.num_envs = int(num_envs)
+        self.max_points = int(max_points)
+        self.device = device
+        self.points_w = torch.zeros((self.num_envs, self.max_points, 3), dtype=torch.float32, device=device)
+        self.mask = torch.zeros((self.num_envs, self.max_points), dtype=torch.bool, device=device)
+        self.cum = torch.zeros((self.num_envs, self.max_points), dtype=torch.float32, device=device)
+        self.active = torch.zeros((self.num_envs,), dtype=torch.bool, device=device)
+        self.s_track = torch.zeros((self.num_envs,), dtype=torch.float32, device=device)
+        self.s_reward = torch.zeros((self.num_envs,), dtype=torch.float32, device=device)
+        self.distance = torch.full((self.num_envs,), float("inf"), dtype=torch.float32, device=device)
+        self.progress = torch.zeros((self.num_envs,), dtype=torch.float32, device=device)
+        self._last_inv_pos: Optional[torch.Tensor] = None
+        self._last_inv_rot: Optional[torch.Tensor] = None
+
+    def reset(self, env_ids) -> None:
+        if isinstance(env_ids, torch.Tensor):
+            if env_ids.numel() == 0:
+                return
+            ids = env_ids.to(self.device, dtype=torch.long)
+        else:
+            ids = torch.as_tensor(list(env_ids), device=self.device, dtype=torch.long)
+            if ids.numel() == 0:
+                return
+        self.active[ids] = False
+        self.mask[ids] = False
+        self.s_track[ids] = 0.0
+        self.s_reward[ids] = 0.0
+        self.distance[ids] = float("inf")
+        self.progress[ids] = 0.0
+
+    def set(self, env_id: int, points_w: torch.Tensor) -> None:
+        """Record one env's world-frame reference path, `(M, 3)`, and activate it."""
+        points = points_w.to(self.device, dtype=torch.float32)
+        count = min(int(points.shape[0]), self.max_points)
+        if count < 2:
+            self.active[env_id] = False
+            return
+        self.points_w[env_id, :count] = points[:count]
+        self.mask[env_id] = False
+        self.mask[env_id, :count] = True
+        seg = torch.norm(points[1:count] - points[: count - 1], dim=-1)
+        self.cum[env_id, 0] = 0.0
+        self.cum[env_id, 1:count] = torch.cumsum(seg, dim=0)
+        if count < self.max_points:
+            self.cum[env_id, count:] = self.cum[env_id, count - 1]
+        self.s_track[env_id] = 0.0
+        self.s_reward[env_id] = 0.0
+        self.distance[env_id] = float("inf")
+        self.progress[env_id] = 0.0
+        self.active[env_id] = True
+
+    def update(self, inverse_pos: torch.Tensor, inverse_rot: torch.Tensor, robot_pos_w: torch.Tensor) -> None:
+        """Project every env onto its reference path and pay the advance. Call once per sim step."""
+        self._last_inv_pos = inverse_pos
+        self._last_inv_rot = inverse_rot
+        self.progress = torch.zeros_like(self.progress)
+        pts = self.points_w[..., :2]
+        a = pts[:, :-1]
+        b = pts[:, 1:]
+        seg = b - a
+        lens = torch.norm(seg, dim=-1) + EPS
+        valid = self.mask[:, :-1] & self.mask[:, 1:]
+        robot = robot_pos_w[:, None, :2]
+        t = (-torch.sum((robot - a) * seg, dim=-1) / (lens**2)).clamp(0.0, 1.0)
+        proj = a + t.unsqueeze(-1) * seg
+        dist = torch.norm(robot - proj, dim=-1)
+        dist = torch.where(valid, dist, torch.full_like(dist, float("inf")))
+        best_d, best_i = torch.min(dist, dim=1)
+        best_lens = lens.gather(1, best_i.unsqueeze(1)).squeeze(1)
+        best_t = t.gather(1, best_i.unsqueeze(1)).squeeze(1)
+        # `cum[i]` is the arc length at point i, i.e. the start of segment i.
+        prev_cum = self.cum.gather(1, best_i.unsqueeze(1)).squeeze(1)
+        s_glob = prev_cum + best_t * best_lens
+        active = self.active
+        self.distance = torch.where(active, best_d, torch.full_like(best_d, float("inf")))
+        s_track_new = self.s_track + (s_glob - self.s_track).clamp(-SYNC_RATE, SYNC_RATE)
+        advance = (s_track_new - self.s_reward).clamp(min=0.0, max=PAY_CAP)
+        self.progress = torch.where(active, advance, torch.zeros_like(advance))
+        self.s_reward = torch.where(active, torch.maximum(self.s_reward, s_track_new), self.s_reward)
+        self.s_track = torch.where(active, s_track_new, self.s_track)
+
+    def _sample(self, s: torch.Tensor) -> torch.Tensor:
+        """Sample the path at arc lengths `s` `(B, N)`, clamped to the path ends."""
+        s = s.clamp(min=0.0)
+        idx = torch.searchsorted(self.cum, s.contiguous(), right=True)
+        # The padded tail repeats the final arc length, so `searchsorted(right=True)` lands past
+        # the valid points at `s = L`. Clamp to the last real segment.
+        counts = self.mask.sum(dim=1).clamp(min=2)
+        idx = torch.minimum(idx, (counts - 1).unsqueeze(1).expand_as(idx)).clamp(min=1)
+        i0 = idx - 1
+        i1 = idx
+        c0 = self.cum.gather(1, i0)
+        c1 = self.cum.gather(1, i1)
+        w = ((s - c0) / (c1 - c0 + 1e-9)).clamp(0.0, 1.0).unsqueeze(-1)
+        p0 = self.points_w.gather(1, i0.unsqueeze(-1).expand(-1, -1, 3))
+        p1 = self.points_w.gather(1, i1.unsqueeze(-1).expand(-1, -1, 3))
+        return p0 + w * (p1 - p0)
+
+    def _encode(self, s: torch.Tensor, raw_log_distance: bool) -> torch.Tensor:
+        if self._last_inv_pos is None:
+            return torch.zeros((*s.shape, 4), dtype=torch.float32, device=self.device)
+        body = transform_points(self._sample(s), self._last_inv_pos, self._last_inv_rot)
+        d = torch.norm(body, dim=-1, keepdim=True) + 1e-9
+        log_distance = torch.log(d + 1.0)
+        if raw_log_distance:
+            distance_feature = log_distance
+        else:
+            max_log = torch.clamp(log_distance.max(dim=1, keepdim=True)[0], min=1e-9)
+            distance_feature = log_distance / max_log
+        return torch.cat([body / d, distance_feature], dim=-1)
+
+    def encode_global(self, num_points: int = 15) -> torch.Tensor:
+        """`(B, N, 4)` body-frame route, direction + row-normalised log distance (nominal encoding)."""
+        count = self.mask.sum(dim=1).clamp(min=2)
+        total = self.cum.gather(1, (count - 1).unsqueeze(1))
+        fraction = torch.linspace(0.0, 1.0, num_points, device=self.device)
+        return self._encode(fraction.unsqueeze(0) * total, raw_log_distance=False)
+
+    def encode_local(
+        self,
+        horizon_m: float,
+        num_points: int,
+        include_start: bool,
+        raw_log_distance: bool,
+    ) -> torch.Tensor:
+        """`(B, N, 4)` body-frame near segment starting at the tracked arc length."""
+        if include_start:
+            fraction = torch.linspace(0.0, 1.0, num_points, device=self.device)
+        else:
+            fraction = torch.arange(1, num_points + 1, device=self.device, dtype=torch.float32) / num_points
+        s = self.s_track.unsqueeze(1) + (fraction * horizon_m).unsqueeze(0)
+        return self._encode(s, raw_log_distance=raw_log_distance)

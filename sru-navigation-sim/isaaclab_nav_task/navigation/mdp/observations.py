@@ -533,6 +533,40 @@ def generated_path_reshaped(
     return path
 
 
+def generated_path_world_reshaped(
+    env: ManagerBasedRLEnv, command_name: str = "robot_goal", flatten: bool = False
+) -> torch.Tensor:
+    """The privileged world-valid route for the critic (2026-12-14, changes 2/3).
+
+    Same encoding as `generated_path_reshaped` (body-frame direction + row-normalised log
+    distance), but on prop episodes it returns the full spawn->goal H_world A* route recorded at
+    placement. Non-prop episodes fall back to the nominal path, so the shapes and semantics stay
+    identical. The actor never reads this term.
+    """
+    goal_cmd_generator: RobotNavigationGoalCommand = env.command_manager._terms[command_name]
+    path = goal_cmd_generator.get_reward_path_tensor()
+    return path.flatten(start_dim=1) if flatten else path
+
+
+def generated_path_local_world_reshaped(
+    env: ManagerBasedRLEnv,
+    command_name: str = "robot_goal",
+    flatten: bool = True,
+    horizon_m: float = 2.0,
+    num_points: int | None = None,
+    include_start: bool = True,
+    raw_log_distance: bool = False,
+) -> torch.Tensor:
+    """Local near segment of the privileged world-valid route (critic side, changes 2/3)."""
+    goal_cmd_generator: RobotNavigationGoalCommand = env.command_manager._terms[command_name]
+    if num_points is None:
+        num_points = goal_cmd_generator.get_reward_path_tensor().shape[1]
+    path = goal_cmd_generator.get_reward_path_local(
+        horizon_m, num_points, include_start, raw_log_distance
+    )
+    return path.flatten(start_dim=1) if flatten else path
+
+
 def generated_path_local_reshaped(
     env: ManagerBasedRLEnv,
     command_name: str = "robot_goal",
@@ -541,6 +575,7 @@ def generated_path_local_reshaped(
     num_points: int | None = None,
     include_start: bool = True,
     raw_log_distance: bool = False,
+    distances_m: list[float] | None = None,
 ) -> torch.Tensor:
     """The *local* path ahead of the robot, in body frame, encoded like `generated_path_reshaped`.
 
@@ -557,12 +592,16 @@ def generated_path_local_reshaped(
         include_start: Whether the first sample sits on the robot. `False` starts at
             `horizon_m / num_points`, avoiding the degenerate direction at zero distance.
         raw_log_distance: Keep `log(1 + d)` instead of normalising by the row's largest value.
+    distances_m: Explicit arc-length offsets, when the points are not uniformly spaced. Overrides
+        `horizon_m`/`num_points`; `include_start` is ignored (the offsets are absolute).
 
     Returns:
         `(num_envs, num_waypoints, 4)`, or `(num_envs, num_waypoints * 4)` when flattened.
     """
     goal_cmd_generator: RobotNavigationGoalCommand = env.command_manager._terms[command_name]
-    path = goal_cmd_generator.get_path_local(horizon_m, num_points, include_start, raw_log_distance)
+    path = goal_cmd_generator.get_path_local(
+        horizon_m, num_points, include_start, raw_log_distance, distances_m
+    )
     if flatten:
         return path.flatten(start_dim=1)
     return path

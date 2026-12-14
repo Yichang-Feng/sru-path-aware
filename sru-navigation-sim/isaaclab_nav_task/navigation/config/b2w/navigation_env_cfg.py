@@ -156,6 +156,18 @@ class B2WRewardsCfg(RewardsCfg):
         weight=-1.5 if detour_reward_enabled() else 0.0,
         params={"command_name": "robot_goal"},
     )
+    # R4: small once-per-episode bonus after actually advancing past a blocked segment.
+    # 0.5 is deliberately small next to the 1.2/m path progress and the -50 collision cost.
+    rejoin_bonus = RewTerm(
+        func=mdp.rejoin_bonus,
+        weight=1.0,
+        params={
+            "command_name": "robot_goal",
+            "bonus": 0.5,
+            "min_block_steps": 2,
+            "min_advance_m": 0.1,
+        },
+    )
     # Heading potential towards the path tangent (see `mdp.heading_progress_to_path`). Without it the
     # only heading gradient in the table points at the *goal*, and a path that starts behind the robot
     # gives it no reason to turn (P0 D4/D5: 120-180 deg episodes freeze 15-30x more than aligned ones).

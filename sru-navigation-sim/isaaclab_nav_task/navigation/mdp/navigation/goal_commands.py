@@ -44,10 +44,12 @@ from isaaclab_nav_task.terrains.terrain_constants import VERTICAL_SCALE
 from .path_generator import (
     A_STAR_MODE_PRM_ONLY,
     MultiPath,
+    WorldPathTracker,
     astar_mode,
     set_path_curriculum_iteration,
+    blocker_probability,
 )
-from .detour_reward import episode_blocker_prop_enabled
+from .detour_reward import episode_blocker_prop_enabled, world_path_enabled
 from .prm import MultiPRM
 
 if TYPE_CHECKING:
@@ -471,12 +473,36 @@ def window_displacement(
     return displacement, torch.abs(dyaw)
 
 
-def select_episode_blocker_vertex(gp, path_h, path_w) -> int | None:
-    """Choose a path vertex with a free prop footprint and a ≥1.2 m side detour.
+EPISODE_BLOCKER_CLEARANCE_M = 0.31
+"""Body-half-width + 0.05 m margin used by the episode-prop placement checks.
 
-    The check is performed on H_world. Existing mapped/unmapped blockers participate through
-    `world_free_mask`; the candidate footprint is then added and a cell A* must connect the
-    waypoints immediately before and after it.
+The world clearance map is quantised at the 0.1 m height-map cell, so this value effectively asks
+for the 0.4 m clearance bin (measured 2026-12-14: 0.31 keeps 80.9 % of placed props fully
+re-routable, 0.28/0.26/0.22 keep 89-90 %).
+"""
+
+EPISODE_BLOCKER_FULL_ROUTE_ATTEMPTS = 2
+"""Full spawn->goal H_world A* attempts allowed per episode during prop placement.
+
+The local detour check alone is not enough: 2026-12-14 measured local 100 % but full-route 89 %
+at the body-clearance bin, because the nominal route can have pinches of its own. A prop is now
+placed only when a complete spawn->goal route exists on H_world with the footprint added; the
+attempt cap bounds the placement-time Dijkstra cost when several candidates pass locally.
+"""
+
+
+def select_episode_blocker_vertex(gp, path_h, path_w) -> tuple[int, np.ndarray] | None:
+    """Choose a path vertex with a free prop footprint, a ≥1.2 m side detour, and a full route.
+
+    Both checks are performed on H_world. Existing mapped/unmapped blockers participate through
+    `world_free_mask`; the candidate footprint is then added and a cell A* must connect (a) the
+    waypoints immediately before and after it, and (b) the whole spawn->goal path. The full-route
+    check exists because the local barrier can be passable while a pinch elsewhere on the nominal
+    route is not (2026-12-14: local 100 %, full 89 % at the body-clearance bin); a prop is only
+    placed when the episode keeps a world-valid reference route for the critic/reward path.
+
+    Returns `(vertex_index, world_path_h)` where `world_path_h` is the full H_world route
+    (`(M, 3)` height-map points) used as the privileged reference, or `None`.
     """
     prm = gp.prm
     n = len(path_h)
@@ -492,6 +518,7 @@ def select_episode_blocker_vertex(gp, path_h, path_w) -> int | None:
     side_required_cells = int(np.ceil(1.2 / h_scale))
     rows, cols = prm._world_free_np.shape
 
+    full_route_attempts = 0
     candidates = list(range(3, n - 3))
     candidates.sort(key=lambda idx: abs(idx - n / 2))
     for idx in candidates:
@@ -530,13 +557,28 @@ def select_episode_blocker_vertex(gp, path_h, path_w) -> int | None:
         if max(side_counts) < side_required_cells:
             continue
 
-        if prm.world_detour_exists(
+        if not prm.world_detour_exists(
             path_h[idx - 1, :2],
             path_h[idx + 1, :2],
             footprint,
-            clearance_m=0.31,
+            clearance_m=EPISODE_BLOCKER_CLEARANCE_M,
         ):
-            return idx
+            continue
+        # Full-route gate (2026-12-14): the local barrier is passable, but the whole spawn->goal
+        # route must also stay passable on H_world with this footprint. Without it, 11 % of placed
+        # props had no full world-valid route (local 100 %, full 89 % at the body-clearance bin).
+        if full_route_attempts >= EPISODE_BLOCKER_FULL_ROUTE_ATTEMPTS:
+            return None
+        full_route_attempts += 1
+        world_path = prm.world_astar_path(
+            path_h[0, :2],
+            path_h[-1, :2],
+            footprint,
+            clearance_m=EPISODE_BLOCKER_CLEARANCE_M,
+        )
+        if world_path is not None:
+            return idx, world_path
+    return None
     return None
 
 
@@ -664,6 +706,9 @@ class RobotNavigationGoalCommand(CommandTerm):
         self._diag_block_dist_min = torch.full((self.num_envs,), float("inf"), device=self.device)
         self._diag_blocked_seen = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self._diag_rejoined = torch.zeros(self.num_envs, device=self.device)
+        self._diag_jump_steps = torch.zeros(self.num_envs, device=self.device)
+        self._diag_jump_paid_m = torch.zeros(self.num_envs, device=self.device)
+        self._diag_unpaid_disp_m = torch.zeros(self.num_envs, device=self.device)
 
     def _reset_detour_diagnostics(self, env_ids: Sequence[int]):
         """Reset the Phase 0 counters for environments starting a new episode."""
@@ -677,6 +722,9 @@ class RobotNavigationGoalCommand(CommandTerm):
         self._diag_block_dist_min[env_ids] = float("inf")
         self._diag_blocked_seen[env_ids] = False
         self._diag_rejoined[env_ids] = 0.0
+        self._diag_jump_steps[env_ids] = 0.0
+        self._diag_jump_paid_m[env_ids] = 0.0
+        self._diag_unpaid_disp_m[env_ids] = 0.0
 
     def _update_detour_diagnostics(self):
         """Accumulate blocked/payment/rejoin diagnostics without changing any control state."""
@@ -685,6 +733,10 @@ class RobotNavigationGoalCommand(CommandTerm):
             return
 
         paid_valid, paid_invalid = pm.get_last_paid_breakdown()
+        jump_over_invalid, jump_paid, unpaid_disp = pm.get_last_settlement_diagnostics()
+        self._diag_jump_steps += jump_over_invalid.float()
+        self._diag_jump_paid_m += torch.clamp(jump_paid, min=0.0)
+        self._diag_unpaid_disp_m = torch.maximum(self._diag_unpaid_disp_m, unpaid_disp)
         nearest_passable = pm.get_nearest_passable()
         # Use the same `relax_at_nearest` flag that the Phase 1 heading/standstill gates will use.
         # `seg_passable` alone is too narrow: the two-sided relax dilation also covers the valid
@@ -755,6 +807,9 @@ class RobotNavigationGoalCommand(CommandTerm):
                 torch.full_like(self._diag_block_dist_min, -1.0),
             )
         )
+        self.metrics["jump_over_invalid_frac"].copy_(self._diag_jump_steps / steps)
+        self.metrics["jump_paid_m"].copy_(self._diag_jump_paid_m)
+        self.metrics["unpaid_disp_m"].copy_(self._diag_unpaid_disp_m)
 
     def _init_metrics(self):
         """Initialize performance metrics."""
@@ -794,6 +849,9 @@ class RobotNavigationGoalCommand(CommandTerm):
         self.metrics["rejoin"] = torch.zeros(self.num_envs, device=self.device)
         self.metrics["path_through_blocker_frac"] = torch.zeros(self.num_envs, device=self.device)
         self.metrics["dist_block_min"] = torch.full((self.num_envs,), -1.0, device=self.device)
+        self.metrics["jump_over_invalid_frac"] = torch.zeros(self.num_envs, device=self.device)
+        self.metrics["jump_paid_m"] = torch.zeros(self.num_envs, device=self.device)
+        self.metrics["unpaid_disp_m"] = torch.zeros(self.num_envs, device=self.device)
 
     # =========================================================================
     # Command Interface
@@ -840,6 +898,63 @@ class RobotNavigationGoalCommand(CommandTerm):
             self._refresh_path_metrics()
         return self._cached_path_dist, self._cached_path_progress
 
+    # ------------------------------------------------------------------
+    # 2026-12-14 (changes 2/3): reward reference on the privileged world path.
+    # The actor never sees these values; on prop episodes the reward pays progress along the full
+    # H_world route, so the detour has a dense positive signal. Inactive envs fall back to the
+    # nominal path, which keeps every non-prop episode bit-for-bit unchanged.
+    # ------------------------------------------------------------------
+
+    def get_reward_path_metrics(self) -> tuple[torch.Tensor, torch.Tensor]:
+        dist, progress = self.get_path_metrics()
+        world_paths = getattr(self, "world_paths", None)
+        if world_paths is None:
+            return dist, progress
+        active = world_paths.active
+        return (
+            torch.where(active, world_paths.distance, dist),
+            torch.where(active, world_paths.progress, progress),
+        )
+
+    def get_reward_path_local(
+        self,
+        horizon_m: float,
+        num_points: int | None,
+        include_start: bool,
+        raw_log_distance: bool,
+    ) -> torch.Tensor:
+        if num_points is None:
+            num_points = self.get_path().shape[1]
+        nominal = self.get_path_local(horizon_m, num_points, include_start, raw_log_distance)
+        world_paths = getattr(self, "world_paths", None)
+        if world_paths is None:
+            return nominal
+        world = world_paths.encode_local(horizon_m, num_points, include_start, raw_log_distance)
+        return torch.where(world_paths.active[:, None, None], world, nominal)
+
+    def get_reward_path_tensor(self) -> torch.Tensor:
+        nominal = self.get_path()
+        world_paths = getattr(self, "world_paths", None)
+        if world_paths is None:
+            return nominal
+        world = world_paths.encode_global(num_points=nominal.shape[1])
+        return torch.where(world_paths.active[:, None, None], world, nominal)
+
+    def get_reward_relax_at_nearest(self) -> torch.Tensor:
+        relax = self.get_relax_at_nearest()
+        world_paths = getattr(self, "world_paths", None)
+        if world_paths is None:
+            return relax
+        return relax & ~world_paths.active
+
+    def world_path_active(self) -> torch.Tensor:
+        world_paths = getattr(self, "world_paths", None)
+        if world_paths is None:
+            num_envs = getattr(self, "num_envs", 1)
+            device = getattr(self, "device", "cpu")
+            return torch.zeros(num_envs, dtype=torch.bool, device=device)
+        return world_paths.active
+
     def _refresh_path_metrics(self):
         """The single per-step `get_all_path_metrics()` call (see `get_path_metrics`).
 
@@ -862,13 +977,18 @@ class RobotNavigationGoalCommand(CommandTerm):
         num_points: int | None = None,
         include_start: bool = True,
         raw_log_distance: bool = False,
+        distances_m: list[float] | None = None,
     ) -> torch.Tensor:
-        """Local body-frame path from the tracker forward `horizon_m` metres, `(num_envs, N, 4)`."""
+        """Local body-frame path from the tracker forward `horizon_m` metres, `(num_envs, N, 4)`.
+
+        `distances_m` samples explicit arc-length offsets instead of the uniform horizon; it is how
+        the actor-local-only layout asks for 0.4-4.5 m in six points.
+        """
         pm = self._require_paths_manager()
         if pm is None:
-            num_pts = num_points or getattr(self.cfg.path_cfg, "num_smooth_points", 15)
+            num_pts = num_points or (len(distances_m) if distances_m else getattr(self.cfg.path_cfg, "num_smooth_points", 15))
             return torch.zeros((self.num_envs, num_pts, 4), dtype=torch.float32, device=self.device)
-        return pm.get_path_local(horizon_m, num_points, include_start, raw_log_distance)
+        return pm.get_path_local(horizon_m, num_points, include_start, raw_log_distance, distances_m)
 
     def get_relax_at_nearest(self) -> torch.Tensor:
         """Whether each env's nearest path segment is relaxed (post-obstacle) - see `MultiPath`."""
@@ -977,6 +1097,16 @@ class RobotNavigationGoalCommand(CommandTerm):
         if not hasattr(self.env, "prm_manager"):
             setattr(self.env, "prm_manager", MultiPRM(self.cfg.prm_cfg, self.env))
         self.paths_manager = MultiPath(self.num_envs, self.cfg.path_cfg, self.env.prm_manager, self.device)
+        # 2026-12-14 (changes 2/3): privileged full spawn->goal H_world reference path recorded at
+        # prop placement. Off by default; only used by the critic path observation and the reward
+        # reference, never by the actor.
+        self.world_paths = (
+            WorldPathTracker(self.num_envs, max_points=512, device=self.device)
+            if world_path_enabled()
+            else None
+        )
+        if self.world_paths is not None:
+            print("[world-path] privileged H_world reference ENABLED", flush=True)
 
     def _place_episode_blocker(self, env_ids_tensor: torch.Tensor, terrain_indices: torch.Tensor) -> None:
         """Place one kinematic 0.6 x 0.6 x 0.8 m blocker on each eligible generated path."""
@@ -985,6 +1115,8 @@ class RobotNavigationGoalCommand(CommandTerm):
 
         asset = self.env.scene["episode_blocker"]
         n = len(env_ids_tensor)
+        place_probability = blocker_probability(self.cfg.path_cfg)
+        place_mask = torch.rand((n,), device=self.device) < place_probability
         poses = torch.zeros((n, 7), device=self.device)
         poses[:, 2] = -20.0
         poses[:, 3] = 1.0
@@ -997,6 +1129,8 @@ class RobotNavigationGoalCommand(CommandTerm):
         for i, (env_id, tile_id) in enumerate(
             zip(env_ids_tensor.tolist(), terrain_indices.tolist(), strict=False)
         ):
+            if not bool(place_mask[i]):
+                continue
             if door_points is not None and float(door_points[tile_id, 0, 0]) >= 0:
                 continue
             if stair_mask is not None and bool(stair_mask[tile_id].any()):
@@ -1010,6 +1144,12 @@ class RobotNavigationGoalCommand(CommandTerm):
             selected = select_episode_blocker_vertex(gp, path_h, path_w)
             if selected is None:
                 continue
+            selected, world_path_h = selected
+            if getattr(self, "world_paths", None) is not None:
+                world_pts = gp.prm.rescale_points_to_world(
+                    torch.as_tensor(world_path_h, dtype=torch.float32, device=self.device)
+                )
+                self.world_paths.set(int(env_id), world_pts)
 
             point = path_h[selected]
             x = int(round(float(point[0])))
@@ -1145,6 +1285,8 @@ class RobotNavigationGoalCommand(CommandTerm):
         # Reset tracking once for the whole reset; a retry only re-places the robot, it must not
         # re-open the episode's tracking state.
         self._reset_tracking_state(env_ids)
+        if getattr(self, "world_paths", None) is not None:
+            self.world_paths.reset(env_ids_tensor)
 
         remaining = env_ids_tensor
         for attempt in range(resample_tries):
@@ -1315,6 +1457,15 @@ class RobotNavigationGoalCommand(CommandTerm):
             env_ids=env_ids_tensor,
         )
         self._place_episode_blocker(env_ids_tensor, terrain_indices)
+        # Refresh the world-path tracker's body-frame transform on the reset step, so the first
+        # critic observation after reset is encoded with the new spawn pose instead of the previous
+        # episode's. The batched update is safe for envs that did not reset (their pose has not
+        # moved since the last step, so their advance is ~0).
+        if getattr(self, "world_paths", None) is not None:
+            inv_pos, inv_rot = subtract_frame_transforms(
+                self.robot.data.root_pos_w, self.robot.data.root_quat_w
+            )
+            self.world_paths.update(inv_pos, inv_rot, self.robot.data.root_pos_w)
 
         # Initialize distance metrics (from the spawn the robot was just placed at)
         self.initial_distance_to_goal[env_ids] = torch.norm(
@@ -1373,6 +1524,8 @@ class RobotNavigationGoalCommand(CommandTerm):
         self.paths_manager.update(
             inverse_pos, inverse_rot, self.robot.data.root_pos_w, self.robot.data.root_quat_w
         )
+        if getattr(self, "world_paths", None) is not None:
+            self.world_paths.update(inverse_pos, inverse_rot, self.robot.data.root_pos_w)
 
         # The one and only stateful metrics call for this step - see `get_path_metrics`.
         self._refresh_path_metrics()

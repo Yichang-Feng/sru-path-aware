@@ -15,6 +15,10 @@ from isaaclab_nav_task.navigation.config.rl_cfg import (
     RslRlPpoActorCriticCfg,
     RslRlPpoAlgorithmCfg,
 )
+from isaaclab_nav_task.navigation.config.path_aware import (
+    ACTOR_LOCAL_DISTANCES_M,
+    actor_local_only_enabled,
+)
 from isaaclab_nav_task.navigation.config.b2w.agents.rsl_rl_cfg import (  # isort: skip
     B2WNavMDPORunnerCfg,
     B2WNavPPORunnerCfg,
@@ -113,6 +117,17 @@ class Go2WNavMDPORunnerPathAwareV1p6Cfg(B2WNavMDPORunnerCfg):
             self.algorithm.log_std_max_final = _log_floor
             self.algorithm.log_std_tail_max = _log_floor
             self.algorithm.log_std_tail_start = 0  # tail disabled; the main schedule holds the floor
+
+        # 2026-12-14, opt-in (`GO2W_ACTOR_LOCAL_ONLY=1`): the actor sees only six non-uniform local
+        # points and no global path; the critic keeps the 15 global + 5 local block. Must match
+        # `Go2WNavigationEnvCfg_PathAwareV1p6`, which applies the observation surgery under the same
+        # env var, and `path_aware.ACTOR_LOCAL_DISTANCES_M`.
+        if actor_local_only_enabled():
+            self.policy.path_length = 4 * len(ACTOR_LOCAL_DISTANCES_M)  # 24 floats (6 points)
+            self.policy.local_path_points = len(ACTOR_LOCAL_DISTANCES_M)  # 6 near-query tokens
+            self.policy.local_path_horizon_m = float(max(ACTOR_LOCAL_DISTANCES_M))  # 4.5 m
+            self.policy.local_path_distances_m = list(ACTOR_LOCAL_DISTANCES_M)
+            self.policy.critic_path_length = 80  # 15 global + 5 local, unchanged
 
 
 @configclass

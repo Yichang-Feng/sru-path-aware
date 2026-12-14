@@ -204,8 +204,8 @@ def path_deviation_penalty(
     for standing still on the path), the same shape as the goal hotel this task just removed.
     """
     goal_cmd: RobotNavigationGoalCommand = env.command_manager.get_term(command_name)
-    distance, _ = goal_cmd.get_path_metrics()
-    relax = goal_cmd.get_relax_at_nearest().float()
+    distance, _ = goal_cmd.get_reward_path_metrics()
+    relax = goal_cmd.get_reward_relax_at_nearest().float()
     excess = torch.clamp(distance - corridor_radius, min=0.0, max=cap)
     return excess * (1.0 - relax)
 
@@ -228,7 +228,7 @@ def progress_along_path(env: ManagerBasedRLEnv, command_name: str, probability: 
         regression back towards the start - see `MultiPath.get_all_path_metrics`).
     """
     goal_cmd_generator: RobotNavigationGoalCommand = env.command_manager._terms[command_name]
-    _, progress = goal_cmd_generator.get_path_metrics()
+    _, progress = goal_cmd_generator.get_reward_path_metrics()
     if per_metre:
         progress = progress / env.step_dt
     random_mask = (torch.rand(env.num_envs, device=env.device) < probability).float()
@@ -375,7 +375,7 @@ def _heading_progress_to_path_legacy(
     import math  # noqa: PLC0415
 
     goal_cmd: RobotNavigationGoalCommand = env.command_manager.get_term(command_name)
-    local = goal_cmd.get_path_local(lookahead_m)  # (B, 15, 4): unit dir xyz + normalized log dist
+    local = goal_cmd.get_reward_path_local(lookahead_m, None, True, False)
     direction = local[:, -1, :2]
     err = torch.atan2(direction[:, 1], direction[:, 0]).abs()  # [0, pi]
 
@@ -416,10 +416,10 @@ def _heading_progress_to_path_detour(
     import math  # noqa: PLC0415
 
     goal_cmd: RobotNavigationGoalCommand = env.command_manager.get_term(command_name)
-    local = goal_cmd.get_path_local(lookahead_m)
+    local = goal_cmd.get_reward_path_local(lookahead_m, None, True, False)
     direction = local[:, -1, :2]
     err = torch.atan2(direction[:, 1], direction[:, 0]).abs()
-    relax = goal_cmd.get_relax_at_nearest().bool()
+    relax = goal_cmd.get_reward_relax_at_nearest().bool()
 
     dist_goal = torch.norm(goal_cmd._get_unscaled_command()[:, :2], dim=1)
     fade = torch.clamp(dist_goal / max(fade_distance_m, 1e-6), 0.0, 1.0)
@@ -505,6 +505,76 @@ def blocked_standstill_penalty(
         return objective
     goal_cmd: RobotNavigationGoalCommand = env.command_manager.get_term(command_name)
     return goal_cmd.standstill_active * goal_cmd.get_relax_at_nearest().float()
+
+
+def rejoin_bonus(
+    env: ManagerBasedRLEnv,
+    command_name: str = "robot_goal",
+    bonus: float = 0.5,
+    min_block_steps: int = 2,
+    min_advance_m: float = 0.1,
+) -> torch.Tensor:
+    """R4: small, once-per-episode bonus after actually advancing past a blocked segment.
+
+    The event is `nearest_passable` invalid -> valid with `s_track` advanced beyond the entry
+    arc length. Requiring both conditions avoids paying for merely stepping into the relaxed
+    neighbourhood, and the per-episode cap (`bonus`) prevents oscillating across the block from
+    farming it. The function returns `bonus / dt` on the event; the reward manager's `dt`
+    multiplication makes the configured `bonus` the actual episode total.
+    """
+    objective = torch.zeros(env.num_envs, device=env.device)
+    if not detour_reward_enabled() or bonus <= 0.0:
+        return objective
+    goal_cmd: RobotNavigationGoalCommand = env.command_manager.get_term(command_name)
+    pm = getattr(goal_cmd, "paths_manager", None)
+    if pm is None:
+        return objective
+
+    blocked = ~pm.get_nearest_passable()
+    s_track = pm.s_track
+    fresh = env.episode_length_buf <= 1
+
+    state = getattr(env, "_rejoin_state", None)
+    if state is None or state["was_blocked"].shape != blocked.shape:
+        state = {
+            "was_blocked": torch.zeros_like(blocked),
+            "entry_s": s_track.clone(),
+            "block_steps": torch.zeros_like(s_track),
+            "paid": torch.zeros_like(s_track),
+        }
+        env._rejoin_state = state
+
+    was = torch.where(fresh, torch.zeros_like(state["was_blocked"]), state["was_blocked"])
+    entry_s = torch.where(fresh, s_track, state["entry_s"])
+    block_steps = torch.where(fresh, torch.zeros_like(state["block_steps"]), state["block_steps"])
+    paid = torch.where(fresh, torch.zeros_like(state["paid"]), state["paid"])
+
+    start = blocked & ~was
+    entry_s = torch.where(start, s_track, entry_s)
+    block_steps = torch.where(
+        start, torch.ones_like(block_steps), torch.where(blocked, block_steps + 1.0, block_steps)
+    )
+    rejoin = (
+        was
+        & ~blocked
+        & (block_steps >= float(min_block_steps))
+        & (s_track > entry_s + float(min_advance_m))
+        & (paid < float(bonus))
+    )
+    event = rejoin.float()
+    state["was_blocked"] = blocked.clone()
+    state["entry_s"] = entry_s
+    state["block_steps"] = block_steps
+    state["paid"] = paid + event * float(bonus)
+    # The world-path episodes pay the detour continuously (changes 2/3); the nominal-path rejoin
+    # bonus would be a second, smaller payment for the same event, so it is suppressed there.
+    active_fn = getattr(goal_cmd, "world_path_active", None)
+    active = (
+        active_fn()
+        if active_fn is not None
+        else torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+    )
+    return event * float(bonus) / env.step_dt * (~active).float()
 
 
 def reach_goal_direct(

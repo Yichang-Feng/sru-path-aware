@@ -311,3 +311,160 @@ def test_v16_legacy_single_query_actor_still_runs_with_the_80_float_path():
     with torch.inference_mode():
         assert actor.act_inference(obs).shape == (3, 3)
     assert not hasattr(actor.attn_image_net, "far_attn")
+
+
+# ---------------------------------------------------------------------------
+# Actor-local-only layout (2026-12-14, opt-in `GO2W_ACTOR_LOCAL_ONLY=1`)
+# ---------------------------------------------------------------------------
+
+
+def test_actor_local_only_local_path_uses_explicit_distances():
+    mp = make_straight_multi_path()
+    local = mp.get_path_local(
+        distances_m=[0.4, 0.8, 1.2, 2.0, 3.0, 4.5], raw_log_distance=True
+    )
+    assert local.shape == (1, 6, 4)
+    assert torch.allclose(
+        local[0, :, 3].exp() - 1.0,
+        torch.tensor([0.4, 0.8, 1.2, 2.0, 3.0, 4.5]),
+        atol=1e-5,
+    )
+    assert torch.allclose(local[0, :, 0], torch.ones(6))
+    assert torch.allclose(local[0, :, 1:3], torch.zeros(6, 2))
+
+
+def test_actor_local_only_config_layout(monkeypatch):
+    monkeypatch.setenv("GO2W_ACTOR_LOCAL_ONLY", "1")
+
+    from isaaclab_nav_task.navigation.config.go2w.agents.rsl_rl_cfg import (
+        Go2WNavMDPORunnerPathAwareV1p6Cfg,
+    )
+    from isaaclab_nav_task.navigation.config.go2w.navigation_env_cfg import (
+        Go2WNavigationEnvCfg_PathAwareV1p6,
+    )
+
+    cfg = Go2WNavigationEnvCfg_PathAwareV1p6()
+
+    def terms(group):
+        return [name for name, value in group.__dict__.items() if hasattr(value, "func")]
+
+    policy_terms = terms(cfg.observations.policy)
+    critic_terms = terms(cfg.observations.critic)
+    # Actor: no global path; the local block sits directly after the goal command.
+    assert "target_path" not in policy_terms
+    assert policy_terms.index("target_path_local") == policy_terms.index("target_position") + 1
+    local = cfg.observations.policy.target_path_local
+    assert local.params["distances_m"] == [0.4, 0.8, 1.2, 2.0, 3.0, 4.5]
+    assert local.noise is not None
+    # Critic: keeps the global path, and its local block is noise-free.
+    assert "target_path" in critic_terms
+    critic_local = cfg.observations.critic.target_path_local
+    assert critic_local.noise is None
+    assert critic_local.params["num_points"] == 5
+
+    agent = Go2WNavMDPORunnerPathAwareV1p6Cfg()
+    assert agent.policy.path_length == 24
+    assert agent.policy.local_path_points == 6
+    assert agent.policy.critic_path_length == 80
+    assert agent.policy.local_path_distances_m == [0.4, 0.8, 1.2, 2.0, 3.0, 4.5]
+    assert agent.policy.near_far_attention is True
+
+
+def test_actor_local_only_is_off_by_default(monkeypatch):
+    monkeypatch.delenv("GO2W_ACTOR_LOCAL_ONLY", raising=False)
+
+    from isaaclab_nav_task.navigation.config.go2w.agents.rsl_rl_cfg import (
+        Go2WNavMDPORunnerPathAwareV1p6Cfg,
+    )
+    from isaaclab_nav_task.navigation.config.go2w.navigation_env_cfg import (
+        Go2WNavigationEnvCfg_PathAwareV1p6,
+    )
+
+    cfg = Go2WNavigationEnvCfg_PathAwareV1p6()
+    assert hasattr(cfg.observations.policy, "target_path")
+    assert cfg.observations.policy.target_path_local.noise is not None
+
+    agent = Go2WNavMDPORunnerPathAwareV1p6Cfg()
+    assert agent.policy.path_length == 80
+    assert agent.policy.local_path_points == 5
+    assert agent.policy.critic_path_length is None
+
+
+def test_actor_local_only_network_slices_and_forward(monkeypatch):
+    from rsl_rl.modules import ActorCriticSRU
+
+    distances = [0.4, 0.8, 1.2, 2.0, 3.0, 4.5]
+    actor_critic = ActorCriticSRU(
+        2600,
+        5793,
+        3,
+        actor_hidden_dims=[32, 16],
+        critic_hidden_dims=[32, 16],
+        activation="elu",
+        rnn_hidden_size=32,
+        rnn_type="lstm_sru",
+        rnn_num_layers=1,
+        dropout=0.0,
+        num_cameras=1,
+        image_input_dims=(64, 5, 8),
+        height_input_dims=(64, 7, 7),
+        path_length=24,
+        near_far_attention=True,
+        local_path_points=6,
+        local_path_horizon_m=4.5,
+        local_path_distances_m=distances,
+        critic_path_length=80,
+        init_noise_std=1.0,
+    )
+    actor_critic.eval()
+    assert actor_critic.actor_proprioceptive_input_dim == 16
+    assert actor_critic.critic_proprioceptive_input_dim == 16
+    assert actor_critic.num_waypoints == 6
+    assert actor_critic.critic_num_waypoints == 20
+
+    obs = torch.randn(2, 2600)
+    with torch.inference_mode():
+        actor_critic.memory_a.hidden_states = None
+        assert actor_critic.act_inference(obs).shape == (2, 3)
+        actor_critic.memory_c.hidden_states = None
+        actor_critic.process_critic_input(torch.randn(2, 5793), None, None)
+
+    # Path dropout replaces the 24-float local block with the explicit-distance anchors.
+    masked = actor_critic.apply_path_dropout(obs, torch.ones(2, 1))
+    anchor = masked[0, 16:40].reshape(6, 4)
+    assert torch.allclose(anchor[:, 0], torch.ones(6))
+    assert torch.allclose(
+        anchor[:, 3].exp() - 1.0, torch.tensor(distances), atol=1e-5
+    )
+
+
+def test_world_path_switch_points_critic_terms_at_the_world_route(monkeypatch):
+    monkeypatch.setenv("GO2W_WORLD_PATH", "1")
+    monkeypatch.delenv("GO2W_ACTOR_LOCAL_ONLY", raising=False)
+
+    from isaaclab_nav_task.navigation.config.go2w.navigation_env_cfg import (
+        Go2WNavigationEnvCfg_PathAwareV1p6,
+    )
+
+    cfg = Go2WNavigationEnvCfg_PathAwareV1p6()
+    critic = cfg.observations.critic
+    assert critic.target_path.func.__name__ == "generated_path_world_reshaped"
+    assert critic.target_path_local.func.__name__ == "generated_path_local_world_reshaped"
+    assert critic.target_path.noise is None
+    assert critic.target_path_local.noise is None
+    # The actor keeps the nominal stale path; only the critic gets the privileged route.
+    assert cfg.observations.policy.target_path_local.func.__name__ == "generated_path_local_reshaped"
+
+
+def test_world_path_switch_is_off_by_default(monkeypatch):
+    monkeypatch.delenv("GO2W_WORLD_PATH", raising=False)
+    monkeypatch.delenv("GO2W_ACTOR_LOCAL_ONLY", raising=False)
+
+    from isaaclab_nav_task.navigation.config.go2w.navigation_env_cfg import (
+        Go2WNavigationEnvCfg_PathAwareV1p6,
+    )
+
+    cfg = Go2WNavigationEnvCfg_PathAwareV1p6()
+    critic = cfg.observations.critic
+    assert critic.target_path.func.__name__ == "generated_path_reshaped"
+    assert critic.target_path_local.func.__name__ == "generated_path_local_reshaped"

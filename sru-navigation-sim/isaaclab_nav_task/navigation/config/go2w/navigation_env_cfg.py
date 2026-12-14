@@ -16,7 +16,11 @@ from isaaclab_nav_task.navigation.navigation_env_cfg import NavigationEnvCfg, Re
 from isaaclab_nav_task.navigation.config.path_aware import (
     EVAL_TERRAIN_COLS,
     EVAL_TERRAIN_ROWS,
+    actor_local_only_enabled,
+    apply_actor_local_only,
     apply_path_aware_v2,
+    apply_world_path_observations,
+    world_path_enabled,
 )
 from isaaclab_nav_task.navigation.config.b2w.navigation_env_cfg import (  # isort: skip
     B2WNavigationEnvCfg,
@@ -677,6 +681,16 @@ class Go2WNavigationEnvCfg_PathAwareV1p6(Go2WNavigationEnvCfg_Paper):
         # directly comparable with the evaluation. The curriculum term stays in `mdp/curriculums.py`
         # (unit-tested) in case a future run wants it back.
         self.curriculum.dwell_steps_curriculum = None
+
+        # 2026-12-14, opt-in (`GO2W_ACTOR_LOCAL_ONLY=1`): actor sees only six non-uniform local
+        # points (0.4-4.5 m) and no global path; the critic keeps the global path and loses the
+        # observation noise on its local block. See `path_aware.apply_actor_local_only`.
+        if actor_local_only_enabled():
+            apply_actor_local_only(self)
+        # 2026-12-14, opt-in (`GO2W_WORLD_PATH=1`, changes 2/3): the critic's path terms read the
+        # privileged full H_world route; the reward terms switch to the same reference.
+        if world_path_enabled():
+            apply_world_path_observations(self)
 
 
 @configclass
