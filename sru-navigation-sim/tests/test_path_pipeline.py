@@ -3742,6 +3742,8 @@ def test_goal_command_assigns_and_records_terrain_and_blocker_success_buckets():
     cmd._episode_is_stairs = torch.zeros(5, dtype=torch.bool)
     cmd._episode_stairs_dir = torch.zeros(5, dtype=torch.long)
     cmd._episode_has_blocker = torch.zeros(5, dtype=torch.bool)
+    cmd._episode_has_invalid_path = torch.zeros(5, dtype=torch.bool)
+    cmd._episode_case_b_teacher = torch.zeros(5, dtype=torch.bool)
     cmd._assign_success_buckets(torch.arange(5), torch.tensor([0, 0, 2, 1, 4]))
     assert cmd._episode_is_stairs.tolist() == [True, True, False, True, False]
     assert cmd._episode_stairs_dir.tolist() == [0, 1, 0, 2, 0]
@@ -3760,6 +3762,7 @@ def test_goal_command_assigns_and_records_terrain_and_blocker_success_buckets():
         cmd.metrics[f"n_{bucket}"] = torch.zeros(5)
     cmd._diag_blocked_steps = torch.tensor([0.0, 4.0, 0.0, 2.0, 1.0])
     cmd._diag_block_dist_min = torch.tensor([float("inf"), 1.5, float("inf"), 3.0, 0.5])
+    cmd._episode_has_invalid_path = torch.zeros(5, dtype=torch.bool)
 
     cmd._record_success_buckets(torch.arange(5))
     # stairs: env0 flat success, env1 up fail, env3 down success; startup env2 (maze) skipped.
@@ -3781,3 +3784,71 @@ def test_goal_command_assigns_and_records_terrain_and_blocker_success_buckets():
     assert cmd._success_buckets.rate("no_blocker") == pytest.approx(1.0)
     assert cmd.metrics["success_stairs"][0].item() == pytest.approx(2.0 / 3.0)
     assert cmd.metrics["n_blocker"][4].item() == pytest.approx(3.0)
+
+
+def test_case_b_teacher_seeds_clean_world_route_for_invalid_paths():
+    """Case B invalid/noisy nominal paths get a clean world A* teacher route; case A is untouched."""
+    from types import SimpleNamespace
+
+    from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import RobotNavigationGoalCommand
+    from isaaclab_nav_task.navigation.mdp.navigation.path_generator import WorldPathTracker
+
+    class PrmProbe:
+        def __init__(self):
+            self.calls = []
+
+        def world_astar_path(self, start_xy, goal_xy, extra=None, clearance_m=0.31):
+            self.calls.append((start_xy, goal_xy, extra, clearance_m))
+            # clean route with a bend around a wall
+            return np.array([[20.0, 20.0, 0.0], [20.0, 40.0, 0.0], [180.0, 40.0, 0.0], [180.0, 20.0, 0.0]])
+
+        def rescale_points_to_world(self, points):
+            return points * torch.tensor([[H_SCALE, H_SCALE, V_SCALE]])
+
+    prm = PrmProbe()
+    gp = SimpleNamespace(prm=prm, path=np.array([[20.0, 20.0, 0.0], [180.0, 20.0, 0.0]]))
+    tracker = WorldPathTracker(2, 64, torch.device("cpu"))
+    cmd = RobotNavigationGoalCommand.__new__(RobotNavigationGoalCommand)
+    cmd._env = SimpleNamespace(num_envs=2, device=torch.device("cpu"))
+    cmd.paths_manager = SimpleNamespace(paths=[gp, gp])
+    cmd.world_paths = tracker
+    cmd._episode_case_b_teacher = torch.zeros(2, dtype=torch.bool)
+    cmd._episode_has_invalid_path = torch.tensor([True, False])
+
+    # env0 is case B; env1 is not invalid and must stay inactive.
+    cmd._seed_case_b_world_paths(torch.tensor([0, 1]))
+    assert bool(tracker.active[0]) and not bool(tracker.active[1])
+    assert cmd._episode_case_b_teacher.tolist() == [True, False]
+    start, goal, extra, clearance = prm.calls[0]
+    assert extra is None, "case B must route on the clean world map without an extra footprint"
+    assert np.allclose(start, [20.0, 20.0]) and np.allclose(goal, [180.0, 20.0])
+    assert clearance == pytest.approx(0.31)
+
+    # An already-active case-A route is never overwritten.
+    prm.calls.clear()
+    tracker.set(1, torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]))
+    cmd._seed_case_b_world_paths(torch.tensor([1]))
+    assert prm.calls == []
+    assert bool(tracker.active[1]) is True
+
+
+def test_detour_path_progress_pays_only_on_world_path_active_episodes():
+    from types import SimpleNamespace
+
+    from isaaclab_nav_task.navigation.mdp.rewards import detour_path_progress
+
+    class GoalProbe:
+        def world_path_active(self):
+            return torch.tensor([True, False], dtype=torch.bool)
+
+        def get_reward_path_metrics(self):
+            return torch.tensor([0.0, 0.0]), torch.tensor([0.2, 0.9])
+
+    env = SimpleNamespace(
+        num_envs=2,
+        device="cpu",
+        step_dt=0.2,
+        command_manager=SimpleNamespace(get_term=lambda name: GoalProbe()),
+    )
+    out = detour_path_progress(env, command_name="robot_goal", per_metre=True)
+    assert out.tolist() == pytest.approx([1.0, 0.0])

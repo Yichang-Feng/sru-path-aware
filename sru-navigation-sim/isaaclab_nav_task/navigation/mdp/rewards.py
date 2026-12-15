@@ -235,6 +235,29 @@ def progress_along_path(env: ManagerBasedRLEnv, command_name: str, probability: 
     return progress * random_mask
 
 
+def detour_path_progress(
+    env: ManagerBasedRLEnv,
+    command_name: str = "robot_goal",
+    per_metre: bool = True,
+) -> torch.Tensor:
+    """Extra progress reward along the privileged detour route on active world-path episodes.
+
+    The reward reference already switches to the world detour path on world-path active episodes
+    for `progress_along_path`; this term pays the same gated metres again so the experiment can
+    amplify following the detour route (case A prop route and case B clean route) without changing
+    the nominal path-following weight. Inactive or non-active episodes return zero.
+    """
+    goal_cmd_generator: RobotNavigationGoalCommand = env.command_manager.get_term(command_name)
+    active = goal_cmd_generator.world_path_active()
+    if not bool(active.any()):
+        return torch.zeros(env.num_envs, dtype=torch.float32, device=env.device)
+    _, progress = goal_cmd_generator.get_reward_path_metrics()
+    progress = torch.where(active, progress, torch.zeros_like(progress))
+    if per_metre:
+        progress = progress / env.step_dt
+    return progress
+
+
 def backward_movement_penalty(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
     """Small penalty for backward movement as a regularization term.
 

@@ -27,7 +27,10 @@ from isaaclab_nav_task.navigation.config.path_aware import (  # noqa: F401
     apply_path_aware_v2,
     insert_obs_terms,
 )
-from isaaclab_nav_task.navigation.mdp.navigation.detour_reward import detour_reward_enabled
+from isaaclab_nav_task.navigation.mdp.navigation.detour_reward import (
+    detour_progress_weight,
+    detour_reward_enabled,
+)
 import isaaclab_nav_task.navigation.mdp as mdp
 
 from isaaclab_nav_task.navigation.assets import B2W_CFG, ISAACLAB_NAV_TASKS_ASSETS_DIR  # isort: skip
@@ -88,6 +91,14 @@ class B2WRewardsCfg(RewardsCfg):
         func=mdp.progress_along_path,
         weight=1.2,
         params={"command_name": "robot_goal", "probability": 1.0, "per_metre": True},
+    )
+    # Optional extra payment on the privileged detour route (world-path active episodes only).
+    # Default weight 0 keeps every existing run bit-for-bit; set `GO2W_DETOUR_PROGRESS_WEIGHT`
+    # (per metre, same gating as `progress_along_path`) to amplify detour-following.
+    detour_path_progress = RewTerm(
+        func=mdp.detour_path_progress,
+        weight=detour_progress_weight(),
+        params={"command_name": "robot_goal", "per_metre": True},
     )
     path_deviation_penalty = RewTerm(
         func=mdp.path_deviation_penalty,

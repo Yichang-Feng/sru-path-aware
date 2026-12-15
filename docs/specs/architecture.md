@@ -421,13 +421,30 @@ rev18 把封顶改成两条：
   默认最多 `GO2W_ASTAR_PRM_ONLY_RESAMPLE_TRIES = 32` 次；仍有失败时直接报 reset 错误，保证无效
   path 不进入训练。最终失败率仍记在 `Metrics/robot_goal/a_star_unplannable_frac`。
 
-### 4.8 世界可行参考路径（`GO2W_WORLD_PATH=1`，仅 episode prop）
+### 4.8 世界可行参考路径（`GO2W_WORLD_PATH=1`，case A/B 特权参考）
 
 `episode_prop` 投放时 `select_episode_blocker_vertex`（`goal_commands.py`）在 H_world 上用车格
 A* `Prm.world_astar_path` 算全程 spawn→goal 路线（带 prop footprint，`clearance_m = 0.31`），
 返回 `(vertex_idx, world_path_h)`；路径经 `rescale_points_to_world` 存入 `WorldPathTracker`
 （`path_generator.py`，每 env 最多 512 点）。该路径是在加入 prop footprint 后仍全程可行的参考
 路线，**actor 永远看不到**。
+
+**2026-12-15 分支 `exp/go2w-caseb-detour-reward`：case B 也纳入同一特权教师**。两类绕行对 actor
+都是「nominal 局部路径 + 深度图」，不增加任何 actor 观测标志/局部重规划：
+- **case A**（路径穿过物理 blocker）：沿用 prop footprint 下的 H_world 路线；
+- **case B**（nominal 路径因噪声/invalid chord 进墙，无物理 blocker）：`_assign_success_buckets`
+  标出 `invalid_non_blocker = ~seg_passable & ~world_blocker_mask`；`_seed_case_b_world_paths`
+  对尚无 active world path 的这类 env 调用 `Prm.world_astar_path(start, goal, extra_obstacle_mask=None,
+  clearance_m=0.31)`（`prm.py` 缓存无 footprint 的 padded-world EDT）生成干净参考路线并写入
+  `WorldPathTracker`。两类 episode 统一使 `world_paths.active=True`，于是 critic 路径观测与
+  `progress_along_path` / `path_deviation_penalty` / `heading_progress_to_path` 都以绕行/可通行
+  参考路线为准；`actor` 仍只看 nominal local path + depth。新增训练诊断指标
+  `Metrics/robot_goal/{world_path_teacher_frac,case_b_teacher_frac,invalid_path_episode}` 与
+  `success_invalid_path` 桶（与 bloker 桶同 200 局窗口）。
+- **额外绕行进度奖励**：新增可选 `detour_path_progress`（`rewards.py`，`B2WRewardsCfg`），仅在
+  `world_path_active()` 回合按同样 gated `progress` 再付一次每米奖励（`per_metre`），权重由
+  `GO2W_DETOUR_PROGRESS_WEIGHT` 控制（默认未设=0，不改变既有 run）。用于实验“奖励 actor 沿绕开
+  障碍物的路径行进”；nominal 回合为 0。
 
 - **critic 观测**：`apply_world_path_observations`（`path_aware.py`）把 critic 的 `target_path` /
   `target_path_local` 换成 `generated_path_world_reshaped` / `generated_path_local_world_reshaped`；
@@ -781,7 +798,7 @@ R3 的 `blocked_standstill_penalty` 权重为 0，`progress`/`lateral_movement` 
 | `progress`（直连） | 权重仍 0.15，但 relax 区乘 `(1-relax)` |
 | `rejoin_bonus`（R4） | 配置权重 1.0，但仅 `GO2W_DETOUR_REWARD=1` 时生效（否则函数返回 0），且 world-path active 回合返回 0；成功汇入后一次性 **+0.5/回合**（函数返回 `bonus/dt`，manager 再乘 dt）。触发条件：最近段 `nearest_passable` 由 False→True、blocked 持续 ≥2 步、且 `s_track` 已越过进入 blocked 时的弧长 +0.1 m；每回合最多一次，防振荡刷分 |
 
-**`GO2W_WORLD_PATH=1`（2026-12-14，changes 2/3，默认关闭）**：prop 回合在放置时已由全程 H_world
+**`GO2W_WORLD_PATH=1`（2026-12-14，changes 2/3，默认关闭）**：prop 回合以及 case B invalid/noisy 回合（分支 `exp/go2w-caseb-detour-reward`）在放置时已由全程/干净 H_world
 A* 给出世界可行路径（投放门控复用同一次调用并把路径记入 `WorldPathTracker`，见 §4.8）。开启后：
 
 - **critic** 的 `target_path` / `target_path_local` 改读该世界路径（无噪声；无 prop 回合回退到
@@ -973,14 +990,17 @@ thigh 都不终止——台阶面刷碰产生垂直力。水平力主导的接�
   说明有人把自动课程打开了。
 
 训练期另有一组**分桶成功率**（2026-12-15 新增，`goal_commands.py::BucketSuccessTracker`）：
-`Metrics/robot_goal/success_{stairs,stairs_up,stairs_down,stairs_flat,blocker,blocker_near,no_blocker}`
+`Metrics/robot_goal/success_{stairs,stairs_up,stairs_down,stairs_flat,blocker,blocker_near,no_blocker,invalid_path}`
 与配套样本数 `n_{...}`。每局在 reset 时按“本局 terrain label + 规划路径首尾 z 差 + 路径 blocker mask /
 blocked_steps / dist_block_min”归档，结果取 termination 写入的 `success_tracker`（与
 `early_termination` 同成功口径），每个桶保留最近 200 个结束回合的滚动窗口（窗口满前 `n_* < 200`）。
 `stairs` 用与 eval 相同的 `_height_field_platform_mask`/door/visual 分类；up/down 用路径首尾 z 差
 阈值 ±0.3 m；`blocker_near` 与 C1 near 同口径（`blocked_steps > 0 & dist_block_min < 2 m` 且路径含
-blocker）。这些键只进 metrics 日志，不改变观测/动作/奖励/终止/RNG。详表与判读见
-`docs/ops/train_log_reading_guide_2026-12-08.md` §2.1，C1 同口径字段定义见 `docs/ops/eval_protocol.md` §4.1。
+blocker）；`invalid_path` 桶统计路径含非 blocker invalid 段的回合（case B 监控）。
+`world_path_teacher_frac` 是本学段 active 世界路径回合占比（case A+B），`case_b_teacher_frac`
+仅 case B，`invalid_path_episode` 为本局是否存在非 blocker invalid 段。这些键只进 metrics 日志，
+不改变观测/动作/奖励/终止/RNG。详表与判读见 `docs/ops/train_log_reading_guide_2026-12-08.md` §2.1，
+C1 同口径字段定义见 `docs/ops/eval_protocol.md` §4.1。
 
 ### 10.4 干净评测
 
@@ -1051,7 +1071,8 @@ Go2W v1.6 : runner 与 B2W 完全相同（seed 60, 6000 it）| env 与 B2W 统�
 | `GO2W_STATIC_BLOCKER_PROB` / `_COUNT_MIN` / `_COUNT_MAX` | `static_terrain` 模式的静态盲区 blocker 投放概率（默认 0.5）与每块数量（默认 1–3） | 否 |
 | `GO2W_INJECT_BLOCKING_EVENT` | 旧注入事件开关（默认 `1`）；`GO2W_BLOCKER_MODE != off` 时强制关闭 | 否 |
 | `GO2W_ACTOR_LOCAL_ONLY` | actor 改用 6 点非均匀局部路径 0.4–4.5 m、删全局 15 点（2600 维）；默认 `0`。训练/Play/eval 必须一致，旧 checkpoint 不兼容 | 否 |
-| `GO2W_WORLD_PATH` | prop 回合的 critic 路径观测与 progress/deviation/heading 奖励改读 `WorldPathTracker` 全程 H_world 路径；默认 `0`（见 §4.8） | 否 |
+| `GO2W_WORLD_PATH` | prop + case B invalid 回合的 critic 路径观测与 progress/deviation/heading 奖励改读 `WorldPathTracker` 全程/干净 H_world 路径；默认 `0`（见 §4.8） | 否 |
+| `GO2W_DETOUR_PROGRESS_WEIGHT` | 可选额外 `detour_path_progress` 奖励权重（每米；仅 world-path active 回合）；默认未设=0（见 §4.8、§9.1） | 否 |
 
 ### 11.1 训练与评测命令
 
@@ -1196,3 +1217,4 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **World-path payment/timing fixes** | 工作区（未提交） | `WorldPathTracker` 新增 `refresh_frame`（reset 步不再调用 `update`，修复 `progress` 被清零）并修正投影 `t` 的符号；付款加入 `gate_m`（`path_cfg.gate_normal_m`）/ `CONT_TOL` / S1b 位移封顶（`GO2W_S1B_DISPLACEMENT_CAP`）；`_place_episode_blocker` 每次投放尝试先 reset 旧 world path。新增 4 条单测：`refresh_frame` 不吞 progress、gate/CONT_TOL、S1b 开/关、重试清除（随后又有 2 条相机测试，共 148 条全过）。见 §4.5、§4.8、§12-13 |
 | **Episode-prop blocker depth visibility (A)** | 工作区（未提交） | `GO2W_BLOCKER_MODE=episode_prop` 时 `raycast_camera` 由 `RayCasterCamera` 换成 `BlockerAwareRayCasterCameraCfg`（`MultiMeshRayCasterCameraCfg` 子类 + `FastGroundMultiMeshRayCasterCamera`）：目标 `/World/ground` + `RaycastTargetCfg("{ENV_REGEX_NS}/episode_blocker", is_shared=True, track_mesh_transforms=True)`，使 actor 深度真正看到 kinematic blocker（此前只打地面、零像素）；静态地面走静态 RayCaster 的 USD 直读路径避免 trimesh 转换数千万三角形卡死 sim.reset；保持 D435 内参/位姿/噪声/编码管线。新增 2 条配置单测，单测共 148 条；运行时 local 2/4 env 验证放置 blocker 前后 depth 有 >150 像素变化，Play 16-env smoke 完成 1 轮更新。见 §3.2 |
 | **Training bucket success metrics** | 本次 | `goal_commands.py` 新增 `BucketSuccessTracker`、`classify_terrain_tiles` 与 `Metrics/robot_goal/success_{stairs,stairs_up,stairs_down,stairs_flat,blocker,blocker_near,no_blocker}` + `n_*`（200 局滚动窗口，outcome 取 `success_tracker` termination 结果；`blocker_near` 与 C1 near 同口径 `blocked_steps>0 & dist_block_min<2 m`）。只增加训练 metrics 日志，不改变观测/动作/奖励/终止/RNG；新增 3 条单测共 151 条。判读与 C1 `near/rejoin/detour/freeze/standstill` 定义写入 `train_log_reading_guide` §2.1、`eval_protocol` §4.1。见 §10.3 |
+| **Case-B privileged teacher + detour progress reward** | 分支 `exp/go2w-caseb-detour-reward` | `GO2W_WORLD_PATH=1` 扩展到 case B（nominal 路径含非 blocker invalid 段）：`_seed_case_b_world_paths` 用 `Prm.world_astar_path(..., extra_obstacle_mask=None, clearance_m=0.31)` 生成干净 H_world 参考路线写入 `WorldPathTracker`，与 case A 的 prop 路线统一 reward/critic 参考；actor 观测不变（nominal local path + depth）。`Prm.world_astar_path` 增加无 footprint 缓存 EDT。新增可选 `detour_path_progress` 奖励（`GO2W_DETOUR_PROGRESS_WEIGHT`，仅 world-path active 回合按 gated progress 每米付款，默认 0）；新增 `success_invalid_path` 桶与 `world_path_teacher_frac`/`case_b_teacher_frac`/`invalid_path_episode` 指标。新增 2 条单测，全量 153 条。见 §4.8、§9.1、§10.3 |

@@ -625,6 +625,7 @@ class BucketSuccessTracker:
         "blocker",
         "blocker_near",
         "no_blocker",
+        "invalid_path",
     )
 
     def __init__(self, window_episodes: int = BUCKET_SUCCESS_WINDOW_EPISODES):
@@ -955,6 +956,11 @@ class RobotNavigationGoalCommand(CommandTerm):
         for bucket in BucketSuccessTracker.BUCKETS:
             self.metrics[f"success_{bucket}"] = torch.zeros(self.num_envs, device=self.device)
             self.metrics[f"n_{bucket}"] = torch.zeros(self.num_envs, device=self.device)
+        # World-path teacher diagnostics (case A = prop blocker route, case B = clean route for
+        # invalid/noisy nominal paths, both training-only privileged references).
+        self.metrics["world_path_teacher_frac"] = torch.zeros(self.num_envs, device=self.device)
+        self.metrics["case_b_teacher_frac"] = torch.zeros(self.num_envs, device=self.device)
+        self.metrics["invalid_path_episode"] = torch.zeros(self.num_envs, device=self.device)
 
     def _init_success_buckets(self):
         """Initialize per-episode terrain/blocker bucket state and rolling success tracker."""
@@ -963,6 +969,8 @@ class RobotNavigationGoalCommand(CommandTerm):
         self._episode_is_stairs = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self._episode_stairs_dir = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self._episode_has_blocker = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._episode_has_invalid_path = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._episode_case_b_teacher = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
 
     def _get_terrain_labels(self) -> list[str]:
         if getattr(self, "_terrain_class_labels", None) is None:
@@ -1004,6 +1012,57 @@ class RobotNavigationGoalCommand(CommandTerm):
             self._episode_has_blocker[env_ids] = mask[env_ids].any(dim=1)
         else:
             self._episode_has_blocker[env_ids] = False
+
+        seg_passable = getattr(self.paths_manager, "seg_passable", None)
+        if seg_passable is not None:
+            invalid = ~seg_passable[env_ids]
+            if mask is not None:
+                invalid = invalid & ~mask[env_ids]
+            self._episode_has_invalid_path[env_ids] = invalid.any(dim=1)
+        else:
+            self._episode_has_invalid_path[env_ids] = False
+        self._episode_case_b_teacher[env_ids] = False
+
+    def _seed_case_b_world_paths(self, env_ids_tensor: torch.Tensor) -> None:
+        """Seed the privileged teacher route for case B (invalid/noisy nominal paths).
+
+        Case A (episode_prop) stores the blocker-aware H_world route in `_place_episode_blocker`.
+        Case B has no local valid path: the nominal path clips a wall / noise and `seg_passable` is
+        False without a blocker event. A clean world-map A* route (`clearance=0.31 m`) is computed as
+        the training-only reference, so critic observations and progress/deviation/heading rewards
+        use one unified detour reference for both cases. The actor still sees only the nominal local
+        path + depth; this does not add any privileged input to the deployed policy.
+        """
+        world_paths = getattr(self, "world_paths", None)
+        if not hasattr(self, "_episode_case_b_teacher"):
+            return
+        self._episode_case_b_teacher[env_ids_tensor] = False
+        if world_paths is None or self.paths_manager is None:
+            return
+        for env_id in env_ids_tensor.tolist():
+            if bool(world_paths.active[env_id]):
+                continue
+            if not bool(self._episode_has_invalid_path[env_id]):
+                continue
+            gp = self.paths_manager.paths[int(env_id)]
+            path_h = np.asarray(gp.path, dtype=np.float64)
+            if path_h.ndim != 2 or path_h.shape[0] < 2:
+                continue
+            clean_h = gp.prm.world_astar_path(
+                path_h[0, :2],
+                path_h[-1, :2],
+                None,
+                clearance_m=EPISODE_BLOCKER_CLEARANCE_M,
+            )
+            if clean_h is None or len(clean_h) < 2:
+                continue
+            world_pts = gp.prm.rescale_points_to_world(
+                torch.as_tensor(clean_h, dtype=torch.float32, device=self.device)
+            )
+            if world_pts.shape[0] > world_paths.max_points:
+                continue
+            world_paths.set(int(env_id), world_pts)
+            self._episode_case_b_teacher[env_id] = True
 
     def _refresh_bucket_metrics(self) -> None:
         tracker = getattr(self, "_success_buckets", None)
@@ -1073,6 +1132,8 @@ class RobotNavigationGoalCommand(CommandTerm):
                     tracker.record("blocker_near", ok)
             else:
                 tracker.record("no_blocker", ok)
+            if bool(self._episode_has_invalid_path[ids[j]]):
+                tracker.record("invalid_path", ok)
         self._refresh_bucket_metrics()
 
     # =========================================================================
@@ -1689,6 +1750,7 @@ class RobotNavigationGoalCommand(CommandTerm):
         )
         self._place_episode_blocker(env_ids_tensor, terrain_indices)
         self._assign_success_buckets(env_ids_tensor, terrain_indices)
+        self._seed_case_b_world_paths(env_ids_tensor)
         # Refresh only the body-frame transform on the reset step, so the first critic observation
         # after reset is encoded with the new spawn pose. This must NOT call `update`: that is the
         # stateful per-step progress bookkeeping, and `_update_command` already runs it later in
@@ -1839,6 +1901,13 @@ class RobotNavigationGoalCommand(CommandTerm):
         self.metrics["velocity_toward_goal"] = (velocity_2d * direction_to_goal).sum(dim=1)
         self.metrics["success_rate"] = self.success_tracker.get_success_rate()
         self._refresh_bucket_metrics()
+        world_paths = getattr(self, "world_paths", None)
+        if world_paths is not None:
+            self.metrics["world_path_teacher_frac"] = world_paths.active.float()
+        else:
+            self.metrics["world_path_teacher_frac"].zero_()
+        self.metrics["case_b_teacher_frac"] = self._episode_case_b_teacher.float()
+        self.metrics["invalid_path_episode"] = self._episode_has_invalid_path.float()
 
         # Path tracking diagnostics (from the cache filled in `_update_command`).
         if self._cached_path_dist is not None:

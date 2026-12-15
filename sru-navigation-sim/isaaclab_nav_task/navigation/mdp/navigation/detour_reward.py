@@ -31,3 +31,20 @@ def world_path_enabled() -> bool:
     bit-for-bit.
     """
     return os.environ.get("GO2W_WORLD_PATH", "0").strip().lower() in TRUE_VALUES
+
+
+def detour_progress_weight() -> float:
+    """Extra reward weight (per metre) for progress along the privileged detour route.
+
+    `GO2W_DETOUR_PROGRESS_WEIGHT` (default unset/0 = disabled). On world-path active episodes
+    (`GO2W_WORLD_PATH=1`), `progress_along_path` already pays 1.2/m along the detour route; this
+    term adds a configurable second payment on the same gated progress so detour-following can be
+    amplified without changing the nominal path-following weight.
+    """
+    raw = os.environ.get("GO2W_DETOUR_PROGRESS_WEIGHT", "").strip()
+    if not raw:
+        return 0.0
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ValueError(f"GO2W_DETOUR_PROGRESS_WEIGHT must be numeric, got {raw!r}.") from exc

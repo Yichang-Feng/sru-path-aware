@@ -465,20 +465,31 @@ class Prm:
         self,
         start_xy: np.ndarray,
         goal_xy: np.ndarray,
-        extra_obstacle_mask: np.ndarray,
-        clearance_m: float,
+        extra_obstacle_mask: Optional[np.ndarray] = None,
+        clearance_m: float = 0.31,
     ) -> Optional[np.ndarray]:
-        """Cell A* on H_world with the extra footprint; returns decimated `(x, y, height)` points.
+        """Cell A* on H_world with an optional extra footprint; returns decimated `(x, y, height)`.
 
         Same constraints as `grid_astar`, but on the world maps plus `extra_obstacle_mask` (the
-        episode prop footprint). `None` means no route at this clearance. `world_detour_exists`
-        is the boolean form of this call.
+        episode prop footprint when one is placed). `extra_obstacle_mask=None` routes on the clean
+        world map, which is the privileged teacher route for invalid/noisy nominal paths (case B).
+        The padded-world distance transform is cached per tile for the no-footprint case so the
+        per-reset case-B teacher does not repeat an EDT over the whole 300x300 map.
+        `None` means no route at this clearance. `world_detour_exists` is the boolean form.
         """
         h = self._world_height_np
         rows, cols = h.shape
-        extra = extra_obstacle_mask.astype(bool, copy=False)
-        free = self._world_free_np & ~self._padding_np & ~extra
-        clear = (distance_transform_edt(free) * self.h_scale) >= clearance_m
+        free = self._world_free_np & ~self._padding_np
+        if extra_obstacle_mask is not None:
+            extra = extra_obstacle_mask.astype(bool, copy=False)
+            free = free & ~extra
+            clear_distance = distance_transform_edt(free) * self.h_scale
+        else:
+            clear_distance = getattr(self, "_world_padded_clearance_m", None)
+            if clear_distance is None or clear_distance.shape != free.shape:
+                clear_distance = distance_transform_edt(free) * self.h_scale
+                self._world_padded_clearance_m = clear_distance
+        clear = clear_distance >= clearance_m
         s = (int(round(float(start_xy[0]))), int(round(float(start_xy[1]))))
         g = (int(round(float(goal_xy[0]))), int(round(float(goal_xy[1]))))
 
