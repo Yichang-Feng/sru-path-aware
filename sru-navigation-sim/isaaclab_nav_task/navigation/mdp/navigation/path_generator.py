@@ -1617,16 +1617,30 @@ class WorldPathTracker:
     the progress/deviation/heading rewards use it on prop episodes (`active=True`). Inactive
     episodes fall back to the nominal path at every call site, so both layouts share one code path.
 
-    Progress uses the same rate limit and per-step cap as the nominal v2 tracker: the projection is
-    followed at most `SYNC_RATE` m/step and credit is paid at most `PAY_CAP` m/step, so a U-shaped
-    detour cannot bank metres it never walked. The world path is always passable, so there is no
+    Progress uses the same payment contract as the nominal v2 tracker: the projection is followed
+    at most `SYNC_RATE` m/step, credit is paid at most `PAY_CAP` m/step while within `gate_m` of
+    the route and within `CONT_TOL` of the projection, and the optional S1b displacement cap
+    (`GO2W_S1B_DISPLACEMENT_CAP`) applies. The world path is always passable, so there is no
     invalid/relax/settlement machinery here - continuous payment is the intended teacher signal.
     """
 
-    def __init__(self, num_envs: int, max_points: int, device: torch.device):
+    def __init__(
+        self,
+        num_envs: int,
+        max_points: int,
+        device: torch.device,
+        gate_m: float = 0.8,
+        s1b_displacement_cap: Optional[bool] = None,
+    ):
         self.num_envs = int(num_envs)
         self.max_points = int(max_points)
         self.device = device
+        self.gate_m = float(gate_m)
+        self.s1b_displacement_cap = (
+            os.environ.get("GO2W_S1B_DISPLACEMENT_CAP", "1") != "0"
+            if s1b_displacement_cap is None
+            else bool(s1b_displacement_cap)
+        )
         self.points_w = torch.zeros((self.num_envs, self.max_points, 3), dtype=torch.float32, device=device)
         self.mask = torch.zeros((self.num_envs, self.max_points), dtype=torch.bool, device=device)
         self.cum = torch.zeros((self.num_envs, self.max_points), dtype=torch.float32, device=device)
@@ -1637,6 +1651,8 @@ class WorldPathTracker:
         self.progress = torch.zeros((self.num_envs,), dtype=torch.float32, device=device)
         self._last_inv_pos: Optional[torch.Tensor] = None
         self._last_inv_rot: Optional[torch.Tensor] = None
+        self._prev_robot_pos_w: Optional[torch.Tensor] = None
+        self._prev_pos_valid = torch.zeros((self.num_envs,), dtype=torch.bool, device=device)
 
     def reset(self, env_ids) -> None:
         if isinstance(env_ids, torch.Tensor):
@@ -1653,6 +1669,7 @@ class WorldPathTracker:
         self.s_reward[ids] = 0.0
         self.distance[ids] = float("inf")
         self.progress[ids] = 0.0
+        self._prev_pos_valid[ids] = False
 
     def set(self, env_id: int, points_w: torch.Tensor) -> None:
         """Record one env's world-frame reference path, `(M, 3)`, and activate it."""
@@ -1674,9 +1691,30 @@ class WorldPathTracker:
         self.distance[env_id] = float("inf")
         self.progress[env_id] = 0.0
         self.active[env_id] = True
+        self._prev_pos_valid[env_id] = False
+
+    def refresh_frame(self, inverse_pos: torch.Tensor, inverse_rot: torch.Tensor) -> None:
+        """Refresh only the body-frame transform used by the encoders.
+
+        The stateful progress bookkeeping must run exactly once per sim step in `update`; the
+        reset-placement path uses this after teleporting the robot so the first critic observation
+        sees the new spawn frame without consuming (or zeroing) the step's progress.
+        """
+        self._last_inv_pos = inverse_pos
+        self._last_inv_rot = inverse_rot
 
     def update(self, inverse_pos: torch.Tensor, inverse_rot: torch.Tensor, robot_pos_w: torch.Tensor) -> None:
         """Project every env onto its reference path and pay the advance. Call once per sim step."""
+        if self._prev_robot_pos_w is None:
+            disp = torch.zeros((self.num_envs,), dtype=torch.float32, device=self.device)
+            disp_valid = torch.zeros_like(self.active)
+            self._prev_robot_pos_w = robot_pos_w.clone()
+        else:
+            disp = torch.norm(robot_pos_w - self._prev_robot_pos_w, dim=1)
+            disp_valid = self._prev_pos_valid.clone()
+            self._prev_robot_pos_w = robot_pos_w.clone()
+        self._prev_pos_valid.fill_(True)
+
         self._last_inv_pos = inverse_pos
         self._last_inv_rot = inverse_rot
         self.progress = torch.zeros_like(self.progress)
@@ -1684,10 +1722,10 @@ class WorldPathTracker:
         a = pts[:, :-1]
         b = pts[:, 1:]
         seg = b - a
-        lens = torch.norm(seg, dim=-1) + EPS
+        lens = torch.norm(seg, dim=-1) + 1e-9
         valid = self.mask[:, :-1] & self.mask[:, 1:]
         robot = robot_pos_w[:, None, :2]
-        t = (-torch.sum((robot - a) * seg, dim=-1) / (lens**2)).clamp(0.0, 1.0)
+        t = (torch.sum((robot - a) * seg, dim=-1) / (lens**2)).clamp(0.0, 1.0)
         proj = a + t.unsqueeze(-1) * seg
         dist = torch.norm(robot - proj, dim=-1)
         dist = torch.where(valid, dist, torch.full_like(dist, float("inf")))
@@ -1700,8 +1738,14 @@ class WorldPathTracker:
         active = self.active
         self.distance = torch.where(active, best_d, torch.full_like(best_d, float("inf")))
         s_track_new = self.s_track + (s_glob - self.s_track).clamp(-SYNC_RATE, SYNC_RATE)
+        payable = active & (best_d <= self.gate_m) & ((s_glob - s_track_new).abs() <= CONT_TOL)
         advance = (s_track_new - self.s_reward).clamp(min=0.0, max=PAY_CAP)
-        self.progress = torch.where(active, advance, torch.zeros_like(advance))
+        if self.s1b_displacement_cap:
+            slide = payable & disp_valid & (advance > S1B_CAP_TRIGGER_RATIO * disp)
+            advance = torch.where(
+                slide, torch.minimum(advance, S1B_CAP_RATIO * disp + S1B_CAP_SLACK_M), advance
+            )
+        self.progress = torch.where(payable & (advance > EPS), advance, torch.zeros_like(advance))
         self.s_reward = torch.where(active, torch.maximum(self.s_reward, s_track_new), self.s_reward)
         self.s_track = torch.where(active, s_track_new, self.s_track)
 

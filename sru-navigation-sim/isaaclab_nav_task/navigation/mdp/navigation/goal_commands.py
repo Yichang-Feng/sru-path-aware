@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 import os
+from collections import deque
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Tuple, Optional
 
@@ -98,6 +99,31 @@ DWELL_EMA_WINDOW_EPISODES: float = 2000.0
 
 Only affects how fast `RobotNavigationGoalCommand.dwell_run_ema` follows the data, i.e. how quickly
 `mdp/curriculums.py:dwell_steps_curriculum` can react to the policy becoming able to hold the goal.
+"""
+
+BUCKET_SUCCESS_WINDOW_EPISODES: int = 200
+"""Rolling window (in finished episodes) for the per-terrain / per-blocker success metrics.
+
+Training episodes end at ~60-80/iteration at 1046 envs, so 200 episodes is roughly the last
+2-3 iterations: responsive enough for a 1000-iteration review yet much less noisy than the
+per-env 10-episode `success_rate`. The companion `n_*` metrics report how many finished episodes
+are currently in each bucket window (0 means the bucket is empty, not "0 % success").
+"""
+
+STAIR_DZ_THRESHOLD_M: float = 0.3
+"""|goal z - spawn z| threshold (m) used to split stairs episodes into up / down / flat.
+
+Matches the evaluation scoreboard (`summarize_eval_battery.py::UP_DZ`): `paths_w[-1, 2] -
+paths_w[0, 2]` is the planned route's net elevation change, so a flat path across a stairs tile
+lands in `stairs_flat` rather than `stairs_up`.
+"""
+
+BLOCKER_NEAR_M: float = 2.0
+"""Distance threshold (m) for the near-blocked training bucket.
+
+Same rule as the C1 scoreboard: an episode's path contains a blocker segment (`world_blocker_mask`)
+AND the robot spent at least one step in the relaxed/blocked neighbourhood (`blocked_steps > 0`)
+AND came within this distance of the blocker (`dist_block_min < 2 m`).
 """
 
 
@@ -582,6 +608,77 @@ def select_episode_blocker_vertex(gp, path_h, path_w) -> tuple[int, np.ndarray] 
     return None
 
 
+class BucketSuccessTracker:
+    """Rolling per-bucket success rates for training diagnostics.
+
+    Buckets are conditioned on the episode's environment at reset (terrain label / path elevation /
+    blocker placement), while the outcome is the actual termination success (1 = goal dwell
+    completed, 0 = timeout / fall / flip / dwell failure). Each bucket keeps its own fixed-size
+    window so changing sample counts (e.g. blocker probability curriculum) do not bias the rates.
+    """
+
+    BUCKETS = (
+        "stairs",
+        "stairs_up",
+        "stairs_down",
+        "stairs_flat",
+        "blocker",
+        "blocker_near",
+        "no_blocker",
+    )
+
+    def __init__(self, window_episodes: int = BUCKET_SUCCESS_WINDOW_EPISODES):
+        self.window = max(1, int(window_episodes))
+        self.buffers = {bucket: deque(maxlen=self.window) for bucket in self.BUCKETS}
+
+    def record(self, bucket: str, success: bool) -> None:
+        if bucket in self.buffers:
+            self.buffers[bucket].append(1.0 if success else 0.0)
+
+    def rate(self, bucket: str) -> float:
+        values = self.buffers.get(bucket)
+        if not values:
+            return 0.0
+        return float(sum(values) / len(values))
+
+    def count(self, bucket: str) -> int:
+        values = self.buffers.get(bucket)
+        return len(values) if values is not None else 0
+
+
+def classify_terrain_tiles(terrain) -> list[str]:
+    """Classify each terrain tile as doors / stairs / pits / maze / non_maze.
+
+    Mirrors `eval_policy.py::classify_tiles` so the training-side bucket names and the deterministic
+    evaluation's per-tile buckets mean the same thing. The terrain generator records the door and
+    stair platform masks explicitly; only the remaining tiles use the height-field heuristic
+    (pits below ground, maze by wall density).
+    """
+    heights = getattr(terrain, "_height_field_visual", None)
+    if heights is None:
+        return ["all"]
+    platform_mask = getattr(terrain, "_height_field_platform_mask", None)
+    door_points = getattr(terrain, "_height_field_door_points", None)
+    labels: list[str] = []
+    for i, tile in enumerate(heights):
+        if door_points is not None and float(door_points[i, 0, 0]) >= 0:
+            labels.append("doors")
+            continue
+        if platform_mask is not None and float(platform_mask[i].float().mean()) >= 0.01:
+            labels.append("stairs")
+            continue
+        h = tile.detach().cpu().numpy() if hasattr(tile, "detach") else np.asarray(tile)
+        pit_frac = float((h < 0).mean())
+        wall_frac = float((h > 10).mean())
+        if pit_frac >= 0.01:
+            labels.append("pits")
+        elif wall_frac >= 0.12:
+            labels.append("maze")
+        else:
+            labels.append("non_maze")
+    return labels
+
+
 class RobotNavigationGoalCommand(CommandTerm):
     """Command generator for robot navigation goal positions.
 
@@ -608,6 +705,7 @@ class RobotNavigationGoalCommand(CommandTerm):
         self._init_standstill_buffers()
         self._init_detour_diagnostics()
         self._init_metrics()
+        self._init_success_buckets()
 
         # Position sampling (lazy initialization)
         self._sampling_initialized = False
@@ -852,6 +950,130 @@ class RobotNavigationGoalCommand(CommandTerm):
         self.metrics["jump_over_invalid_frac"] = torch.zeros(self.num_envs, device=self.device)
         self.metrics["jump_paid_m"] = torch.zeros(self.num_envs, device=self.device)
         self.metrics["unpaid_disp_m"] = torch.zeros(self.num_envs, device=self.device)
+        # Rolling per-bucket success rates (logged every reset; refreshed from the persistent
+        # tracker in `_update_metrics` so the reset-time zeroing does not wipe them mid-episode).
+        for bucket in BucketSuccessTracker.BUCKETS:
+            self.metrics[f"success_{bucket}"] = torch.zeros(self.num_envs, device=self.device)
+            self.metrics[f"n_{bucket}"] = torch.zeros(self.num_envs, device=self.device)
+
+    def _init_success_buckets(self):
+        """Initialize per-episode terrain/blocker bucket state and rolling success tracker."""
+        self._success_buckets = BucketSuccessTracker(BUCKET_SUCCESS_WINDOW_EPISODES)
+        self._terrain_class_labels: Optional[list[str]] = None
+        self._episode_is_stairs = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._episode_stairs_dir = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self._episode_has_blocker = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+
+    def _get_terrain_labels(self) -> list[str]:
+        if getattr(self, "_terrain_class_labels", None) is None:
+            try:
+                self._terrain_class_labels = classify_terrain_tiles(self.env.scene.terrain)
+            except Exception:
+                self._terrain_class_labels = ["all"]
+        return self._terrain_class_labels
+
+    def _assign_success_buckets(self, env_ids: torch.Tensor, terrain_indices: torch.Tensor) -> None:
+        """Record the new episode's terrain / stair direction / blocker buckets.
+
+        Called at the end of `_sample_and_place` after the path and any episode blockers are rebuilt,
+        so a placement retry overwrites the attempt that failed the A* check.
+        """
+        if not hasattr(self, "_episode_is_stairs"):
+            return
+        labels = self._get_terrain_labels()
+        n = len(env_ids)
+        is_stairs = torch.zeros((n,), dtype=torch.bool, device=self.device)
+        for j, tile in enumerate(terrain_indices.tolist()):
+            if 0 <= int(tile) < len(labels) and labels[int(tile)] == "stairs":
+                is_stairs[j] = True
+        self._episode_is_stairs[env_ids] = is_stairs
+
+        dirs = torch.zeros((n,), dtype=torch.long, device=self.device)
+        paths_w = getattr(self.paths_manager, "paths_w", None)
+        if paths_w is not None and n > 0:
+            dz = paths_w[env_ids, -1, 2] - paths_w[env_ids, 0, 2]
+            dirs = torch.where(
+                dz > STAIR_DZ_THRESHOLD_M,
+                torch.ones_like(dirs),
+                torch.where(dz < -STAIR_DZ_THRESHOLD_M, torch.full_like(dirs, 2), dirs),
+            )
+        self._episode_stairs_dir[env_ids] = dirs
+
+        mask = getattr(self.paths_manager, "world_blocker_mask", None)
+        if mask is not None:
+            self._episode_has_blocker[env_ids] = mask[env_ids].any(dim=1)
+        else:
+            self._episode_has_blocker[env_ids] = False
+
+    def _refresh_bucket_metrics(self) -> None:
+        tracker = getattr(self, "_success_buckets", None)
+        if tracker is None:
+            return
+        for bucket in BucketSuccessTracker.BUCKETS:
+            rate_key = f"success_{bucket}"
+            count_key = f"n_{bucket}"
+            if rate_key in self.metrics:
+                self.metrics[rate_key].fill_(tracker.rate(bucket))
+            if count_key in self.metrics:
+                self.metrics[count_key].fill_(float(tracker.count(bucket)))
+
+    def _record_success_buckets(self, env_ids: Sequence[int] | torch.Tensor | slice) -> None:
+        """Fold finished episodes' outcomes into the per-terrain / per-blocker rolling windows.
+
+        Runs in `reset()` before `_resample` clears the old episode's diagnostics. The outcome is
+        read from `SuccessRateTracker` (the termination-time 1/0 written by `goal_reached_buffer`),
+        not the reset-step `in_goal` observation, so it matches `early_termination`'s success rule.
+        Startup `env.reset()` (episode_length_buf == 0) is not counted.
+        """
+        tracker = getattr(self, "_success_buckets", None)
+        if tracker is None:
+            return
+        if isinstance(env_ids, torch.Tensor):
+            ids = env_ids.to(device=self.device, dtype=torch.long)
+        elif isinstance(env_ids, slice):
+            ids = torch.arange(self.num_envs, device=self.device)
+        else:
+            ids = torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
+        if ids.numel() == 0:
+            return
+        finished = self.env.episode_length_buf[ids] > 0
+        if not bool(finished.any()):
+            return
+        ids = ids[finished]
+        buf = self.success_tracker.buffer
+        buf_size = int(buf.shape[1])
+        write_idx = self.success_tracker.write_index[ids]
+        has_result = write_idx > 0
+        last = (write_idx - 1).clamp(min=0) % max(buf_size, 1)
+        success = buf[ids, last] > 0
+
+        is_stairs = self._episode_is_stairs[ids]
+        stairs_dir = self._episode_stairs_dir[ids]
+        has_blocker = self._episode_has_blocker[ids]
+        blocked_steps = self._diag_blocked_steps[ids]
+        dist_min = self._diag_block_dist_min[ids]
+        near = (
+            has_blocker
+            & (blocked_steps > 0)
+            & torch.isfinite(dist_min)
+            & (dist_min >= 0)
+            & (dist_min < BLOCKER_NEAR_M)
+        )
+        for j, env_id in enumerate(ids.tolist()):
+            if not bool(has_result[j]):
+                continue
+            ok = bool(success[j])
+            if bool(is_stairs[j]):
+                tracker.record("stairs", ok)
+                d = int(stairs_dir[j].item())
+                tracker.record("stairs_up" if d == 1 else ("stairs_down" if d == 2 else "stairs_flat"), ok)
+            if bool(has_blocker[j]):
+                tracker.record("blocker", ok)
+                if bool(near[j]):
+                    tracker.record("blocker_near", ok)
+            else:
+                tracker.record("no_blocker", ok)
+        self._refresh_bucket_metrics()
 
     # =========================================================================
     # Command Interface
@@ -1101,7 +1323,12 @@ class RobotNavigationGoalCommand(CommandTerm):
         # prop placement. Off by default; only used by the critic path observation and the reward
         # reference, never by the actor.
         self.world_paths = (
-            WorldPathTracker(self.num_envs, max_points=512, device=self.device)
+            WorldPathTracker(
+                self.num_envs,
+                max_points=512,
+                device=self.device,
+                gate_m=float(self.cfg.path_cfg.gate_normal_m),
+            )
             if world_path_enabled()
             else None
         )
@@ -1110,6 +1337,11 @@ class RobotNavigationGoalCommand(CommandTerm):
 
     def _place_episode_blocker(self, env_ids_tensor: torch.Tensor, terrain_indices: torch.Tensor) -> None:
         """Place one kinematic 0.6 x 0.6 x 0.8 m blocker on each eligible generated path."""
+        world_paths = getattr(self, "world_paths", None)
+        if world_paths is not None:
+            # Every placement attempt starts from the nominal path; a retry that does not place
+            # a blocker must not inherit the previous attempt's H_world route.
+            world_paths.reset(env_ids_tensor)
         if not self._episode_blocker_enabled:
             return
 
@@ -1283,10 +1515,9 @@ class RobotNavigationGoalCommand(CommandTerm):
             env_ids_tensor = torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
 
         # Reset tracking once for the whole reset; a retry only re-places the robot, it must not
-        # re-open the episode's tracking state.
+        # re-open the episode's tracking state. `world_paths` is cleared per placement attempt in
+        # `_place_episode_blocker` so a failed attempt cannot leave a stale route active.
         self._reset_tracking_state(env_ids)
-        if getattr(self, "world_paths", None) is not None:
-            self.world_paths.reset(env_ids_tensor)
 
         remaining = env_ids_tensor
         for attempt in range(resample_tries):
@@ -1457,15 +1688,18 @@ class RobotNavigationGoalCommand(CommandTerm):
             env_ids=env_ids_tensor,
         )
         self._place_episode_blocker(env_ids_tensor, terrain_indices)
-        # Refresh the world-path tracker's body-frame transform on the reset step, so the first
-        # critic observation after reset is encoded with the new spawn pose instead of the previous
-        # episode's. The batched update is safe for envs that did not reset (their pose has not
-        # moved since the last step, so their advance is ~0).
+        self._assign_success_buckets(env_ids_tensor, terrain_indices)
+        # Refresh only the body-frame transform on the reset step, so the first critic observation
+        # after reset is encoded with the new spawn pose. This must NOT call `update`: that is the
+        # stateful per-step progress bookkeeping, and `_update_command` already runs it later in
+        # the same step. Calling it here advanced the projection and ratcheted `s_reward`, then
+        # `_update_command` saw zero movement and overwrote the progress with 0 for every active
+        # env on every step that reset at least one env.
         if getattr(self, "world_paths", None) is not None:
             inv_pos, inv_rot = subtract_frame_transforms(
                 self.robot.data.root_pos_w, self.robot.data.root_quat_w
             )
-            self.world_paths.update(inv_pos, inv_rot, self.robot.data.root_pos_w)
+            self.world_paths.refresh_frame(inv_pos, inv_rot)
 
         # Initialize distance metrics (from the spawn the robot was just placed at)
         self.initial_distance_to_goal[env_ids] = torch.norm(
@@ -1604,6 +1838,7 @@ class RobotNavigationGoalCommand(CommandTerm):
         direction_to_goal = position_error_2d / torch.clamp(torch.norm(position_error_2d, dim=1, keepdim=True), min=1e-6)
         self.metrics["velocity_toward_goal"] = (velocity_2d * direction_to_goal).sum(dim=1)
         self.metrics["success_rate"] = self.success_tracker.get_success_rate()
+        self._refresh_bucket_metrics()
 
         # Path tracking diagnostics (from the cache filled in `_update_command`).
         if self._cached_path_dist is not None:
@@ -1681,7 +1916,9 @@ class RobotNavigationGoalCommand(CommandTerm):
             self.dwell_stage_episodes += int(run.numel())
 
         self.command_counter[env_ids] = 0
+        self._record_success_buckets(env_ids)
         self._resample(env_ids)
+        self._refresh_bucket_metrics()
 
         # Return mean metrics
         extras = {}

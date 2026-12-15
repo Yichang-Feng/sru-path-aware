@@ -1,0 +1,3 @@
+interface:
+  display_name: "Lab82 Evaluation"
+  short_description: "Run and monitor path-aware evals on remote lab82 (flaky CPU)."

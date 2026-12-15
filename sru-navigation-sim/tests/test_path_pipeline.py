@@ -3514,3 +3514,270 @@ def test_world_path_tracker_tracks_progress_and_encodes():
     assert local.shape == (2, 5, 4)
     distances = local[0, :, 3].exp() - 1.0
     assert torch.allclose(distances, torch.tensor([0.4, 0.8, 1.2, 1.6, 2.0]), atol=1e-3)
+
+
+# ---------------------------------------------------------------------------
+# World-path tracker: step timing, payment gate, CONT_TOL and S1b (2026-12-15)
+# ---------------------------------------------------------------------------
+
+
+def _world_tracker(monkeypatch=None, gate_m=0.8, **kwargs):
+    from isaaclab_nav_task.navigation.mdp.navigation.path_generator import WorldPathTracker
+
+    if monkeypatch is not None:
+        monkeypatch.delenv("GO2W_S1B_DISPLACEMENT_CAP", raising=False)
+    return WorldPathTracker(1, 64, torch.device("cpu"), gate_m=gate_m, **kwargs)
+
+
+def _straight_10m():
+    xs = torch.linspace(0.0, 10.0, 41)
+    return torch.stack([xs, torch.zeros_like(xs), torch.zeros_like(xs)], dim=-1)
+
+
+def _wp_update(tracker, x, y=0.0):
+    robot = torch.tensor([[x, y, 0.0]])
+    inv_pos = -robot.clone()
+    inv_rot = torch.tensor([[1.0, 0.0, 0.0, 0.0]])
+    tracker.update(inv_pos, inv_rot, robot)
+
+
+def _wp_refresh(tracker, x, y=0.0):
+    robot = torch.tensor([[x, y, 0.0]])
+    inv_pos = -robot.clone()
+    inv_rot = torch.tensor([[1.0, 0.0, 0.0, 0.0]])
+    tracker.refresh_frame(inv_pos, inv_rot)
+
+
+def test_world_path_refresh_frame_does_not_consume_step_progress():
+    """The reset-placement frame refresh must not zero or advance the per-step progress.
+
+    Regression: `_sample_and_place` called the stateful `update` on the whole batch and
+    `_update_command` called it again later in the same step. The second call saw zero movement
+    and overwrote `progress` with 0 for every active env whenever any env reset (~every step at
+    1046 envs), so the world-path progress reward was effectively always zero.
+    """
+    tracker = _world_tracker()
+    tracker.set(0, _straight_10m())
+    _wp_update(tracker, 0.2)
+    assert float(tracker.progress[0]) == pytest.approx(0.2, abs=1e-5)
+
+    # A reset of another env happens mid-step: only the body-frame transform is refreshed.
+    _wp_refresh(tracker, 0.3)
+    assert float(tracker.progress[0]) == pytest.approx(0.2, abs=1e-5)
+    assert float(tracker.s_track[0]) == pytest.approx(0.2, abs=1e-5)
+
+    # The single stateful update at the end of the step pays the new advance.
+    _wp_update(tracker, 0.3)
+    assert float(tracker.progress[0]) == pytest.approx(0.1, abs=1e-5)
+
+
+def test_world_path_payment_respects_the_gate_and_contact_tolerance():
+    tracker = _world_tracker(gate_m=0.8)
+    tracker.set(0, _straight_10m())
+    # Far outside the 0.8 m corridor: projection progresses but no metres are paid, and the
+    # reward frontier ratchets (leaving the path never earns retroactive credit).
+    _wp_update(tracker, 1.0, y=2.0)
+    assert float(tracker.progress[0]) == pytest.approx(0.0, abs=1e-6)
+    assert float(tracker.s_track[0]) == pytest.approx(1.0, abs=1e-5)
+
+    # A 1.6 m projection jump in one step exceeds CONT_TOL (0.5 m): no payment.
+    tracker2 = _world_tracker(gate_m=0.8)
+    tracker2.set(0, _straight_10m())
+    _wp_update(tracker2, 0.0)
+    _wp_update(tracker2, 1.6)
+    assert float(tracker2.progress[0]) == pytest.approx(0.0, abs=1e-6)
+
+
+def test_world_path_payment_uses_the_s1b_displacement_cap(monkeypatch):
+    """A U-shaped route folded into 2 cm: a 2 cm body step must not pay 1 m of projection arc."""
+    u_path = torch.tensor(
+        [[0.0, 0.0, 0.0], [0.7, 0.0, 0.0], [0.7, 0.02, 0.0], [0.0, 0.02, 0.0]],
+        dtype=torch.float32,
+    )
+    tracker = _world_tracker(monkeypatch)
+    tracker.set(0, u_path)
+    _wp_update(tracker, 0.0, 0.0)
+    _wp_update(tracker, 0.0, 0.02)
+    assert float(tracker.progress[0]) == pytest.approx(0.05, abs=1e-5)
+
+    monkeypatch.setenv("GO2W_S1B_DISPLACEMENT_CAP", "0")
+    from isaaclab_nav_task.navigation.mdp.navigation.path_generator import WorldPathTracker
+
+    off = WorldPathTracker(1, 64, torch.device("cpu"))
+    off.set(0, u_path)
+    _wp_update(off, 0.0, 0.0)
+    _wp_update(off, 0.0, 0.02)
+    assert float(off.progress[0]) == pytest.approx(1.0, abs=1e-5)
+
+
+def test_world_path_is_cleared_on_every_placement_attempt(monkeypatch):
+    """A failed placement attempt must not leave its H_world route active for a retry."""
+    from types import SimpleNamespace
+
+    from isaaclab_nav_task.navigation.mdp.navigation import path_generator
+    from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import (
+        RobotNavigationGoalCommand,
+    )
+    from isaaclab_nav_task.navigation.mdp.navigation.path_generator import WorldPathTracker
+
+    class AssetProbe:
+        def write_root_pose_to_sim(self, poses, env_ids):
+            pass
+
+        def write_root_velocity_to_sim(self, velocities, env_ids):
+            pass
+
+    class SceneProbe:
+        def __init__(self, terrain):
+            self.terrain = terrain
+
+        def __getitem__(self, name):
+            assert name == "episode_blocker"
+            return AssetProbe()
+
+    xs = np.linspace(20, 180, 15)
+    path_h = np.stack([xs, np.full_like(xs, 20.0), np.zeros_like(xs)], axis=1)
+    path_w = path_h * np.array([H_SCALE, H_SCALE, 0.0])
+    gp = SimpleNamespace(prm=_corridor_prm(5, 35), path=path_h.tolist())
+    tracker = WorldPathTracker(1, 16, torch.device("cpu"))
+    tracker.set(0, torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]))
+    assert bool(tracker.active[0])
+
+    cmd = RobotNavigationGoalCommand.__new__(RobotNavigationGoalCommand)
+    cmd._env = SimpleNamespace(device="cpu")
+    cmd._debug_vis_handle = None
+    cmd._episode_blocker_enabled = True
+    cmd.world_paths = tracker
+    cmd.paths_manager = SimpleNamespace(
+        paths=[gp],
+        paths_w=torch.tensor(path_w[None], dtype=torch.float32),
+        mark_episode_blocker=lambda env_ids, vertices, blocker_xy, cfg: None,
+    )
+    terrain = SimpleNamespace(
+        _height_field_door_points=torch.full((1, 2, 4), -1.0),
+        # Stairs tile -> ineligible for a blocker; this attempt places nothing.
+        _height_field_stair_mask=torch.ones((1, 200, 200), dtype=torch.bool),
+        _height_field_visual=torch.zeros((1, 200, 200), dtype=torch.int16),
+        _height_field_blocker_eligible=torch.tensor([[True]]),
+    )
+    cmd.env = SimpleNamespace(scene=SceneProbe(terrain))
+    cmd.cfg = SimpleNamespace(
+        path_cfg=v2_cfg(block_prob_start=1.0, block_prob_end=1.0, block_prob_ramp_iters=1)
+    )
+    path_generator.set_path_curriculum_iteration(4000)
+    monkeypatch.setattr(path_generator.torch, "rand", lambda shape, device: torch.zeros(shape))
+
+    cmd._place_episode_blocker(torch.tensor([0]), torch.tensor([0]))
+    assert not bool(tracker.active[0])
+
+
+# ---------------------------------------------------------------------------
+# Training-side per-terrain / per-blocker success buckets
+# ---------------------------------------------------------------------------
+
+
+def test_bucket_success_tracker_uses_a_fixed_rolling_window():
+    from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import BucketSuccessTracker
+
+    tracker = BucketSuccessTracker(window_episodes=4)
+    assert tracker.count("stairs") == 0
+    assert tracker.rate("stairs") == 0.0, "empty bucket reports 0 rate with n=0"
+    assert tracker.count("blocker_near") == 0
+
+    for outcome in (True, False, True, True, False):
+        tracker.record("stairs", outcome)
+    # Window 4 keeps the last four: [False, True, True, False] -> 0.5
+    assert tracker.count("stairs") == 4
+    assert tracker.rate("stairs") == pytest.approx(0.5)
+    # Buckets are independent.
+    tracker.record("blocker", True)
+    assert tracker.rate("blocker") == pytest.approx(1.0)
+    assert tracker.rate("stairs") == pytest.approx(0.5)
+
+
+def test_classify_terrain_tiles_matches_the_eval_bucket_rules():
+    from types import SimpleNamespace
+
+    from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import classify_terrain_tiles
+
+    heights = torch.zeros((5, 20, 20), dtype=torch.int16)
+    heights[2] = -5          # pits: below ground
+    heights[3, :, :10] = 50  # maze: 50 % wall cells (> 10)
+    platform = torch.zeros((5, 20, 20), dtype=torch.bool)
+    platform[1, :5, :2] = True  # 10/400 = 0.025 -> stairs
+    door = torch.full((5, 2, 2), -1.0)
+    door[0, 0, 0] = 5
+    terrain = SimpleNamespace(
+        _height_field_visual=heights,
+        _height_field_platform_mask=platform,
+        _height_field_door_points=door,
+    )
+    assert classify_terrain_tiles(terrain) == ["doors", "stairs", "pits", "maze", "non_maze"]
+    assert classify_terrain_tiles(SimpleNamespace()) == ["all"]
+
+
+def test_goal_command_assigns_and_records_terrain_and_blocker_success_buckets():
+    from types import SimpleNamespace
+
+    from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import (
+        BucketSuccessTracker,
+        RobotNavigationGoalCommand,
+        SuccessRateTracker,
+    )
+
+    cmd = RobotNavigationGoalCommand.__new__(RobotNavigationGoalCommand)
+    cmd._env = SimpleNamespace(num_envs=5, device=torch.device("cpu"))
+    cmd._debug_vis_handle = None
+    cmd._terrain_class_labels = ["stairs", "stairs", "maze", "non_maze", "non_maze"]
+
+    # Stairs classification + flat/up/down elevation split + blocker path mask.
+    paths_w = torch.zeros((5, 15, 3))
+    paths_w[1, -1, 2] = 1.5   # env1 stairs up
+    paths_w[3, -1, 2] = -0.8  # env3 stairs down; env0 stairs flat
+    blocker_mask = torch.zeros((5, 14), dtype=torch.bool)
+    blocker_mask[1, 3] = True
+    blocker_mask[3, 4] = True
+    blocker_mask[4, 5] = True
+    cmd.paths_manager = SimpleNamespace(paths_w=paths_w, world_blocker_mask=blocker_mask)
+    cmd._episode_is_stairs = torch.zeros(5, dtype=torch.bool)
+    cmd._episode_stairs_dir = torch.zeros(5, dtype=torch.long)
+    cmd._episode_has_blocker = torch.zeros(5, dtype=torch.bool)
+    cmd._assign_success_buckets(torch.arange(5), torch.tensor([0, 0, 2, 1, 4]))
+    assert cmd._episode_is_stairs.tolist() == [True, True, False, True, False]
+    assert cmd._episode_stairs_dir.tolist() == [0, 1, 0, 2, 0]
+    assert cmd._episode_has_blocker.tolist() == [False, True, False, True, True]
+
+    # Record finished episodes: outcome comes from SuccessRateTracker, startup env (buf 0) skipped.
+    cmd.env = SimpleNamespace(episode_length_buf=torch.tensor([10.0, 20.0, 0.0, 5.0, 7.0]))
+    cmd.success_tracker = SuccessRateTracker(5, torch.device("cpu"), buffer_size=3)
+    cmd.success_tracker.record_result(
+        torch.tensor([1.0, 0.0, 0.0, 1.0, 0.0]), torch.tensor([0, 1, 3, 4])
+    )
+    cmd._success_buckets = BucketSuccessTracker(window_episodes=10)
+    cmd.metrics = {}
+    for bucket in BucketSuccessTracker.BUCKETS:
+        cmd.metrics[f"success_{bucket}"] = torch.zeros(5)
+        cmd.metrics[f"n_{bucket}"] = torch.zeros(5)
+    cmd._diag_blocked_steps = torch.tensor([0.0, 4.0, 0.0, 2.0, 1.0])
+    cmd._diag_block_dist_min = torch.tensor([float("inf"), 1.5, float("inf"), 3.0, 0.5])
+
+    cmd._record_success_buckets(torch.arange(5))
+    # stairs: env0 flat success, env1 up fail, env3 down success; startup env2 (maze) skipped.
+    assert cmd._success_buckets.count("stairs") == 3
+    assert cmd._success_buckets.rate("stairs") == pytest.approx(2.0 / 3.0)
+    assert cmd._success_buckets.count("stairs_flat") == 1
+    assert cmd._success_buckets.rate("stairs_flat") == pytest.approx(1.0)
+    assert cmd._success_buckets.count("stairs_up") == 1
+    assert cmd._success_buckets.rate("stairs_up") == pytest.approx(0.0)
+    assert cmd._success_buckets.count("stairs_down") == 1
+    assert cmd._success_buckets.rate("stairs_down") == pytest.approx(1.0)
+    # blocker: env1 fail, env3 success, env4 fail -> 1/3; near requires dist<2 m (env1, env4)
+    assert cmd._success_buckets.count("blocker") == 3
+    assert cmd._success_buckets.rate("blocker") == pytest.approx(1.0 / 3.0)
+    assert cmd._success_buckets.count("blocker_near") == 2
+    assert cmd._success_buckets.rate("blocker_near") == pytest.approx(0.0)
+    # no_blocker: env0 success only (startup env2 skipped; env1/3/4 have blocker paths)
+    assert cmd._success_buckets.count("no_blocker") == 1
+    assert cmd._success_buckets.rate("no_blocker") == pytest.approx(1.0)
+    assert cmd.metrics["success_stairs"][0].item() == pytest.approx(2.0 / 3.0)
+    assert cmd.metrics["n_blocker"][4].item() == pytest.approx(3.0)

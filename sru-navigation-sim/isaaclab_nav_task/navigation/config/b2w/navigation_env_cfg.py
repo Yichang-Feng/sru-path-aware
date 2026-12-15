@@ -13,7 +13,11 @@ from isaaclab.sensors import patterns
 from isaaclab.assets import RigidObjectCfg
 import isaaclab.sim as sim_utils
 
-from isaaclab_nav_task.navigation.navigation_env_cfg import NavigationEnvCfg, RewardsCfg
+from isaaclab_nav_task.navigation.navigation_env_cfg import (
+    NavigationEnvCfg,
+    RewardsCfg,
+    apply_multimesh_blocker_depth_camera,
+)
 from isaaclab_nav_task.navigation.config.path_aware import (  # noqa: F401
     EVAL_TERRAIN_COLS,
     EVAL_TERRAIN_ROWS,
@@ -349,6 +353,9 @@ class B2WNavigationEnvCfg(NavigationEnvCfg):
                 ),
                 init_state=RigidObjectCfg.InitialStateCfg(pos=(0.0, 0.0, -20.0)),
             )
+            # The plain RayCaster only sees `/World/ground`; add the kinematic cube as a second,
+            # transform-tracked target so the actor's depth observation actually contains it.
+            apply_multimesh_blocker_depth_camera(self)
 
         self.scene.terrain.max_init_terrain_level = 10
         self.scene.terrain.terrain_generator.difficulty_range = [0.5, 1.0]

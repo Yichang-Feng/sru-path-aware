@@ -36,6 +36,8 @@ from isaaclab.app import AppLauncher
 parser = argparse.ArgumentParser(description="Play a trained navigation policy with RSL-RL.")
 parser.add_argument("--video", action="store_true", default=False, help="Record videos during play.")
 parser.add_argument("--video_length", type=int, default=200, help="Length of the recorded video (in steps).")
+parser.add_argument("--video_path", type=str, default="", help="Output mp4 path (default: <repo>/videos/<task>_<checkpoint>.mp4).")
+parser.add_argument("--video_fps", type=int, default=5, help="Frames per second of the recorded video (control step is 5 Hz).")
 parser.add_argument("--num_envs", type=int, default=None, help="Number of environments to simulate.")
 parser.add_argument("--task", type=str, default=None, help="Name of the task.")
 parser.add_argument("--checkpoint", type=str, default=None, help="Path to model checkpoint.")
@@ -61,8 +63,10 @@ parser.add_argument(
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
 
-# Always enable cameras
-args_cli.enable_cameras = True
+# Cameras/RTX rendering are needed only for video recording (the depth sensor itself is a
+# ray-caster and does not require them). Forcing this on breaks headless runs without a display.
+if args_cli.video:
+    args_cli.enable_cameras = True
 
 # Launch simulation
 app_launcher = AppLauncher(args_cli)
@@ -241,9 +245,18 @@ def main():
     # Override config from command line
     if args_cli.num_envs is not None:
         env_cfg.scene.num_envs = args_cli.num_envs
+    if args_cli.video:
+        # Follow env 0's robot from a third-person view so a single-env recording is readable.
+        env_cfg.viewer.origin_type = "asset_root"
+        env_cfg.viewer.asset_name = "robot"
+        env_cfg.viewer.env_index = 0
+        env_cfg.viewer.eye = (2.5, 2.5, 2.0)
+        env_cfg.viewer.lookat = (0.0, 0.0, 0.2)
+        env_cfg.viewer.resolution = (960, 540)
 
     # Create the environment
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
+    gym_env = env.unwrapped if hasattr(env, "unwrapped") else env
     # Wrap the environment
     env = RslRlVecEnvWrapper(env)
 
@@ -260,6 +273,21 @@ def main():
 
     # Load checkpoint with compatibility handling (optimizer not needed for inference)
     load_checkpoint_with_fallback(runner, resume_path, load_optimizer=False)
+
+    video_writer = None
+    video_output = None
+    if args_cli.video:
+        import imageio.v2 as imageio
+        from pathlib import Path
+
+        if args_cli.video_path:
+            video_output = args_cli.video_path
+        else:
+            repo_root = Path(__file__).resolve().parents[2]
+            video_output = str(repo_root / "videos" / f"{args_cli.task}_{Path(resume_path).stem}.mp4")
+        Path(video_output).parent.mkdir(parents=True, exist_ok=True)
+        video_writer = imageio.get_writer(video_output, fps=args_cli.video_fps, macro_block_size=None)
+        print(f"[INFO] Recording video to {video_output} ({args_cli.video_length} steps @ {args_cli.video_fps} fps)", flush=True)
 
     # Export JIT if requested
     if args_cli.export_jit:
@@ -293,26 +321,37 @@ def main():
     # Simulate environment
     step_count = 0
     ablate_effect = 0.0
-    while simulation_app.is_running():
-        if args_cli.max_steps is not None and step_count >= args_cli.max_steps:
-            print(f"[INFO] Reached max_steps ({args_cli.max_steps}). Simulation playback finished successfully.", flush=True)
-            if path_slice is not None and step_count > 0:
-                print(f"[INFO] Mean |Δaction| when the path is zeroed: {ablate_effect / step_count:.4f}", flush=True)
-            break
-        # Run policy
-        with torch.inference_mode():
-            actions = policy(obs)
-            if path_slice is not None:
-                ablated = obs.clone()
-                ablated[:, path_slice] = 0.0
-                ablate_effect += float(torch.norm(policy(ablated) - actions, dim=-1).mean().item())
-        # Step environment
-        obs, _, _, _ = env.step(actions)
-        if isinstance(obs, tuple):
-            obs = obs[0]
-        if hasattr(obs, "keys"):
-            obs = obs["policy"]
-        step_count += 1
+    try:
+        while simulation_app.is_running():
+            if args_cli.max_steps is not None and step_count >= args_cli.max_steps:
+                print(f"[INFO] Reached max_steps ({args_cli.max_steps}). Simulation playback finished successfully.", flush=True)
+                if path_slice is not None and step_count > 0:
+                    print(f"[INFO] Mean |Δaction| when the path is zeroed: {ablate_effect / step_count:.4f}", flush=True)
+                break
+            if video_writer is not None and step_count >= args_cli.video_length:
+                print(f"[INFO] Recorded {step_count} frames to {video_output}", flush=True)
+                break
+            # Run policy
+            with torch.inference_mode():
+                actions = policy(obs)
+                if path_slice is not None:
+                    ablated = obs.clone()
+                    ablated[:, path_slice] = 0.0
+                    ablate_effect += float(torch.norm(policy(ablated) - actions, dim=-1).mean().item())
+            # Step environment
+            obs, _, _, _ = env.step(actions)
+            if isinstance(obs, tuple):
+                obs = obs[0]
+            if hasattr(obs, "keys"):
+                obs = obs["policy"]
+            step_count += 1
+            if video_writer is not None:
+                frame = gym_env.render()
+                if frame is not None and frame.size > 0:
+                    video_writer.append_data(frame)
+    finally:
+        if video_writer is not None:
+            video_writer.close()
 
     # Close the environment
     env.close()

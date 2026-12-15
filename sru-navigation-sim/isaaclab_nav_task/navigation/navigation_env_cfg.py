@@ -9,6 +9,7 @@ This module provides the base environment configuration for navigation tasks
 with visual perception using depth cameras.
 """
 
+import copy
 import math
 import os
 from dataclasses import MISSING
@@ -24,7 +25,14 @@ from isaaclab.managers import RewardTermCfg as RewTerm
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.managers import TerminationTermCfg as DoneTerm
 from isaaclab.scene import InteractiveSceneCfg
-from isaaclab.sensors import ContactSensorCfg, RayCasterCfg, patterns, RayCasterCameraCfg
+from isaaclab.sensors import (
+    ContactSensorCfg,
+    MultiMeshRayCasterCameraCfg,
+    RayCasterCfg,
+    RayCasterCameraCfg,
+    patterns,
+)
+from isaaclab_nav_task.navigation.mdp.navigation.blocker_raycast import BlockerAwareRayCasterCameraCfg
 from isaaclab.terrains import TerrainImporterCfg
 from isaaclab.utils import configclass
 from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, ISAACLAB_NUCLEUS_DIR
@@ -460,3 +468,44 @@ class NavigationEnvCfg(ManagerBasedRLEnvCfg):
         self.scene.terrain.max_init_terrain_level = 10
         self.scene.terrain.terrain_generator.difficulty_range = [0.5, 1.0]
         self.scene.terrain.terrain_generator.curriculum = False
+
+def apply_multimesh_blocker_depth_camera(env_cfg) -> None:
+    """Make the depth ray-caster also hit the per-episode kinematic blocker.
+
+    `RayCasterCamera` only supports a single static mesh (`/World/ground`), and the IsaacLab
+    `RayCaster` explicitly rejects multiple targets. The `episode_prop` blocker is a separate
+    kinematic `RigidObject` prim (`{ENV_REGEX_NS}/episode_blocker`), so the plain ray-caster
+    never produced a single pixel for it: the actor's depth observation was blind to the prop
+    (and the policy could only drive straight into it). `MultiMeshRayCasterCamera` supports
+    primitive-shape meshes and dynamic transform tracking, so it can ray-cast the terrain and the
+    per-env cube together while keeping the camera pose/intrinsics and the depth noise/encoder
+    pipeline unchanged. Only enabled when the scene actually defines an episode blocker; blocker
+    modes that bake obstacles into the terrain mesh need no extra ray-cast target.
+    """
+    camera_cfg = getattr(env_cfg.scene, "raycast_camera", None)
+    blocker_cfg = getattr(env_cfg.scene, "episode_blocker", None)
+    if camera_cfg is None or blocker_cfg is None:
+        return
+    if isinstance(camera_cfg, MultiMeshRayCasterCameraCfg):
+        return
+    blocker_target = BlockerAwareRayCasterCameraCfg.RaycastTargetCfg(
+        prim_expr=blocker_cfg.prim_path,
+        is_shared=True,
+        track_mesh_transforms=True,
+    )
+    env_cfg.scene.raycast_camera = BlockerAwareRayCasterCameraCfg(
+        prim_path=camera_cfg.prim_path,
+        update_period=camera_cfg.update_period,
+        history_length=camera_cfg.history_length,
+        debug_vis=camera_cfg.debug_vis,
+        offset=copy.deepcopy(camera_cfg.offset),
+        data_types=list(camera_cfg.data_types),
+        depth_clipping_behavior=camera_cfg.depth_clipping_behavior,
+        pattern_cfg=copy.deepcopy(camera_cfg.pattern_cfg),
+        max_distance=camera_cfg.max_distance,
+        drift_range=tuple(camera_cfg.drift_range),
+        ray_cast_drift_range=copy.deepcopy(camera_cfg.ray_cast_drift_range),
+        visualizer_cfg=copy.deepcopy(camera_cfg.visualizer_cfg),
+        ray_alignment=camera_cfg.ray_alignment,
+        mesh_prim_paths=[*camera_cfg.mesh_prim_paths, blocker_target],
+    )

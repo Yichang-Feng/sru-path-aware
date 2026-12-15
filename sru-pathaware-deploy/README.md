@@ -62,6 +62,13 @@ path 80         = [target_path 60 | target_path_local 20]
 > 因为实机上这个数只和 map↔odom 对齐一样好。`PathStep.distance_to_path` 仍然计算，仅作诊断
 > 打印，不进入观测。
 
+> **布局范围（2026-12-15）**：本目录的导出器 / `path_obs.py` / ROS 节点 / `policy_meta.json`
+> 目前只支持上面的默认 v1.6 布局（`policy obs 2656 = 16 + 80 + 2560`，`path 80 = 15 全局 + 5 局部`）。
+> 用 `GO2W_ACTOR_LOCAL_ONLY=1` 训练出的 checkpoint 是 **2600 = 16 + 24 + 2560**（6 个非均匀局部点
+> 0.4/0.8/1.2/2.0/3.0/4.5 m，raw `log(1+d)`，无全局路径），**当前不能直接走这套部署链路**：
+> `export/export_policy.py` 硬编码了 `NUM_ACTOR_OBS=2656` / `PATH_LENGTH=80` / `LOCAL_PATH_POINTS=5`，
+> 需要同步后重新导出。
+
 必须保持的约定：
 
 - **base_link，不是 base_footprint**；完整四元数（含 roll/pitch），不是只取 yaw。

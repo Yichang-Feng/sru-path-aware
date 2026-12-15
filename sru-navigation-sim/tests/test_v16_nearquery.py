@@ -468,3 +468,60 @@ def test_world_path_switch_is_off_by_default(monkeypatch):
     critic = cfg.observations.critic
     assert critic.target_path.func.__name__ == "generated_path_reshaped"
     assert critic.target_path_local.func.__name__ == "generated_path_local_reshaped"
+
+
+def test_episode_prop_depth_camera_raycasts_the_kinematic_blocker(monkeypatch):
+    """The depth camera must see the episode_prop cube, not only `/World/ground`.
+
+    Plain `RayCaster` only supports a single static mesh, so before this the actor's depth image
+    contained zero pixels of the kinematic blocker (the policy drove straight into it). The
+    episode_prop config switches the sensor to `MultiMeshRayCasterCamera` with the blocker prim
+    as a second, transform-tracked target while preserving pose/intrinsics/noise settings.
+    """
+    monkeypatch.setenv("GO2W_BLOCKER_MODE", "episode_prop")
+    monkeypatch.setenv("GO2W_DETOUR_REWARD", "1")
+    monkeypatch.delenv("GO2W_ACTOR_LOCAL_ONLY", raising=False)
+    monkeypatch.delenv("GO2W_WORLD_PATH", raising=False)
+
+    from isaaclab.sensors import MultiMeshRayCasterCameraCfg
+
+    from isaaclab_nav_task.navigation.config.go2w.navigation_env_cfg import (
+        GO2W_V1P6_CAMERA_FX,
+        GO2W_V1P6_CAMERA_POS,
+        Go2WNavigationEnvCfg_PathAwareV1p6,
+    )
+
+    cfg = Go2WNavigationEnvCfg_PathAwareV1p6()
+    cam = cfg.scene.raycast_camera
+    assert isinstance(cam, MultiMeshRayCasterCameraCfg)
+    assert list(cam.mesh_prim_paths[:1]) == ["/World/ground"]
+    targets = [t for t in cam.mesh_prim_paths[1:] if not isinstance(t, str)]
+    assert len(targets) == 1
+    target = targets[0]
+    assert target.prim_expr == "{ENV_REGEX_NS}/episode_blocker"
+    assert target.track_mesh_transforms is True
+    assert target.is_shared is True
+    # Go2W v1p6's pose/intrinsics/period overrides must apply to the converted config.
+    assert tuple(cam.offset.pos) == tuple(GO2W_V1P6_CAMERA_POS)
+    assert (cam.pattern_cfg.width, cam.pattern_cfg.height) == (64, 40)
+    assert cam.pattern_cfg.horizontal_aperture == pytest.approx(64 * 1.0 / GO2W_V1P6_CAMERA_FX)
+    assert cam.update_period == cfg.decimation * cfg.sim.dt
+    assert list(cam.data_types) == ["distance_to_image_plane"]
+
+
+def test_blocker_off_keeps_the_plain_static_raycast_camera(monkeypatch):
+    monkeypatch.delenv("GO2W_BLOCKER_MODE", raising=False)
+    monkeypatch.delenv("GO2W_ACTOR_LOCAL_ONLY", raising=False)
+    monkeypatch.delenv("GO2W_WORLD_PATH", raising=False)
+
+    from isaaclab.sensors import MultiMeshRayCasterCameraCfg, RayCasterCameraCfg
+
+    from isaaclab_nav_task.navigation.config.go2w.navigation_env_cfg import (
+        Go2WNavigationEnvCfg_PathAwareV1p6,
+    )
+
+    cfg = Go2WNavigationEnvCfg_PathAwareV1p6()
+    cam = cfg.scene.raycast_camera
+    assert not isinstance(cam, MultiMeshRayCasterCameraCfg)
+    assert isinstance(cam, RayCasterCameraCfg)
+    assert list(cam.mesh_prim_paths) == ["/World/ground"]
