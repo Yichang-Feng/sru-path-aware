@@ -445,6 +445,17 @@ A* `Prm.world_astar_path` 算全程 spawn→goal 路线（带 prop footprint，`
   `world_path_active()` 回合按同样 gated `progress` 再付一次每米奖励（`per_metre`），权重由
   `GO2W_DETOUR_PROGRESS_WEIGHT` 控制（默认未设=0，不改变既有 run）。用于实验“奖励 actor 沿绕开
   障碍物的路径行进”；nominal 回合为 0。
+- **无 footprint 世界 A* 的 numba 加速（2026-12-15）**：`Prm.world_astar_path(extra_obstacle_mask=None)`
+  的 case-B 调用改为 numba 编译的 8 邻域 A*（`_world_astar_fast` / `_world_astar_fast_raw`），约束与
+  代价值完全保持（`free & ~padding`、clearance ≥ `clearance_m`、相邻格高度差 ≤ `max_height_diff`、
+  对角步要求两正交格可通行、start/goal 豁免、单位/√2 步长），只可能在**等代价最优路**上因
+  tie-break 选中另一条同样合法等长的路线（300×300 测试图上原 Python 参考 0.3–1.0 s/次，numba
+  中位 0.1–1.7 ms/次）。原纯 Python 实现保留为 `_world_astar_python`：带 footprint 的 case-A 投放
+  门控仍走 Python（保证投放行为不变）；numba 不可用、内核异常或堆容量溢出时也回退 Python。
+  AppLauncher 注入的 Isaac Sim `pip_prebundle` 里旧 `coverage`（7.4.4）缺 `coverage.types.Tracer`，
+  会让 numba import 报 AttributeError；`_get_numba_world_astar` 在 `coverage` 尚未导入时临时将其
+  屏蔽（numba 对可选 coverage 捕获 ImportError），导入后恢复。单测覆盖：fast/reference 全路径
+  约束与总长一致、返回抽稀路径端点、以及强制 numba 缺失时回退 Python。
 
 - **critic 观测**：`apply_world_path_observations`（`path_aware.py`）把 critic 的 `target_path` /
   `target_path_local` 换成 `generated_path_world_reshaped` / `generated_path_local_world_reshaped`；
@@ -1225,3 +1236,4 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **Training bucket success metrics** | 本次 | `goal_commands.py` 新增 `BucketSuccessTracker`、`classify_terrain_tiles` 与 `Metrics/robot_goal/success_{stairs,stairs_up,stairs_down,stairs_flat,blocker,blocker_near,no_blocker}` + `n_*`（200 局滚动窗口，outcome 取 `success_tracker` termination 结果；`blocker_near` 与 C1 near 同口径 `blocked_steps>0 & dist_block_min<2 m`）。只增加训练 metrics 日志，不改变观测/动作/奖励/终止/RNG；新增 3 条单测共 151 条。判读与 C1 `near/rejoin/detour/freeze/standstill` 定义写入 `train_log_reading_guide` §2.1、`eval_protocol` §4.1。见 §10.3 |
 | **Case-B privileged teacher + detour progress reward** | 分支 `exp/go2w-caseb-detour-reward` | `GO2W_WORLD_PATH=1` 扩展到 case B（nominal 路径含非 blocker invalid 段）：`_seed_case_b_world_paths` 用 `Prm.world_astar_path(..., extra_obstacle_mask=None, clearance_m=0.31)` 生成干净 H_world 参考路线写入 `WorldPathTracker`，与 case A 的 prop 路线统一 reward/critic 参考；actor 观测不变（nominal local path + depth）。`Prm.world_astar_path` 增加无 footprint 缓存 EDT。新增可选 `detour_path_progress` 奖励（`GO2W_DETOUR_PROGRESS_WEIGHT`，仅 world-path active 回合按 gated progress 每米付款，默认 0）；新增 `success_invalid_path` 桶与 `world_path_teacher_frac`/`case_b_teacher_frac`/`invalid_path_episode` 指标。新增 2 条单测，全量 153 条。见 §4.8、§9.1、§10.3 |
 | **关闭 Go2W V1p6 path dropout** | 本次 | `Go2WNavMDPORunnerPathAwareV1p6Cfg.__post_init__` 把继承自 B2W 的 `algorithm.path_dropout_prob` 从 0.2 改为 0.0（B2W 仍为 0.2）。理由：dropout 回合是 episode 级整局屏蔽路径（local-only 下 6 个局部点即 actor 全部路径输入），奖励仍按不可见的真实路径支付，策略学成“没路径→站住”（`--ablate_path zero`：SR 0.005、freeze 0.97），约 20% 训练回合以超时结束，r3/probcur 训练 `time_out` 长期钉在 0.17–0.19 的伪影地板；关闭后训练分布与 eval/Play（从不施加 dropout）一致。单测：Go2W v1.6 `path_dropout_prob == 0`、B2W 仍 0.2（新断言在旧实现上失败）。见 §5.4、§7、§8.3、§11 |
+| **numba 加速无 footprint 世界 A*** | 本次 | `prm.py`: `Prm.world_astar_path(extra_obstacle_mask=None)` 新增 numba 编译的 8 邻域 A* fast path（`_world_astar_fast`；约束/代价与参考完全一致，等代价最优路 tie-break 可能不同），原 Python 实现保留为 `_world_astar_python` 作为带 footprint（case A）与 numba 不可用/溢出时的 fallback；`_get_numba_world_astar` 惰性编译并临时屏蔽 AppLauncher 注入的旧 bundled `coverage` 以修复 numba import。单测新增 2 条（fast/reference 约束与总长一致、numba 缺失回退），共 155 条。见 §4.8 |

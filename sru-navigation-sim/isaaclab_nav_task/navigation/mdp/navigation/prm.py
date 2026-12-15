@@ -17,6 +17,7 @@ from __future__ import annotations
 import heapq
 import math
 import random
+import sys
 from typing import Optional, TYPE_CHECKING
 
 import numpy as np
@@ -29,6 +30,188 @@ from isaaclab_nav_task.terrains.terrain_constants import THRESHOLDS
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
+
+
+_NUMBA_WORLD_ASTAR = None
+_NUMBA_WORLD_ASTAR_TRIED = False
+_WORLD_ASTAR_FALLBACK = object()
+
+
+def _get_numba_world_astar():
+    """Lazily compile the numba 8-neighbour A* kernel for the no-footprint world route.
+
+    The pure-Python reference A* (`Prm._world_astar_python`) is correct but mid-BFS plateau
+    expansion on a 300x300 world grid costs 0.3-1.0 s per call; case-B seeding calls it on ~60%
+    of environmental resets. This kernel keeps the exact same constraints (free & padding mask,
+    clearance >= clearance_m, per-step height diff <= max_height_diff, diagonal steps require both
+    orthogonal cells passable, start/goal cell exemption) and 8-neighbour unit/sqrt2 costs, so the
+    returned route has the same cost class; tie-breaking among equal-cost optimal routes may pick
+    a different (equally valid) route than the Python reference. Returns None if numba is missing.
+
+    The kernel returns `(status, flat_cells)`: 0 = no route, 1 = route found (flat `x * cols + y`
+    indices start->goal), 2 = heap-capacity overflow (caller must fall back to the Python path).
+    """
+    global _NUMBA_WORLD_ASTAR, _NUMBA_WORLD_ASTAR_TRIED
+    if _NUMBA_WORLD_ASTAR_TRIED:
+        return _NUMBA_WORLD_ASTAR
+    _NUMBA_WORLD_ASTAR_TRIED = True
+    # AppLauncher adds Isaac Sim's bundled `pip_prebundle` to sys.path, whose old `coverage`
+    # (7.4.4) lacks `coverage.types.Tracer` and makes numba fail to import with an
+    # AttributeError. Numba only uses coverage for optional JIT-coverage hooks and catches
+    # ImportError itself, so hide coverage for the import if it was not imported already.
+    if "coverage" not in sys.modules:
+        sys.modules["coverage"] = None
+        try:
+            from numba import njit
+        except Exception:
+            return None
+        finally:
+            if sys.modules.get("coverage") is None:
+                del sys.modules["coverage"]
+    else:
+        try:
+            from numba import njit
+        except Exception:
+            return None
+
+    @njit(cache=False)
+    def _kernel(h, free, clear, sx, sy, gx, gy, max_dh):
+        rows, cols = h.shape
+        if sx < 0 or sy < 0 or sx >= rows or sy >= cols or gx < 0 or gy < 0 or gx >= rows or gy >= cols:
+            return 0, np.empty(0, dtype=np.int32)
+        n = rows * cols
+        sf = sx * cols + sy
+        gf = gx * cols + gy
+        hf = h.reshape(n)
+        ff = free.reshape(n)
+        cf = clear.reshape(n)
+        if not ff[sf] or not ff[gf]:
+            return 0, np.empty(0, dtype=np.int32)
+        if sf == gf:
+            return 1, np.array([sf], dtype=np.int32)
+
+        inf = np.float64(1.0e30)
+        gscore = np.full(n, inf, dtype=np.float64)
+        came = np.full(n, -1, dtype=np.int32)
+        cap = n * 6
+        fa = np.empty(cap, dtype=np.float64)
+        ga = np.empty(cap, dtype=np.float64)
+        ia = np.empty(cap, dtype=np.int32)
+
+        gscore[sf] = 0.0
+        dx0 = gx - sx
+        dy0 = gy - sy
+        fa[0] = math.sqrt(dx0 * dx0 + dy0 * dy0)
+        ga[0] = 0.0
+        ia[0] = sf
+        size = 1
+        found = False
+        while size > 0:
+            f = fa[0]
+            pg = ga[0]
+            cur = ia[0]
+            size -= 1
+            if size > 0:
+                fa[0] = fa[size]
+                ga[0] = ga[size]
+                ia[0] = ia[size]
+                p = 0
+                while True:
+                    l = 2 * p + 1
+                    r = l + 1
+                    sm = p
+                    if l < size and fa[l] < fa[sm]:
+                        sm = l
+                    if r < size and fa[r] < fa[sm]:
+                        sm = r
+                    if sm == p:
+                        break
+                    tf = fa[p]; tg = ga[p]; ti = ia[p]
+                    fa[p] = fa[sm]; ga[p] = ga[sm]; ia[p] = ia[sm]
+                    fa[sm] = tf; ga[sm] = tg; ia[sm] = ti
+                    p = sm
+            if pg > gscore[cur] + 1e-9:
+                continue
+            if cur == gf:
+                found = True
+                break
+            cx = cur // cols
+            cy = cur - cx * cols
+            for k in range(8):
+                if k == 0:
+                    nx = cx + 1; ny = cy; step = 1.0
+                elif k == 1:
+                    nx = cx - 1; ny = cy; step = 1.0
+                elif k == 2:
+                    nx = cx; ny = cy + 1; step = 1.0
+                elif k == 3:
+                    nx = cx; ny = cy - 1; step = 1.0
+                elif k == 4:
+                    nx = cx + 1; ny = cy + 1; step = 1.4142135623730951
+                elif k == 5:
+                    nx = cx + 1; ny = cy - 1; step = 1.4142135623730951
+                elif k == 6:
+                    nx = cx - 1; ny = cy + 1; step = 1.4142135623730951
+                else:
+                    nx = cx - 1; ny = cy - 1; step = 1.4142135623730951
+                if nx < 0 or ny < 0 or nx >= rows or ny >= cols:
+                    continue
+                nb = nx * cols + ny
+                if not ff[nb]:
+                    continue
+                if nb != sf and nb != gf and not cf[nb]:
+                    continue
+                if abs(float(hf[cur]) - float(hf[nb])) > max_dh:
+                    continue
+                if k >= 4:
+                    o1 = cx * cols + ny
+                    o2 = nx * cols + cy
+                    if not ff[o1] or (o1 != sf and o1 != gf and not cf[o1]):
+                        continue
+                    if not ff[o2] or (o2 != sf and o2 != gf and not cf[o2]):
+                        continue
+                ng = pg + step
+                if ng < gscore[nb] - 1e-9:
+                    gscore[nb] = ng
+                    came[nb] = cur
+                    if size >= cap:
+                        return 2, np.empty(0, dtype=np.int32)
+                    i = size
+                    size += 1
+                    dxn = nx - gx
+                    dyn = ny - gy
+                    fa[i] = ng + math.sqrt(dxn * dxn + dyn * dyn)
+                    ga[i] = ng
+                    ia[i] = nb
+                    while i > 0:
+                        p = (i - 1) // 2
+                        if fa[p] <= fa[i]:
+                            break
+                        tf = fa[p]; tg = ga[p]; ti = ia[p]
+                        fa[p] = fa[i]; ga[p] = ga[i]; ia[p] = ia[i]
+                        fa[i] = tf; ga[i] = tg; ia[i] = ti
+                        i = p
+        if not found:
+            return 0, np.empty(0, dtype=np.int32)
+        out = np.empty(n, dtype=np.int32)
+        c = gf
+        m = 0
+        out[m] = c
+        m += 1
+        while c != sf:
+            c = came[c]
+            if c < 0:
+                return 0, np.empty(0, dtype=np.int32)
+            out[m] = c
+            m += 1
+        res = np.empty(m, dtype=np.int32)
+        for i in range(m):
+            res[i] = out[m - 1 - i]
+        return 1, res
+
+    _NUMBA_WORLD_ASTAR = _kernel
+    print("[world-path] numba world A* fast path ready", flush=True)
+    return _NUMBA_WORLD_ASTAR
 
 
 class PrmConfig:
@@ -476,7 +659,84 @@ class Prm:
         The padded-world distance transform is cached per tile for the no-footprint case so the
         per-reset case-B teacher does not repeat an EDT over the whole 300x300 map.
         `None` means no route at this clearance. `world_detour_exists` is the boolean form.
+
+        The no-footprint call takes a numba-compiled fast path (`_world_astar_fast`) that keeps the
+        exact constraints and cost but may pick a different equally-valid optimal route on
+        equal-cost plateaus; if numba is unavailable or its kernel raises overflows, it falls back
+        to the pure-Python reference (`_world_astar_python`). Footprint calls always use the Python
+        reference so case-A blocker placement behaves exactly as before.
         """
+        if extra_obstacle_mask is None:
+            try:
+                fast = self._world_astar_fast(start_xy, goal_xy, clearance_m)
+            except Exception:
+                fast = _WORLD_ASTAR_FALLBACK
+            if fast is not _WORLD_ASTAR_FALLBACK:
+                return fast
+        return self._world_astar_python(start_xy, goal_xy, extra_obstacle_mask, clearance_m)
+
+    def _world_astar_fast(
+        self,
+        start_xy: np.ndarray,
+        goal_xy: np.ndarray,
+        clearance_m: float,
+    ) -> Optional[np.ndarray]:
+        """Numba fast path for `world_astar_path(..., extra_obstacle_mask=None)`.
+
+        Returns the decimated `(x, y, height)` route, `None` when no route exists, or
+        `_WORLD_ASTAR_FALLBACK` when the compiled kernel is unavailable / overflows.
+        """
+        raw = self._world_astar_fast_raw(start_xy, goal_xy, clearance_m)
+        if raw is _WORLD_ASTAR_FALLBACK or raw is None:
+            return raw
+        h = self._world_height_np
+        kept = raw[::3]
+        if kept[-1] != raw[-1]:
+            kept.append(raw[-1])
+        return np.array([[x, y, int(h[x, y])] for x, y in kept], dtype=np.float64)
+
+    def _world_astar_fast_raw(
+        self,
+        start_xy: np.ndarray,
+        goal_xy: np.ndarray,
+        clearance_m: float,
+    ):
+        """Full (non-decimated) cell path from the numba kernel, or `None` / `_WORLD_ASTAR_FALLBACK`."""
+        kernel = _get_numba_world_astar()
+        if kernel is None:
+            return _WORLD_ASTAR_FALLBACK
+        h = self._world_height_np
+        rows, cols = h.shape
+        free = self._world_free_np & ~self._padding_np
+        clear_distance = getattr(self, "_world_padded_clearance_m", None)
+        if clear_distance is None or clear_distance.shape != free.shape:
+            clear_distance = distance_transform_edt(free) * self.h_scale
+            self._world_padded_clearance_m = clear_distance
+        clear = clear_distance >= clearance_m
+        s = (int(round(float(start_xy[0]))), int(round(float(start_xy[1]))))
+        g = (int(round(float(goal_xy[0]))), int(round(float(goal_xy[1]))))
+        status, flat = kernel(
+            np.ascontiguousarray(h, dtype=np.int32),
+            np.ascontiguousarray(free, dtype=np.bool_),
+            np.ascontiguousarray(clear, dtype=np.bool_),
+            s[0], s[1], g[0], g[1],
+            float(self.cfg.max_height_diff),
+        )
+        if status == 2:
+            return _WORLD_ASTAR_FALLBACK
+        if status == 0:
+            return None
+        return [(int(idx) // cols, int(idx) % cols) for idx in flat.tolist()]
+
+    def _world_astar_python(
+        self,
+        start_xy: np.ndarray,
+        goal_xy: np.ndarray,
+        extra_obstacle_mask: Optional[np.ndarray] = None,
+        clearance_m: float = 0.31,
+        decimate: bool = True,
+    ):
+        """Pure-Python cell A* reference and fallback for `world_astar_path`."""
         h = self._world_height_np
         rows, cols = h.shape
         free = self._world_free_np & ~self._padding_np
@@ -533,6 +793,8 @@ class Prm:
         while cells[-1] != s:
             cells.append(came_from[cells[-1]])
         cells.reverse()
+        if not decimate:
+            return cells
         kept = cells[::3]
         if kept[-1] != cells[-1]:
             kept.append(cells[-1])

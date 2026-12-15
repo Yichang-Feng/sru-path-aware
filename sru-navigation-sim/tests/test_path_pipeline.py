@@ -3485,6 +3485,74 @@ def test_world_astar_path_returns_a_route():
     assert np.allclose(path[-1, :2], [180.0, 20.0], atol=1.0)
 
 
+def _world_path_cost_m(cells) -> float:
+    arr = np.asarray(cells, dtype=np.float64)[:, :2]
+    return float(np.hypot(*np.diff(arr, axis=0).T).sum() * H_SCALE)
+
+
+def _assert_world_path_valid(prm: Prm, cells, start, goal, clearance_m: float = 0.31) -> None:
+    """Every step of a full cell path must satisfy the exact `Prm.world_astar_path` constraints."""
+    free = prm._world_free_np & ~prm._padding_np
+    clear_distance = getattr(prm, "_world_padded_clearance_m", None)
+    if clear_distance is None or clear_distance.shape != free.shape:
+        from scipy.ndimage import distance_transform_edt
+
+        clear_distance = distance_transform_edt(free) * prm.h_scale
+    clear = clear_distance >= clearance_m
+    rows, cols = prm._world_height_np.shape
+    s = (int(round(float(start[0]))), int(round(float(start[1]))))
+    g = (int(round(float(goal[0]))), int(round(float(goal[1]))))
+
+    def ok(cell):
+        x, y = cell
+        if x < 0 or y < 0 or x >= rows or y >= cols or not free[x, y]:
+            return False
+        return bool(clear[x, y]) or cell == s or cell == g
+
+    cells = [(int(c[0]), int(c[1])) for c in cells]
+    assert cells[0] == s and cells[-1] == g
+    assert ok(cells[0]) and ok(cells[-1])
+    max_dh = float(prm.cfg.max_height_diff)
+    for i in range(1, len(cells)):
+        px, py = cells[i - 1]
+        x, y = cells[i]
+        assert ok((x, y))
+        assert abs(float(prm._world_height_np[px, py]) - float(prm._world_height_np[x, y])) <= max_dh
+        if x != px and y != py:
+            assert ok((x, py)) and ok((px, y)), "diagonal step cuts a non-passable corner"
+
+
+def test_world_astar_fast_path_matches_python_cost_and_constraints():
+    """The numba fast path must keep the exact no-footprint cost and feasibility contract."""
+    prm = make_prm(make_height_map())
+    start, goal = np.array([10.0, 10.0]), np.array([190.0, 190.0])
+    ref_cells = prm._world_astar_python(start, goal, None, clearance_m=0.31, decimate=False)
+    fast_cells = prm._world_astar_fast_raw(start, goal, clearance_m=0.31)
+    assert isinstance(ref_cells, list), type(ref_cells)
+    assert isinstance(fast_cells, list), (type(fast_cells), fast_cells)
+    assert _world_path_cost_m(fast_cells) == pytest.approx(_world_path_cost_m(ref_cells), abs=1e-6)
+    _assert_world_path_valid(prm, ref_cells, start, goal)
+    _assert_world_path_valid(prm, fast_cells, start, goal)
+    fast = prm.world_astar_path(start, goal, None, clearance_m=0.31)
+    assert fast is not None and fast.shape[1] == 3
+    assert np.allclose(fast[0, :2], start) and np.allclose(fast[-1, :2], goal)
+
+
+def test_world_astar_falls_back_to_python_without_numba(monkeypatch):
+    from isaaclab_nav_task.navigation.mdp.navigation import prm as prm_module
+
+    prm = make_prm(make_height_map())
+    start, goal = np.array([10.0, 10.0]), np.array([190.0, 190.0])
+    ref = prm._world_astar_python(start, goal, None, clearance_m=0.31)
+    assert ref is not None
+    monkeypatch.setattr(prm_module, "_NUMBA_WORLD_ASTAR_TRIED", True)
+    monkeypatch.setattr(prm_module, "_NUMBA_WORLD_ASTAR", None)
+    path = prm.world_astar_path(start, goal, None, clearance_m=0.31)
+    assert path is not None
+    assert np.array_equal(path, ref)
+    _assert_world_path_valid(prm, prm._world_astar_python(start, goal, None, clearance_m=0.31, decimate=False), start, goal)
+
+
 def test_world_path_tracker_tracks_progress_and_encodes():
     from isaaclab_nav_task.navigation.mdp.navigation.path_generator import WorldPathTracker
 
