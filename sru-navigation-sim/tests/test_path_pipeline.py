@@ -3524,6 +3524,10 @@ def _assert_world_path_valid(prm: Prm, cells, start, goal, clearance_m: float = 
 
 def test_world_astar_fast_path_matches_python_cost_and_constraints():
     """The numba fast path must keep the exact no-footprint cost and feasibility contract."""
+    from isaaclab_nav_task.navigation.mdp.navigation import prm as prm_module
+
+    if prm_module._get_numba_world_astar() is None:
+        pytest.skip("numba unavailable; P/world_astar_path uses the Python fallback")
     prm = make_prm(make_height_map())
     start, goal = np.array([10.0, 10.0]), np.array([190.0, 190.0])
     ref_cells = prm._world_astar_python(start, goal, None, clearance_m=0.31, decimate=False)

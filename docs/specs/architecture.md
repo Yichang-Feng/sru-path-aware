@@ -455,7 +455,7 @@ A* `Prm.world_astar_path` 算全程 spawn→goal 路线（带 prop footprint，`
   AppLauncher 注入的 Isaac Sim `pip_prebundle` 里旧 `coverage`（7.4.4）缺 `coverage.types.Tracer`，
   会让 numba import 报 AttributeError；`_get_numba_world_astar` 在 `coverage` 尚未导入时临时将其
   屏蔽（numba 对可选 coverage 捕获 ImportError），导入后恢复。单测覆盖：fast/reference 全路径
-  约束与总长一致、返回抽稀路径端点、以及强制 numba 缺失时回退 Python。
+  约束与总长一致、返回抽稀路径端点、以及强制 numba 缺失时回退 Python（无 numba 环境跳过对比测试）。
 
 - **critic 观测**：`apply_world_path_observations`（`path_aware.py`）把 critic 的 `target_path` /
   `target_path_local` 换成 `generated_path_world_reshaped` / `generated_path_local_world_reshaped`；
