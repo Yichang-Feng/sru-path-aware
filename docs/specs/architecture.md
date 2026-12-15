@@ -574,7 +574,8 @@ v1.1 曾讨论加 2 维（1.5 m 处路径的 cos/sin），**被否决**：部署
 
 - actor 的 6 个局部点仍是图像 near query 的 6 个 token（`local_path_points = 6`）；
 - actor `PathEncoder.max_len = 6`，critic 仍为 20（`critic_path_length = 80`）；
-- path dropout 的 fallback 锚点按 `local_path_distances_m` 构造（方向 +x，`log(1+d)`）；
+- path dropout 的 fallback 锚点按 `local_path_distances_m` 构造（方向 +x，`log(1+d)`）
+  （Go2W V1p6 已把 path dropout 置 0，见 §7）；
 - 旧 checkpoint 不兼容（actor 路径切片 80→24、PathEncoder 20→6）；`ActorCriticSRU.export_onnx`
   的内部 JIT exporter 从模块读取 `path_length`/`num_waypoints`/`local_path_points`，无需额外分支。
   **部署侧尚未同步**：`sru-pathaware-deploy/export/export_policy.py` 仍硬编码 `NUM_ACTOR_OBS=2656`、
@@ -660,11 +661,16 @@ path (80 = 20 点 × 4) ──► PathEncoder(d_model=32, heads=4, max_len=20) �
   token（槽位对齐 `[proprio 0:12 | wp 方向 xyz | wp raw log(1+d)]`），两组输出相加。
   参数是旧权重的切片，`near_pool` 初始化为 mean；**从头训练不需要手术**，`surgery_v1p6.py`
   只在续训旧 checkpoint 时可选。宽度约束见 §5.2。
-- **路径 dropout**（训练期、actor-only、p=0.2、episode 级）：在算法层把 policy 观测的全局
-  路径与局部路径遮掉；局部路径换成前向固定锚点（方向 (1,0,0)、0.4–2.0 m），本体与目标命令
-  保持不变。被 mask 的观测就是存进 rollout 的观测，所以 PPO 重算无需
-  额外的 mask 状态。**Go2W PathAwareV2** 把概率置 0 并保持单 query 模块；**Go2W v1.6 继承
-  B2W**，near/far 与 dropout 都开启。
+- **路径 dropout**（训练期、actor-only、episode 级）：在算法层把 policy 观测的全局
+  路径与局部路径遮掉；局部路径换成前向固定锚点（方向 (1,0,0)、0.4–2.0 m，local-only 布局下为
+  `local_path_distances_m` 的 0.4–4.5 m），本体与目标命令保持不变。被 mask 的观测就是存进
+  rollout 的观测，所以 PPO 重算无需额外的 mask 状态。**B2W** 保留 p=0.2；**Go2W PathAwareV2**
+  把概率置 0 并保持单 query 模块；**Go2W v1.6 自 2026-12-15 起把概率置 0**（此前继承 B2W
+  的 0.2）：dropout 回合整局看不到真实路径而奖励仍按真实路径支付，策略只学到了“没路径→站住”
+  （`--ablate_path zero` 的 SR 0.005 / freeze 0.97），并让约 20% 训练回合超时，形成
+  `time_out≈0.17–0.19` 的日志伪影地板；local-only 下这 6 个局部点还是 actor 全部路径输入，
+  更无保留价值（eval/Play 从不施加 dropout）。若以后要做无路径/路径失效鲁棒性，需先改
+  dropout 回合的奖励语义再开启。
 - 路径用自注意力编码器，输出 32 维隐向量，**旁路 RNN** 直接接到 MLP 输入端（路径不需要记忆，
   它是当前帧的静态地图）；RNN 只吃视觉 + 本体，所以记忆里存的是“我在哪、我在干什么”，不是地图。
   `GO2W_ACTOR_LOCAL_ONLY=1` 时 actor 的 PathEncoder 只有 6 个 token（24 维局部路径），critic 仍为
@@ -746,8 +752,8 @@ loss_i = PPO_loss_i + distill_coef · KL(π_i || π_j)
   时的 0.436 跌到 0.15。压低并提前移动墙后，σ 保持在峰值附近的 0.55–0.67。
 - **v1.6 续训尾段**：4000→6000 续训新增 `log_std_tail_start/end/max`，主日程 0→3600 不变。
 - **Go2W runner 差异**：`PathAwareV2` 把上界覆盖回 +0.1、anneal start 600、关闭尾段，并关闭
-  near/far 与路径 dropout；**`PathAwareV1p6` 完全继承 B2W**（near/far、5 点局部路径、
-  dropout 0.2、sigma 修正、尾段、seed 60）。
+  near/far 与路径 dropout；**`PathAwareV1p6` 继承 B2W 的其余全部**（near/far、5 点局部路径、
+  sigma 修正、尾段、seed 60），**唯一路径 dropout 置 0**（B2W 仍为 0.2，见 §7）。
 - **v1.8 低噪声臂**：`GO2W_NOISE_STD_FLOOR=<σ>` 把 `log_std_max_final` 与 `log_std_tail_max`
   设为 `ln σ` 并关闭尾段，从当前 iteration 起把噪声墙压到该 σ（采样前硬夹取，续训第一步生效）。
   不设时与 v1.6 逐字相同。
@@ -1034,7 +1040,7 @@ C1 同口径字段定义见 `docs/ops/eval_protocol.md` §4.1。
 动作      : tanh → ×[1.5,1,1] → EMA(α~U(.1,.6)) → (vx,vy,ω)
 网络      : 图像 near/far 头组（2+2, 64）| 高度 跨注意力(64) | 路径 编码器(32, heads 4, max_len 20)
             | LSTM-SRU 512 | MLP [512,256,128] | 每套 3.77 M
-            B2W 与 Go2W v1.6：near/far + 路径 dropout p=0.2；Go2W PathAwareV2：单 query、dropout 0
+            B2W：near/far + 路径 dropout p=0.2；Go2W v1.6：near/far、路径 dropout 0；Go2W PathAwareV2：单 query、dropout 0
 Go2W v1.6 : runner 与 B2W 完全相同（seed 60, 6000 it）| env 与 B2W 统一（地形/奖励/事件/90 s，
             仅 robot / low-level / contact bodies / 相机位姿不同）
 深度空洞  : 仅 Go2W v1.6，actor-only，VAE 前；p_active .7、stairs .6、severe 0；5374 帧，
@@ -1218,3 +1224,4 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **Episode-prop blocker depth visibility (A)** | 工作区（未提交） | `GO2W_BLOCKER_MODE=episode_prop` 时 `raycast_camera` 由 `RayCasterCamera` 换成 `BlockerAwareRayCasterCameraCfg`（`MultiMeshRayCasterCameraCfg` 子类 + `FastGroundMultiMeshRayCasterCamera`）：目标 `/World/ground` + `RaycastTargetCfg("{ENV_REGEX_NS}/episode_blocker", is_shared=True, track_mesh_transforms=True)`，使 actor 深度真正看到 kinematic blocker（此前只打地面、零像素）；静态地面走静态 RayCaster 的 USD 直读路径避免 trimesh 转换数千万三角形卡死 sim.reset；保持 D435 内参/位姿/噪声/编码管线。新增 2 条配置单测，单测共 148 条；运行时 local 2/4 env 验证放置 blocker 前后 depth 有 >150 像素变化，Play 16-env smoke 完成 1 轮更新。见 §3.2 |
 | **Training bucket success metrics** | 本次 | `goal_commands.py` 新增 `BucketSuccessTracker`、`classify_terrain_tiles` 与 `Metrics/robot_goal/success_{stairs,stairs_up,stairs_down,stairs_flat,blocker,blocker_near,no_blocker}` + `n_*`（200 局滚动窗口，outcome 取 `success_tracker` termination 结果；`blocker_near` 与 C1 near 同口径 `blocked_steps>0 & dist_block_min<2 m`）。只增加训练 metrics 日志，不改变观测/动作/奖励/终止/RNG；新增 3 条单测共 151 条。判读与 C1 `near/rejoin/detour/freeze/standstill` 定义写入 `train_log_reading_guide` §2.1、`eval_protocol` §4.1。见 §10.3 |
 | **Case-B privileged teacher + detour progress reward** | 分支 `exp/go2w-caseb-detour-reward` | `GO2W_WORLD_PATH=1` 扩展到 case B（nominal 路径含非 blocker invalid 段）：`_seed_case_b_world_paths` 用 `Prm.world_astar_path(..., extra_obstacle_mask=None, clearance_m=0.31)` 生成干净 H_world 参考路线写入 `WorldPathTracker`，与 case A 的 prop 路线统一 reward/critic 参考；actor 观测不变（nominal local path + depth）。`Prm.world_astar_path` 增加无 footprint 缓存 EDT。新增可选 `detour_path_progress` 奖励（`GO2W_DETOUR_PROGRESS_WEIGHT`，仅 world-path active 回合按 gated progress 每米付款，默认 0）；新增 `success_invalid_path` 桶与 `world_path_teacher_frac`/`case_b_teacher_frac`/`invalid_path_episode` 指标。新增 2 条单测，全量 153 条。见 §4.8、§9.1、§10.3 |
+| **关闭 Go2W V1p6 path dropout** | 本次 | `Go2WNavMDPORunnerPathAwareV1p6Cfg.__post_init__` 把继承自 B2W 的 `algorithm.path_dropout_prob` 从 0.2 改为 0.0（B2W 仍为 0.2）。理由：dropout 回合是 episode 级整局屏蔽路径（local-only 下 6 个局部点即 actor 全部路径输入），奖励仍按不可见的真实路径支付，策略学成“没路径→站住”（`--ablate_path zero`：SR 0.005、freeze 0.97），约 20% 训练回合以超时结束，r3/probcur 训练 `time_out` 长期钉在 0.17–0.19 的伪影地板；关闭后训练分布与 eval/Play（从不施加 dropout）一致。单测：Go2W v1.6 `path_dropout_prob == 0`、B2W 仍 0.2（新断言在旧实现上失败）。见 §5.4、§7、§8.3、§11 |

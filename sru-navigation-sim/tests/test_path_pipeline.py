@@ -1228,7 +1228,7 @@ def test_go2w_v2_runners_match_the_b2w_schedule():
 
 
 def test_go2w_v1p6_runner_matches_b2w_exactly():
-    """The v1.6 Go2W run must use the B2W training recipe unchanged (only the experiment differs)."""
+    """The v1.6 Go2W run uses the B2W training recipe unchanged, except path dropout is off."""
     from isaaclab_nav_task.navigation.config.b2w.agents.rsl_rl_cfg import B2WNavMDPORunnerCfg
     from isaaclab_nav_task.navigation.config.go2w.agents.rsl_rl_cfg import (
         Go2WNavMDPORunnerPathAwareV1p6Cfg,
@@ -1238,6 +1238,14 @@ def test_go2w_v1p6_runner_matches_b2w_exactly():
     assert v16.seed == b2w.seed == 60
     assert v16.max_iterations == 6000
 
+    # 2026-12-15: Go2W v1.6 turns path dropout off. Under local-only the actor's whole path
+    # block is the six local points, so a dropped episode sees a fake straight-ahead route for
+    # its entire duration while reward still pays the hidden true path — the policy learned
+    # "no path -> stand still" and the dropped episodes produced a ~0.17-0.19 time_out floor.
+    # B2W keeps the v1.6 recipe (0.2).
+    assert b2w.algorithm.path_dropout_prob == pytest.approx(0.2)
+    assert v16.algorithm.path_dropout_prob == 0.0
+
     for field in (
         "path_length", "near_far_attention", "local_path_points", "local_path_horizon_m",
         "log_std_min", "log_std_max", "num_cameras", "image_input_dims", "height_input_dims",
@@ -1246,7 +1254,7 @@ def test_go2w_v1p6_runner_matches_b2w_exactly():
         assert getattr(v16.policy, field) == getattr(b2w.policy, field), field
 
     for field in (
-        "path_dropout_prob", "log_std_schedule", "log_std_anneal_start", "log_std_anneal_mid",
+        "log_std_schedule", "log_std_anneal_start", "log_std_anneal_mid",
         "log_std_anneal_end", "log_std_max_initial", "log_std_max_mid", "log_std_max_final",
         "log_std_tail_start", "log_std_tail_end", "log_std_tail_max", "entropy_coef",
         "entropy_schedule", "min_entropy_coef", "entropy_hold_iters", "entropy_decay_span",

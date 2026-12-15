@@ -82,13 +82,14 @@ class Go2WNavPPORunnerPathAwareV2Cfg(B2WNavPPORunnerCfg):
 
 @configclass
 class Go2WNavMDPORunnerPathAwareV1p6Cfg(B2WNavMDPORunnerCfg):
-    """Go2W path-aware v1.6: exactly the B2W v1.6 MDPO training recipe.
+    """Go2W path-aware v1.6: the B2W v1.6 MDPO training recipe with path dropout turned off.
 
     Unlike the v2 runner, this one rolls no v1.6 feature back: near/far attention, the 5-point /
-    2 m local path, path dropout 0.2, the B2W sigma fix and the 4000→5500 low-noise tail, seed 60
-    and 16 steps/env all come from :class:`B2WNavMDPORunnerCfg` unchanged. Only the experiment
-    identity differs; the environment is ``Go2WNavigationEnvCfg_PathAwareV1p6``, whose depth-noise
-    model is the RealSense D435 deployment camera from ``~/sru-local``.
+    2 m local path, the B2W sigma fix and the 4000→5500 low-noise tail, seed 60 and 16
+    steps/env all come from :class:`B2WNavMDPORunnerCfg` unchanged. Only the experiment identity
+    differs (path dropout is disabled here, see ``__post_init__``); the environment is
+    ``Go2WNavigationEnvCfg_PathAwareV1p6``, whose depth-noise model is the RealSense D435
+    deployment camera from ``~/sru-local``.
     """
 
     seed = 60
@@ -98,6 +99,14 @@ class Go2WNavMDPORunnerPathAwareV1p6Cfg(B2WNavMDPORunnerCfg):
 
     def __post_init__(self):
         super().__post_init__()
+        # 2026-12-15: path dropout (B2W v1.6) is harmful for Go2W and off by default.
+        # The dropped episodes see no real route (global zeroed, local replaced by fixed
+        # straight-ahead anchors — and under GO2W_ACTOR_LOCAL_ONLY that is the actor's whole
+        # path block) while reward still pays the hidden true path, so the policy learned
+        # "no path -> stand still" (ablate_path SR 0.005, freeze 0.97) and ~20% of training
+        # episodes became time-outs, a ~0.17-0.19 time_out floor in the logs. eval/Play never
+        # apply dropout, so this only pollutes the training distribution and metrics.
+        self.algorithm.path_dropout_prob = 0.0
         # v1.8 rev 5 (2026-12-06): low-noise arm for the stairs. v1.6's ceiling bottoms out at
         # sigma 0.25 (ln 0.25 = -1.3863) and holds there from iteration 5500. `GO2W_NOISE_STD_FLOOR`
         # lowers that floor — and `log_std_max_final`, which is the value a resumed run at an
