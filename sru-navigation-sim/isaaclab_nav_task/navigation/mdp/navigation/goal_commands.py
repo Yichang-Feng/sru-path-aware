@@ -507,28 +507,31 @@ for the 0.4 m clearance bin (measured 2026-12-14: 0.31 keeps 80.9 % of placed pr
 re-routable, 0.28/0.26/0.22 keep 89-90 %).
 """
 
-EPISODE_BLOCKER_FULL_ROUTE_ATTEMPTS = 2
-"""Full spawn->goal H_world A* attempts allowed per episode during prop placement.
+EPISODE_BLOCKER_LOCAL_TUBE_M = 2.0
+"""Max lateral distance (m) the H_world reference may leave the nominal path.
 
-The local detour check alone is not enough: 2026-12-14 measured local 100 % but full-route 89 %
-at the body-clearance bin, because the nominal route can have pinches of its own. A prop is now
-placed only when a complete spawn->goal route exists on H_world with the footprint added; the
-attempt cap bounds the placement-time Dijkstra cost when several candidates pass locally.
+2026-12-16: the reference used to be a fresh full spawn->goal H_world cell A*; on maze tiles that
+A* often chose a completely different corridor (trace: nominal 30.5 m loop vs 18.4 m shortcut 9.9 m
+away from the prop), so the detour reward/critic pointed at a route the actor cannot see. Both
+case A and case B now use `Prm.local_world_reference_path`: the nominal prefix/suffix is kept and
+only the blocked segments are replaced by a cell-A* bypass inside this tube around the nominal
+polyline. If no bypass exists inside the tube the prop is not placed / the teacher is skipped.
 """
 
 
 def select_episode_blocker_vertex(gp, path_h, path_w) -> tuple[int, np.ndarray] | None:
-    """Choose a path vertex with a free prop footprint, a ≥1.2 m side detour, and a full route.
+    """Choose a path vertex whose prop has a free footprint, a ≥1.2 m side detour, and a local
+    H_world reference bypass.
 
     Both checks are performed on H_world. Existing mapped/unmapped blockers participate through
-    `world_free_mask`; the candidate footprint is then added and a cell A* must connect (a) the
-    waypoints immediately before and after it, and (b) the whole spawn->goal path. The full-route
-    check exists because the local barrier can be passable while a pinch elsewhere on the nominal
-    route is not (2026-12-14: local 100 %, full 89 % at the body-clearance bin); a prop is only
-    placed when the episode keeps a world-valid reference route for the critic/reward path.
+    `world_free_mask`; the candidate footprint is then added and `local_world_reference_path` must
+    find a detour inside `EPISODE_BLOCKER_LOCAL_TUBE_M` of the nominal polyline that rejoins the
+    nominal route (it also patches any other invalid nominal segment locally, so the whole
+    reference is H_world-passable without replacing the nominal route). A prop is only placed when
+    such a local reference exists; a far-away global reroute is no longer accepted.
 
-    Returns `(vertex_index, world_path_h)` where `world_path_h` is the full H_world route
-    (`(M, 3)` height-map points) used as the privileged reference, or `None`.
+    Returns `(vertex_index, world_path_h)` where `world_path_h` is the H_world reference
+    (`(M, 3)` height-map points) used by the critic/reward path, or `None`.
     """
     prm = gp.prm
     n = len(path_h)
@@ -544,7 +547,6 @@ def select_episode_blocker_vertex(gp, path_h, path_w) -> tuple[int, np.ndarray] 
     side_required_cells = int(np.ceil(1.2 / h_scale))
     rows, cols = prm._world_free_np.shape
 
-    full_route_attempts = 0
     candidates = list(range(3, n - 3))
     candidates.sort(key=lambda idx: abs(idx - n / 2))
     for idx in candidates:
@@ -583,28 +585,14 @@ def select_episode_blocker_vertex(gp, path_h, path_w) -> tuple[int, np.ndarray] 
         if max(side_counts) < side_required_cells:
             continue
 
-        if not prm.world_detour_exists(
-            path_h[idx - 1, :2],
-            path_h[idx + 1, :2],
-            footprint,
+        world_path = prm.local_world_reference_path(
+            path_h,
+            extra_obstacle_mask=footprint,
             clearance_m=EPISODE_BLOCKER_CLEARANCE_M,
-        ):
-            continue
-        # Full-route gate (2026-12-14): the local barrier is passable, but the whole spawn->goal
-        # route must also stay passable on H_world with this footprint. Without it, 11 % of placed
-        # props had no full world-valid route (local 100 %, full 89 % at the body-clearance bin).
-        if full_route_attempts >= EPISODE_BLOCKER_FULL_ROUTE_ATTEMPTS:
-            return None
-        full_route_attempts += 1
-        world_path = prm.world_astar_path(
-            path_h[0, :2],
-            path_h[-1, :2],
-            footprint,
-            clearance_m=EPISODE_BLOCKER_CLEARANCE_M,
+            tube_radius_m=EPISODE_BLOCKER_LOCAL_TUBE_M,
         )
         if world_path is not None:
             return idx, world_path
-    return None
     return None
 
 
@@ -1026,12 +1014,14 @@ class RobotNavigationGoalCommand(CommandTerm):
     def _seed_case_b_world_paths(self, env_ids_tensor: torch.Tensor) -> None:
         """Seed the privileged teacher route for case B (invalid/noisy nominal paths).
 
-        Case A (episode_prop) stores the blocker-aware H_world route in `_place_episode_blocker`.
+        Case A (episode_prop) stores the local H_world reference in `_place_episode_blocker`.
         Case B has no local valid path: the nominal path clips a wall / noise and `seg_passable` is
-        False without a blocker event. A clean world-map A* route (`clearance=0.31 m`) is computed as
-        the training-only reference, so critic observations and progress/deviation/heading rewards
-        use one unified detour reference for both cases. The actor still sees only the nominal local
-        path + depth; this does not add any privileged input to the deployed policy.
+        False without a blocker event. A clean H_world reference is built by
+        `Prm.local_world_reference_path`: it repairs only the invalid segments with a local cell-A*
+        bypass inside `EPISODE_BLOCKER_LOCAL_TUBE_M` of the nominal polyline and keeps the nominal
+        prefix/suffix, so the teacher stays where the actor is actually looking (the old full
+        spawn->goal A* could jump to a different corridor). The actor still sees only the nominal
+        local path + depth; this does not add any privileged input to the deployed policy.
         """
         world_paths = getattr(self, "world_paths", None)
         if not hasattr(self, "_episode_case_b_teacher"):
@@ -1048,11 +1038,11 @@ class RobotNavigationGoalCommand(CommandTerm):
             path_h = np.asarray(gp.path, dtype=np.float64)
             if path_h.ndim != 2 or path_h.shape[0] < 2:
                 continue
-            clean_h = gp.prm.world_astar_path(
-                path_h[0, :2],
-                path_h[-1, :2],
-                None,
+            clean_h = gp.prm.local_world_reference_path(
+                path_h,
+                extra_obstacle_mask=None,
                 clearance_m=EPISODE_BLOCKER_CLEARANCE_M,
+                tube_radius_m=EPISODE_BLOCKER_LOCAL_TUBE_M,
             )
             if clean_h is None or len(clean_h) < 2:
                 continue

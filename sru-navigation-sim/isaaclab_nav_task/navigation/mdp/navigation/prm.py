@@ -800,6 +800,310 @@ class Prm:
             kept.append(cells[-1])
         return np.array([[x, y, int(h[x, y])] for x, y in kept], dtype=np.float64)
 
+    def local_world_reference_path(
+        self,
+        path_h: np.ndarray,
+        extra_obstacle_mask: Optional[np.ndarray] = None,
+        clearance_m: float = 0.31,
+        tube_radius_m: float = 2.0,
+    ) -> Optional[np.ndarray]:
+        """H_world reference that keeps the nominal route and only adds local detours.
+
+        `world_astar_path(start, goal, ...)` solves spawn->goal from scratch on the H_world cell
+        grid. The nominal path comes from the sparse PRM roadmap (and may carry noise or a
+        non-optimal category), so the grid A* can return a completely different corridor - observed
+        2026-12-16: nominal 30.5 m loop vs H_world 18.4 m shortcut in another maze row, 9.9 m away
+        from the prop. The actor only sees the nominal local path + depth, so such a reference
+        points the critic and progress reward at a route the policy cannot follow.
+
+        Each contiguous run of nominal *dense* samples that is not passable on H_world (prop
+        footprint added, or the case-B invalid/noisy segments) is replaced by an 8-connected cell
+        A* detour restricted to a tube of `tube_radius_m` around that part of the nominal polyline.
+        The nominal prefix and suffix are kept verbatim (including their z values and the path
+        z_offset); the run boundaries are found on a one-cell (0.1 m) resampling of the nominal
+        polyline, so the detour starts/rejoins ~0.5-1 m before/after the blocker instead of at the
+        nearest sparse 15-waypoint vertex. Returns `None` when a blocked run has no detour inside
+        the tube, so the caller rejects the prop placement / case-B teacher instead of accepting a
+        far-away global reroute.
+
+        Passage feasibility matches the nominal ``world_segment_passable`` contract: ``world_free``
+        (no PRM cliff padding) with clearance >= ``clearance_m`` on the world clearance map; when a
+        prop footprint is given, the clearance distance is min(world clearance, distance to the
+        footprint). Padding the free mask first made the local teacher require ~0.8 m from walls and
+        reject nominally-passable segments.
+        """
+        pts = np.asarray(path_h, dtype=np.float64)
+        if pts.ndim != 2 or pts.shape[0] < 2 or pts.shape[1] < 2:
+            return None
+        xy = pts[:, :2]
+        rows, cols = self._world_height_np.shape
+
+        free_base = self._world_free_np
+        base_clear = getattr(self, "_world_clearance_np", None)
+        if base_clear is None or base_clear.shape != free_base.shape:
+            base_clear = (distance_transform_edt(free_base) * self.h_scale).astype(np.float32)
+            self._world_clearance_np = base_clear
+        else:
+            base_clear = np.asarray(base_clear, dtype=np.float32)
+        if extra_obstacle_mask is not None:
+            footprint = extra_obstacle_mask.astype(bool, copy=False)
+            if footprint.shape != free_base.shape:
+                return None
+            free = free_base & ~footprint
+            dist_footprint = (distance_transform_edt(~footprint) * self.h_scale).astype(np.float32)
+            clear_dist = np.minimum(base_clear, dist_footprint)
+        else:
+            free = free_base
+            clear_dist = base_clear
+        allowed = free & (clear_dist >= clearance_m)
+
+        has_z = pts.shape[1] >= 3
+        if has_z:
+            zs = pts[:, 2].astype(np.float64)
+        else:
+            ix0 = np.clip(np.rint(xy[:, 0]).astype(np.int64), 0, rows - 1)
+            iy0 = np.clip(np.rint(xy[:, 1]).astype(np.int64), 0, cols - 1)
+            zs = self._world_height_np[ix0, iy0].astype(np.float64)
+        ix0 = np.clip(np.rint(xy[:, 0]).astype(np.int64), 0, rows - 1)
+        iy0 = np.clip(np.rint(xy[:, 1]).astype(np.int64), 0, cols - 1)
+        z_offset_units = float(np.median(zs - self._world_height_np[ix0, iy0].astype(np.float64)))
+
+        # Dense one-cell resampling of the nominal polyline (h_scale = 0.1 m). The sparse 15-point
+        # nominal path can have 1.5-2.5 m segment spacing; anchoring only at its vertices made the
+        # detour leave/rejoin that far from the blocker.
+        step_cells = 1.0
+        n_pts = len(xy)
+        seg_vec = xy[1:] - xy[:-1]
+        seg_len = np.linalg.norm(seg_vec, axis=1)
+        cum_orig = np.concatenate([[0.0], np.cumsum(seg_len)])
+        dense_xy_l: list[np.ndarray] = []
+        dense_z_l: list[float] = []
+        dense_arc_l: list[float] = []
+        for i in range(n_pts - 1):
+            p0, p1 = xy[i], xy[i + 1]
+            length = float(seg_len[i])
+            if length < 1e-12:
+                continue
+            n_steps = max(1, int(math.ceil(length / step_cells)))
+            for k in range(n_steps):
+                t = k / float(n_steps)
+                dense_xy_l.append(p0 + t * (p1 - p0))
+                dense_z_l.append(float(zs[i] + t * (zs[i + 1] - zs[i])))
+                dense_arc_l.append(float(cum_orig[i] + t * length))
+        dense_xy_l.append(xy[-1].copy())
+        dense_z_l.append(float(zs[-1]))
+        dense_arc_l.append(float(cum_orig[-1]))
+        dense_xy = np.asarray(dense_xy_l, dtype=np.float64)
+        dense_z = np.asarray(dense_z_l, dtype=np.float64)
+        dense_arc = np.asarray(dense_arc_l, dtype=np.float64)
+        if len(dense_xy) < 2:
+            return None
+        n_dense = len(dense_xy)
+
+        max_dh = float(self.cfg.max_height_diff)
+        dense_blocked = np.zeros(n_dense - 1, dtype=bool)
+        for k in range(n_dense - 1):
+            p1, p2 = dense_xy[k], dense_xy[k + 1]
+            if not (self.in_bounds(p1) and self.in_bounds(p2)):
+                dense_blocked[k] = True
+                continue
+            cc, rr = self._segment_cells(p1, p2)
+            heights = self._world_height_np[cc, rr]
+            if not np.all(np.abs(np.diff(heights)) <= max_dh) or not allowed[cc, rr].all():
+                dense_blocked[k] = True
+
+        def dense_point_ok(k: int) -> bool:
+            x = int(round(float(dense_xy[k, 0])))
+            y = int(round(float(dense_xy[k, 1])))
+            if not (0 <= x < rows and 0 <= y < cols) or not free[x, y]:
+                return False
+            return bool(allowed[x, y]) or k == 0 or k == n_dense - 1
+
+        runs: list[list[int]] = []
+        i = 0
+        while i < n_dense - 1:
+            if not dense_blocked[i]:
+                i += 1
+                continue
+            j = i
+            while j + 1 < n_dense - 1 and dense_blocked[j + 1]:
+                j += 1
+            a, b = i, j + 1
+            while a > 0 and not dense_point_ok(a):
+                a -= 1
+            while b < n_dense - 1 and not dense_point_ok(b):
+                b += 1
+            if not dense_point_ok(a) or not dense_point_ok(b):
+                return None
+            if runs and a <= runs[-1][1]:
+                runs[-1][1] = max(runs[-1][1], b)
+            else:
+                runs.append([a, b])
+            i = j + 1
+
+        if not runs:
+            return pts.copy()
+
+        patches = []
+        for a, b in runs:
+            start = (int(round(float(dense_xy[a, 0]))), int(round(float(dense_xy[a, 1]))))
+            goal = (int(round(float(dense_xy[b, 0]))), int(round(float(dense_xy[b, 1]))))
+            cells = self._local_detour_cells(
+                dense_xy[a : b + 1],
+                start,
+                goal,
+                free,
+                allowed,
+                clearance_m,
+                tube_radius_m,
+            )
+            if cells is None:
+                return None
+            kept = cells[::3]
+            if kept[-1] != cells[-1]:
+                kept.append(cells[-1])
+            patch_xy = np.asarray(kept, dtype=np.float64)
+            if len(patch_xy) >= 2:
+                patch_xy[0] = dense_xy[a]
+                patch_xy[-1] = dense_xy[b]
+                pz = self._world_height_np[
+                    np.clip(np.rint(patch_xy[:, 0]).astype(np.int64), 0, rows - 1),
+                    np.clip(np.rint(patch_xy[:, 1]).astype(np.int64), 0, cols - 1),
+                ].astype(np.float64) + z_offset_units
+                pz[0] = dense_z[a]
+                pz[-1] = dense_z[b]
+            else:
+                patch_xy = np.vstack([dense_xy[a], dense_xy[b]])
+                pz = np.array([dense_z[a], dense_z[b]], dtype=np.float64)
+            patch = np.column_stack([patch_xy, pz])
+            patches.append((a, b, patch))
+
+        out_pts: list[np.ndarray] = []
+
+        def add_point(pt: np.ndarray) -> None:
+            if out_pts and np.linalg.norm(pt[:2] - out_pts[-1][:2]) <= 1e-6:
+                return
+            out_pts.append(pt)
+
+        orig_idx = 0
+        for a, b, patch in patches:
+            s_a = float(dense_arc[a])
+            s_b = float(dense_arc[b])
+            while orig_idx < n_pts and cum_orig[orig_idx] < s_a - 1e-6:
+                add_point(pts[orig_idx])
+                orig_idx += 1
+            while orig_idx < n_pts and cum_orig[orig_idx] <= s_b + 1e-6:
+                orig_idx += 1
+            add_point(patch[0])
+            for pt in patch[1:]:
+                add_point(pt)
+        while orig_idx < n_pts:
+            add_point(pts[orig_idx])
+            orig_idx += 1
+
+        out = np.asarray(out_pts, dtype=np.float64)
+        if out.ndim != 2 or out.shape[0] < 2:
+            return None
+        return out
+
+    def _local_detour_cells(
+        self,
+        polyline: np.ndarray,
+        start: tuple[int, int],
+        goal: tuple[int, int],
+        free: np.ndarray,
+        allowed: np.ndarray,
+        clearance_m: float,
+        tube_radius_m: float,
+    ) -> Optional[list[tuple[int, int]]]:
+        """8-connected cell A* between two anchors inside a tube around `polyline`."""
+        rows, cols = self._world_height_np.shape
+        if start == goal:
+            return [start]
+        if not (0 <= start[0] < rows and 0 <= start[1] < cols):
+            return None
+        if not (0 <= goal[0] < rows and 0 <= goal[1] < cols):
+            return None
+        radius_cells = float(tube_radius_m) / float(self.h_scale)
+        pad = int(np.ceil(radius_cells)) + 1
+        x0 = max(0, int(np.floor(polyline[:, 0].min())) - pad)
+        x1 = min(rows - 1, int(np.ceil(polyline[:, 0].max())) + pad)
+        y0 = max(0, int(np.floor(polyline[:, 1].min())) - pad)
+        y1 = min(cols - 1, int(np.ceil(polyline[:, 1].max())) + pad)
+        if not (
+            x0 <= start[0] <= x1
+            and x0 <= goal[0] <= x1
+            and y0 <= start[1] <= y1
+            and y0 <= goal[1] <= y1
+        ):
+            return None
+        gx, gy = np.meshgrid(
+            np.arange(x0, x1 + 1, dtype=np.float64),
+            np.arange(y0, y1 + 1, dtype=np.float64),
+            indexing="ij",
+        )
+        d2 = np.full(gx.shape, np.inf, dtype=np.float64)
+        for k in range(len(polyline) - 1):
+            ax, ay = float(polyline[k, 0]), float(polyline[k, 1])
+            bx, by = float(polyline[k + 1, 0]), float(polyline[k + 1, 1])
+            vx, vy = bx - ax, by - ay
+            length2 = vx * vx + vy * vy
+            if length2 < 1e-12:
+                t = np.zeros_like(gx)
+            else:
+                t = np.clip(((gx - ax) * vx + (gy - ay) * vy) / length2, 0.0, 1.0)
+            px = ax + t * vx
+            py = ay + t * vy
+            d2 = np.minimum(d2, (gx - px) ** 2 + (gy - py) ** 2)
+        tube = d2 <= (radius_cells * radius_cells + 1e-9)
+        sub_free = free[x0 : x1 + 1, y0 : y1 + 1]
+        sub_allowed = allowed[x0 : x1 + 1, y0 : y1 + 1] & tube
+        h = self._world_height_np[x0 : x1 + 1, y0 : y1 + 1]
+        s = (start[0] - x0, start[1] - y0)
+        g = (goal[0] - x0, goal[1] - y0)
+        nx, ny = h.shape
+
+        def ok(x: int, y: int) -> bool:
+            if x < 0 or y < 0 or x >= nx or y >= ny or not sub_free[x, y]:
+                return False
+            return bool(sub_allowed[x, y]) or (x, y) == s or (x, y) == g
+
+        if not ok(*s) or not ok(*g):
+            return None
+        max_dh = float(self.cfg.max_height_diff)
+        neighbors = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+        g_score = {s: 0.0}
+        came_from: dict[tuple[int, int], tuple[int, int]] = {}
+        heap = [(math.hypot(g[0] - s[0], g[1] - s[1]), 0.0, s)]
+        found = False
+        while heap:
+            _, gc, cur = heapq.heappop(heap)
+            if cur == g:
+                found = True
+                break
+            if gc > g_score.get(cur, math.inf):
+                continue
+            for dx, dy in neighbors:
+                nb = (cur[0] + dx, cur[1] + dy)
+                if not ok(*nb) or abs(float(h[cur[0], cur[1]]) - float(h[nb[0], nb[1]])) > max_dh:
+                    continue
+                if dx != 0 and dy != 0:
+                    if not ok(cur[0] + dx, cur[1]) or not ok(cur[0], cur[1] + dy):
+                        continue
+                step = math.sqrt(2.0) if dx != 0 and dy != 0 else 1.0
+                ng = gc + step
+                if ng < g_score.get(nb, math.inf):
+                    g_score[nb] = ng
+                    came_from[nb] = cur
+                    heapq.heappush(heap, (ng + math.hypot(nb[0] - g[0], nb[1] - g[1]), ng, nb))
+        if not found:
+            return None
+        cells = [g]
+        while cells[-1] != s:
+            cells.append(came_from[cells[-1]])
+        cells.reverse()
+        return [(x0 + x, y0 + y) for x, y in cells]
+
     def world_detour_exists(
         self,
         start_xy: np.ndarray,

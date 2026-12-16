@@ -2707,6 +2707,170 @@ def test_phase3_episode_blocker_requires_a_wide_world_detour():
     assert select_episode_blocker_vertex(wide, path_h, path_w) is not None
 
 
+def _dist_to_polyline(points: np.ndarray, poly: np.ndarray) -> np.ndarray:
+    d = np.full(len(points), np.inf)
+    for a, b in zip(poly[:-1], poly[1:]):
+        ab = b - a
+        l2 = float(ab @ ab)
+        if l2 < 1e-12:
+            continue
+        t = np.clip(((points - a) @ ab) / l2, 0.0, 1.0)
+        proj = a + t[:, None] * ab
+        d = np.minimum(d, np.linalg.norm(points - proj, axis=1))
+    return d
+
+
+def _densify_polyline(vertices, step_cells: float = 10.0) -> np.ndarray:
+    pts = []
+    for a, b in zip(vertices[:-1], vertices[1:]):
+        a = np.asarray(a, dtype=np.float64)
+        b = np.asarray(b, dtype=np.float64)
+        n = max(1, int(round(np.hypot(*(b - a)) / step_cells)))
+        for k in range(n):
+            pts.append(a + (k / n) * (b - a))
+    pts.append(np.asarray(vertices[-1], dtype=np.float64))
+    return np.column_stack([np.asarray(pts), np.zeros(len(pts))])
+
+
+def test_local_world_reference_stays_on_nominal_route_and_bypasses_prop():
+    """H_world reference must keep the nominal route and only bend around the prop.
+
+    2026-12-16 trace: the old full spawn->goal grid A* returned an 18.4 m shortcut 9.9 m away from
+    a 30.5 m nominal loop because the PRM nominal route is not grid-optimal; the actor only sees
+    the nominal local path, so the critic/reward pointed at a route the policy cannot follow.
+    """
+    heights = np.full((240, 240), WALL, dtype=np.int16)
+    heights[10:230, 10:230] = FREE
+    prm = make_prm(heights)
+    path_h = _densify_polyline([(30, 30), (30, 150), (150, 150), (150, 30)])
+    idx = int(np.argmin(np.linalg.norm(path_h[:, :2] - np.array([90.0, 150.0]), axis=1)))
+    bx, by = int(round(path_h[idx, 0])), int(round(path_h[idx, 1]))
+    foot = np.zeros_like(prm._world_free_np, dtype=bool)
+    foot[bx - 3 : bx + 4, by - 3 : by + 4] = True
+
+    route = prm.local_world_reference_path(path_h, foot, clearance_m=0.31, tube_radius_m=2.0)
+    assert route is not None and route.shape[1] == 3
+    dev_m = _dist_to_polyline(route[:, :2], path_h[:, :2]) * H_SCALE
+    assert dev_m.max() <= 2.2, f"reference left the 2 m tube: {dev_m.max():.2f} m"
+    d_block_m = float(np.linalg.norm(route[:, :2] - path_h[idx, :2], axis=1).min() * H_SCALE)
+    assert 0.5 <= d_block_m <= 1.4, f"reference should hug the prop at 0.5-1.4 m, got {d_block_m:.2f} m"
+    ri = np.rint(route[:, :2]).astype(int)
+    assert not foot[ri[:, 0], ri[:, 1]].any(), "reference crosses the prop footprint"
+    assert np.linalg.norm(route[0, :2] - path_h[0, :2]) <= 1.0
+    assert np.linalg.norm(route[-1, :2] - path_h[-1, :2]) <= 1.0
+    nom_len = float(np.linalg.norm(np.diff(path_h[:, :2], axis=0), axis=1).sum())
+    route_len = float(np.linalg.norm(np.diff(route[:, :2], axis=0), axis=1).sum())
+    assert route_len <= nom_len + 30.0, "detour should be local, not a re-route"
+
+    # The old full spawn->goal grid A* ignores the nominal route and cuts across the map.
+    shortcut = prm.world_astar_path(np.array([30.0, 30.0]), np.array([150.0, 30.0]), foot, clearance_m=0.31)
+    assert shortcut is not None
+    shortcut_dev_m = _dist_to_polyline(shortcut[:, :2], path_h[:, :2]) * H_SCALE
+    assert shortcut_dev_m.max() > 5.0
+
+
+def test_local_world_reference_rejects_global_only_reroute():
+    """If the prop seals the local corridor, reject instead of accepting a far-away loop."""
+    heights = np.full((200, 200), WALL, dtype=np.int16)
+    heights[10:191, 10:22] = FREE      # 1.2 m main corridor
+    heights[10:191, 100:112] = FREE    # distant parallel corridor
+    heights[5:16, 10:112] = FREE       # west connector
+    heights[185:196, 10:112] = FREE    # east connector
+    prm = make_prm(heights)
+    xs = np.linspace(25.0, 175.0, 15)
+    path_h = np.stack([xs, np.full_like(xs, 15.0), np.zeros_like(xs)], axis=1)
+    idx = 7
+    bx, by = int(round(path_h[idx, 0])), int(round(path_h[idx, 1]))
+    foot = np.zeros_like(prm._world_free_np, dtype=bool)
+    foot[bx - 3 : bx + 4, by - 3 : by + 4] = True
+
+    # A far route through the connectors exists on H_world ...
+    assert prm.world_astar_path(path_h[0, :2], path_h[-1, :2], foot, clearance_m=0.31) is not None
+    # ... but no local detour inside the tube does, so the reference must be rejected.
+    assert prm.local_world_reference_path(path_h, foot, clearance_m=0.31, tube_radius_m=2.0) is None
+
+
+def test_select_episode_blocker_vertex_returns_local_reference():
+    from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import (
+        select_episode_blocker_vertex,
+    )
+
+    heights = np.full((240, 240), WALL, dtype=np.int16)
+    heights[10:230, 10:230] = FREE
+    prm = make_prm(heights)
+    path_h = _densify_polyline([(30, 30), (30, 150), (150, 150), (150, 30)])
+    path_w = path_h * np.array([H_SCALE, H_SCALE, H_SCALE])
+
+    selected = select_episode_blocker_vertex(SimpleNamespace(prm=prm), path_h, path_w)
+    assert selected is not None
+    idx, world_path = selected
+    dev_m = _dist_to_polyline(world_path[:, :2], path_h[:, :2]) * H_SCALE
+    assert dev_m.max() <= 2.2
+    d_block_m = float(np.linalg.norm(world_path[:, :2] - path_h[idx, :2], axis=1).min() * H_SCALE)
+    assert 0.5 <= d_block_m <= 1.4
+
+
+def _resample_polyline(vertices, npts: int = 15) -> np.ndarray:
+    verts = [np.asarray(v, dtype=np.float64) for v in vertices]
+    seg = [float(np.linalg.norm(verts[i + 1] - verts[i])) for i in range(len(verts) - 1)]
+    cum = np.concatenate([[0.0], np.cumsum(seg)])
+    total = cum[-1]
+    out = []
+    for s in np.linspace(0.0, total, npts):
+        i = min(int(np.searchsorted(cum, s, side="right")) - 1, len(seg) - 1)
+        t = 0.0 if seg[i] < 1e-12 else float((s - cum[i]) / seg[i])
+        out.append(verts[i] + t * (verts[i + 1] - verts[i]))
+    return np.column_stack([np.asarray(out), np.zeros(npts)])
+
+
+def test_local_world_reference_sparse_15pt_anchors_and_z_offset():
+    """Dense run boundaries keep the bend 0.5-1 m from the prop even on a sparse 15-pt nominal
+    path, and unchanged nominal points keep their z_offset (0.5 m = 100 height units)."""
+    heights = np.full((240, 240), WALL, dtype=np.int16)
+    heights[10:230, 10:230] = FREE
+    prm = make_prm(heights)
+    verts = [(30, 30), (30, 150), (150, 150), (150, 30)]  # long sparse path: spacing ~2.5 m
+    path_h = _resample_polyline(verts, 15)
+    path_h[:, 2] = 100.0  # GlobalPath z_offset=0.5 m in height-map units
+    idx = int(np.argmin(np.linalg.norm(path_h[:, :2] - np.array([90.0, 150.0]), axis=1)))
+    bx, by = int(round(path_h[idx, 0])), int(round(path_h[idx, 1]))
+    foot = np.zeros_like(prm._world_free_np, dtype=bool)
+    foot[bx - 3 : bx + 4, by - 3 : by + 4] = True
+    route = prm.local_world_reference_path(path_h, foot, clearance_m=0.31, tube_radius_m=2.0)
+    assert route is not None and route.shape[1] == 3
+    dev = _dist_to_polyline(route[:, :2], path_h[:, :2]) * H_SCALE
+    off = np.where(dev > 0.10)[0]
+    assert len(off) > 0
+    d_from_block = np.linalg.norm(route[:, :2] - path_h[idx, :2], axis=1) * H_SCALE
+    # first/last non-nominal point must be within 1.2 m of the prop (old sparse-vertex anchors
+    # left/rejoined ~1.7-2.2 m away on this 2.5 m-spaced path)
+    assert d_from_block[off[0]] <= 1.2 and d_from_block[off[-1]] <= 1.2
+    assert 0.5 <= float(d_from_block.min()) <= 1.1
+    # nominal prefix/suffix keep their z_offset; patch points too
+    assert np.allclose(route[:, 2], 100.0), f"z_offset lost: {route[:, 2].min()}..{route[:, 2].max()}"
+    assert np.allclose(route[0, :2], path_h[0, :2]) and np.allclose(route[-1, :2], path_h[-1, :2])
+
+
+def test_local_world_reference_uses_nominal_clearance_not_prm_padding():
+    """A nominally valid near-wall segment must not be flagged blocked by PRM cliff padding."""
+    from scipy.ndimage import binary_dilation
+
+    heights = np.full((240, 240), WALL, dtype=np.int16)
+    heights[:, 40:200] = FREE  # 16 m wide free strip, walls on both sides in y
+    prm = make_prm(heights)
+    # Real Prm.compute_padding_mask dilates cliffs by 4 cells; make the padding deliberately
+    # wide so the nominal path (0.4 m clearance from the wall) is inside it.
+    prm._padding_np = binary_dilation(~prm._world_free_np, iterations=10)
+    path_h = _resample_polyline([(30, 44), (210, 44)], 15)  # y=44 -> 0.4 m from wall y=40
+    path_h[:, 2] = 100.0
+    assert _dist_to_polyline(path_h[:, :2], path_h[:, :2]).max() == 0.0
+    assert prm.world_segment_passable(path_h[0], path_h[-1], 0.31)
+    out = prm.local_world_reference_path(path_h, None, clearance_m=0.31, tube_radius_m=2.0)
+    assert out is not None
+    assert np.allclose(out[:, :2], path_h[:, :2]), "valid near-wall nominal path must stay unchanged"
+    assert np.allclose(out[:, 2], 100.0)
+
+
 def test_phase3_place_episode_blocker_excludes_stairs_pits_and_doors():
     from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import (
         RobotNavigationGoalCommand,
@@ -3877,8 +4041,8 @@ def test_case_b_teacher_seeds_clean_world_route_for_invalid_paths():
         def __init__(self):
             self.calls = []
 
-        def world_astar_path(self, start_xy, goal_xy, extra=None, clearance_m=0.31):
-            self.calls.append((start_xy, goal_xy, extra, clearance_m))
+        def local_world_reference_path(self, path_h, extra_obstacle_mask=None, clearance_m=0.31, tube_radius_m=2.0):
+            self.calls.append((np.asarray(path_h, dtype=np.float64), extra_obstacle_mask, clearance_m, tube_radius_m))
             # clean route with a bend around a wall
             return np.array([[20.0, 20.0, 0.0], [20.0, 40.0, 0.0], [180.0, 40.0, 0.0], [180.0, 20.0, 0.0]])
 
@@ -3899,10 +4063,11 @@ def test_case_b_teacher_seeds_clean_world_route_for_invalid_paths():
     cmd._seed_case_b_world_paths(torch.tensor([0, 1]))
     assert bool(tracker.active[0]) and not bool(tracker.active[1])
     assert cmd._episode_case_b_teacher.tolist() == [True, False]
-    start, goal, extra, clearance = prm.calls[0]
-    assert extra is None, "case B must route on the clean world map without an extra footprint"
-    assert np.allclose(start, [20.0, 20.0]) and np.allclose(goal, [180.0, 20.0])
+    path_arg, extra, clearance, tube = prm.calls[0]
+    assert extra is None, "case B must repair on the clean world map without an extra footprint"
+    assert np.allclose(path_arg[:, :2], [[20.0, 20.0], [180.0, 20.0]])
     assert clearance == pytest.approx(0.31)
+    assert tube == pytest.approx(2.0)
 
     # An already-active case-A route is never overwritten.
     prm.calls.clear()

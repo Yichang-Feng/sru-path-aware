@@ -181,15 +181,16 @@ maze 14 / non_maze 10 / stairs 12 / pits 7 / doors 5 块（具体分配由生成
   瓦片为 False。maze 内嵌楼梯允许在其它平地投放，但候选 footprint 不得覆盖 stair mask。
 - `GO2W_BLOCKER_MODE=episode_prop`：场景中为每个 env 创建一个 kinematic 0.6×0.6×0.8 m 方块。
   方块投放现服从 `block_probability` 课程：默认使用 path cfg 的 0.15→0.30；评测强制
-  `GO2W_BLOCKER_PROB_START=END=1` 时不因概率跳过，但仍受下面的 eligibility / 净空 / 全程 A*
+  `GO2W_BLOCKER_PROB_START=END=1` 时不因概率跳过，但仍受下面的 eligibility / 净空 / 局部绕行参考
   门控约束（未通过则本局不投放，因此即使概率为 1 也不是每局必投）。2026-12-13 的从 0 训练使用
   0.10→0.50 / 4000 轮，避免开局同时面对全部导航和全部 blocker。
   每次 path rebuild 后只在 eligible、无 stair/door/pit 的瓦片上选择路径中段点（距两端
   ≥2.5 m、路径长 ≥6 m）。候选必须满足：footprint 全部在 H_world free、单侧连续净空 ≥1.2 m，
-  并在加入 prop footprint 后通过 H_world cell A*（0.31 m body clearance）的**局部前后点**与
-  **全程 spawn→goal** 两项连通校验；全程最多尝试 2 次，失败则本局不投放（2026-12-14：
-  局部 100% 但全程在体宽净空档只有 89%，不能只保证局部）。通过后 teleport 方块并同步标记
-  相邻两段及 world blocker 坐标。
+  并在加入 prop footprint 后由 `Prm.local_world_reference_path` 在 nominal polyline 的 2.0 m
+  tube 内找到局部绕行、同时保留 nominal 前缀/后缀（2026-12-16 起取代原来的“全程 spawn→goal
+  H_world A*”门控——后者会在 maze 里跳到完全不同的走廊，见 §4.8）；blocked 段与锚点在 nominal 的
+  0.1 m 密化采样上确定，绕行在 blocker 前约 0.5–1 m 起弯并汇回；tube 内无解则跳过该候选。
+  通过后 teleport 方块并同步标记相邻两段及 world blocker 坐标。
 - 两种模式都要求 `GO2W_DETOUR_REWARD=1` 才能形成完整的 no-pay/no-punish/rejoin 训练语义；
   `GO2W_BLOCKER_MODE` 未设置时默认 `off`；若设为 static/prop 但 detour reward 未开启，
   环境构造直接报错，避免沿穿障路径 legacy 实时付款。
@@ -423,20 +424,39 @@ rev18 把封顶改成两条：
 
 ### 4.8 世界可行参考路径（`GO2W_WORLD_PATH=1`，case A/B 特权参考）
 
-`episode_prop` 投放时 `select_episode_blocker_vertex`（`goal_commands.py`）在 H_world 上用车格
-A* `Prm.world_astar_path` 算全程 spawn→goal 路线（带 prop footprint，`clearance_m = 0.31`），
-返回 `(vertex_idx, world_path_h)`；路径经 `rescale_points_to_world` 存入 `WorldPathTracker`
-（`path_generator.py`，每 env 最多 512 点）。该路径是在加入 prop footprint 后仍全程可行的参考
-路线，**actor 永远看不到**。
+`episode_prop` 投放时 `select_episode_blocker_vertex`（`goal_commands.py`）调用
+`Prm.local_world_reference_path`（带 prop footprint，`clearance_m = 0.31`，`tube_radius_m = 2.0`）
+生成 H_world 参考路径，返回 `(vertex_idx, world_path_h)`；路径经 `rescale_points_to_world` 存入
+`WorldPathTracker`（`path_generator.py`，每 env 最多 512 点）。**actor 永远看不到**这条路径。
+
+**2026-12-16 改为局部绕行参考（修复“H_world 全局重规划跑远”）**：旧实现用
+`Prm.world_astar_path(start, goal, footprint)` 从 spawn 到 goal 重新做一次全局 cell A*，它不锚定
+nominal 路线；PRM nominal 路径本身可能非网格最短（且训练有 40% non-optimal/infeasible+噪声类别），
+实测 Play maze forced-prop 回合里 nominal 30.5 m 的北侧绕行 + 箱子被替换成 18.4 m 的南侧直穿路线，
+最近点离箱子仍有 **9.9 m**。actor 只看 nominal 局部路径 + depth，这种参考让 critic 和
+progress/deviation/heading 奖励指向策略不可见的另一条走廊，绕路学习信号失效。现在：
+`local_world_reference_path` 先把 nominal polyline 按 0.1 m（一格）密化采样，再逐格检查 H_world
+（叠加 footprint）下是否可通行：**可通行口径与 nominal `world_segment_passable` 一致**——
+`world_free`（不先扣 PRM cliff padding）+ `_world_clearance_np` clearance ≥ 0.31 m + 相邻格高度差
+约束；有 footprint 时 clearance 距离取 `min(world clearance, EDT(~footprint)*h_scale)`。对每段连续
+的 blocked/invalid 跨度用 8 邻域 cell A* 在 nominal polyline 的 `EPISODE_BLOCKER_LOCAL_TUBE_M =
+2.0 m` tube 内求局部绕行，**保留 nominal 前缀与后缀（含原 z 与 `GlobalPathConfig.z_offset = 0.5 m`
+抬高；patch 点用 world height + 同一偏移），绕过后立即汇回 nominal**。锚点取密化采样上 blocked
+run 两侧最近的可通格，因此即使 15 点 nominal 的 waypoint 间距有 1.5–2.5 m，起弯/汇回点稳定在离
+blocker 中心约 0.7–0.8 m（实测 20 m 直线与 36 m U 形 15 点路径均为 0.76 m，最近 0.67–0.70 m），
+路径中心离 0.6×0.6 箱体约 0.5–1.0 m（footprint 半宽 0.3 m + body clearance 0.31 m），额外长度约
+~1–2 m。tube 内找不到局部绕行时返回 `None` → 不投放该候选 / 跳过 case-B teacher，不再退而接受远处
+的全局改道。
 
 **2026-12-15 分支 `exp/go2w-caseb-detour-reward`：case B 也纳入同一特权教师**。两类绕行对 actor
 都是「nominal 局部路径 + 深度图」，不增加任何 actor 观测标志/局部重规划：
-- **case A**（路径穿过物理 blocker）：沿用 prop footprint 下的 H_world 路线；
+- **case A**（路径穿过物理 blocker）：使用带 prop footprint 的局部参考路线；
 - **case B**（nominal 路径因噪声/invalid chord 进墙，无物理 blocker）：`_assign_success_buckets`
   标出 `invalid_non_blocker = ~seg_passable & ~world_blocker_mask`；`_seed_case_b_world_paths`
-  对尚无 active world path 的这类 env 调用 `Prm.world_astar_path(start, goal, extra_obstacle_mask=None,
-  clearance_m=0.31)`（`prm.py` 缓存无 footprint 的 padded-world EDT）生成干净参考路线并写入
-  `WorldPathTracker`。两类 episode 统一使 `world_paths.active=True`，于是 critic 路径观测与
+  对尚无 active world path 的这类 env 调用
+  `Prm.local_world_reference_path(path_h, extra_obstacle_mask=None, clearance_m=0.31,
+  tube_radius_m=2.0)`：只把 invalid 段局部修绕、其余沿用 nominal，写入 `WorldPathTracker`。
+  两类 episode 统一使 `world_paths.active=True`，于是 critic 路径观测与
   `progress_along_path` / `path_deviation_penalty` / `heading_progress_to_path` 都以绕行/可通行
   参考路线为准；`actor` 仍只看 nominal local path + depth。新增训练诊断指标
   `Metrics/robot_goal/{world_path_teacher_frac,case_b_teacher_frac,invalid_path_episode}` 与
@@ -446,15 +466,13 @@ A* `Prm.world_astar_path` 算全程 spawn→goal 路线（带 prop footprint，`
   `GO2W_DETOUR_PROGRESS_WEIGHT` 控制（默认未设=0，不改变既有 run）。用于实验“奖励 actor 沿绕开
   障碍物的路径行进”；nominal 回合为 0。
 - **无 footprint 世界 A* 的 numba 加速（2026-12-15）**：`Prm.world_astar_path(extra_obstacle_mask=None)`
-  的 case-B 调用改为 numba 编译的 8 邻域 A*（`_world_astar_fast` / `_world_astar_fast_raw`），约束与
-  代价值完全保持（`free & ~padding`、clearance ≥ `clearance_m`、相邻格高度差 ≤ `max_height_diff`、
-  对角步要求两正交格可通行、start/goal 豁免、单位/√2 步长），只可能在**等代价最优路**上因
-  tie-break 选中另一条同样合法等长的路线（300×300 测试图上原 Python 参考 0.3–1.0 s/次，numba
-  中位 0.1–1.7 ms/次）。原纯 Python 实现保留为 `_world_astar_python`：带 footprint 的 case-A 投放
-  门控仍走 Python（保证投放行为不变）；numba 不可用、内核异常或堆容量溢出时也回退 Python。
-  AppLauncher 注入的 Isaac Sim `pip_prebundle` 里旧 `coverage`（7.4.4）缺 `coverage.types.Tracer`，
-  会让 numba import 报 AttributeError；`_get_numba_world_astar` 在 `coverage` 尚未导入时临时将其
-  屏蔽（numba 对可选 coverage 捕获 ImportError），导入后恢复。单测覆盖：fast/reference 全路径
+  的 numba 编译 8 邻域 A*（`_world_astar_fast` / `_world_astar_fast_raw`）与原纯 Python 参考
+  `_world_astar_python` 仍保留为通用工具与单测覆盖；**2026-12-16 起培训和投放/teacher 路径不再调用
+  `world_astar_path`**（改走 `local_world_reference_path`），该加速不在训练热路径上。
+  约束/代价保持一致：`free & ~padding`、clearance ≥ `clearance_m`、相邻格高度差 ≤
+  `max_height_diff`、对角步要求两正交格可通行、start/goal 豁免、单位/√2 步长；只可能在等代价最优路
+  上因 tie-break 选另一条同样合法等长路线。`_get_numba_world_astar` 在 `coverage` 尚未导入时临时
+  屏蔽 AppLauncher 注入的旧 bundled `coverage` 以修复 numba import。单测覆盖：fast/reference 全路径
   约束与总长一致、返回抽稀路径端点、以及强制 numba 缺失时回退 Python（无 numba 环境跳过对比测试）。
 
 - **critic 观测**：`apply_world_path_observations`（`path_aware.py`）把 critic 的 `target_path` /
@@ -593,7 +611,7 @@ v1.1 曾讨论加 2 维（1.5 m 处路径的 cos/sin），**被否决**：部署
   `PATH_LENGTH=80`、`LOCAL_PATH_POINTS=5`，`path_obs.py` 固定 2656 维，`ros2/` 与
   `models/policy_meta.json` 也是旧布局；2600 维的 local-only checkpoint 目前不能直接走该部署链路。
 - `GO2W_WORLD_PATH=1`（默认关闭）时 **critic** 的 `target_path` / `target_path_local` 改读
-  投放时的全程 H_world 路径（`WorldPathTracker`，无噪声；非 prop 回合回退 nominal）；actor 不变。
+  投放时生成的局部绕行 H_world 参考路径（`WorldPathTracker`，无噪声；非 active 回合回退 nominal）；actor 不变。
 - 依据：离线探针（`docs/reports/go2w_sru_architecture_diagnosis_2026-12-14.md`）显示 actor 的
   全局路径注意力只有 0.5–31 % 且无行为收益，而 32 维 `path_embed` 旁路占首层输入 67 %。
 
@@ -1088,7 +1106,7 @@ Go2W v1.6 : runner 与 B2W 完全相同（seed 60, 6000 it）| env 与 B2W 统�
 | `GO2W_STATIC_BLOCKER_PROB` / `_COUNT_MIN` / `_COUNT_MAX` | `static_terrain` 模式的静态盲区 blocker 投放概率（默认 0.5）与每块数量（默认 1–3） | 否 |
 | `GO2W_INJECT_BLOCKING_EVENT` | 旧注入事件开关（默认 `1`）；`GO2W_BLOCKER_MODE != off` 时强制关闭 | 否 |
 | `GO2W_ACTOR_LOCAL_ONLY` | actor 改用 6 点非均匀局部路径 0.4–4.5 m、删全局 15 点（2600 维）；默认 `0`。训练/Play/eval 必须一致，旧 checkpoint 不兼容 | 否 |
-| `GO2W_WORLD_PATH` | prop + case B invalid 回合的 critic 路径观测与 progress/deviation/heading 奖励改读 `WorldPathTracker` 全程/干净 H_world 路径；默认 `0`（见 §4.8） | 否 |
+| `GO2W_WORLD_PATH` | prop + case B invalid 回合的 critic 路径观测与 progress/deviation/heading 奖励改读 `WorldPathTracker` 局部绕行 H_world 参考路径；默认 `0`（见 §4.8） | 否 |
 | `GO2W_DETOUR_PROGRESS_WEIGHT` | 可选额外 `detour_path_progress` 奖励权重（每米；仅 world-path active 回合）；默认未设=0（见 §4.8、§9.1） | 否 |
 
 ### 11.1 训练与评测命令
@@ -1237,3 +1255,4 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **Case-B privileged teacher + detour progress reward** | 分支 `exp/go2w-caseb-detour-reward` | `GO2W_WORLD_PATH=1` 扩展到 case B（nominal 路径含非 blocker invalid 段）：`_seed_case_b_world_paths` 用 `Prm.world_astar_path(..., extra_obstacle_mask=None, clearance_m=0.31)` 生成干净 H_world 参考路线写入 `WorldPathTracker`，与 case A 的 prop 路线统一 reward/critic 参考；actor 观测不变（nominal local path + depth）。`Prm.world_astar_path` 增加无 footprint 缓存 EDT。新增可选 `detour_path_progress` 奖励（`GO2W_DETOUR_PROGRESS_WEIGHT`，仅 world-path active 回合按 gated progress 每米付款，默认 0）；新增 `success_invalid_path` 桶与 `world_path_teacher_frac`/`case_b_teacher_frac`/`invalid_path_episode` 指标。新增 2 条单测，全量 153 条。见 §4.8、§9.1、§10.3 |
 | **关闭 Go2W V1p6 path dropout** | 本次 | `Go2WNavMDPORunnerPathAwareV1p6Cfg.__post_init__` 把继承自 B2W 的 `algorithm.path_dropout_prob` 从 0.2 改为 0.0（B2W 仍为 0.2）。理由：dropout 回合是 episode 级整局屏蔽路径（local-only 下 6 个局部点即 actor 全部路径输入），奖励仍按不可见的真实路径支付，策略学成“没路径→站住”（`--ablate_path zero`：SR 0.005、freeze 0.97），约 20% 训练回合以超时结束，r3/probcur 训练 `time_out` 长期钉在 0.17–0.19 的伪影地板；关闭后训练分布与 eval/Play（从不施加 dropout）一致。单测：Go2W v1.6 `path_dropout_prob == 0`、B2W 仍 0.2（新断言在旧实现上失败）。见 §5.4、§7、§8.3、§11 |
 | **numba 加速无 footprint 世界 A*** | 本次 | `prm.py`: `Prm.world_astar_path(extra_obstacle_mask=None)` 新增 numba 编译的 8 邻域 A* fast path（`_world_astar_fast`；约束/代价与参考完全一致，等代价最优路 tie-break 可能不同），原 Python 实现保留为 `_world_astar_python` 作为带 footprint（case A）与 numba 不可用/溢出时的 fallback；`_get_numba_world_astar` 惰性编译并临时屏蔽 AppLauncher 注入的旧 bundled `coverage` 以修复 numba import。单测新增 2 条（fast/reference 约束与总长一致、numba 缺失回退），共 155 条。见 §4.8 |
+| **局部绕行 H_world 参考路径** | 本次 | **根因**：旧 case-A/case-B 参考路径用 `Prm.world_astar_path(start, goal, ...)` 做全局 cell A*，不锚定 nominal 路线；2026-12-16 对 `model_3000` 的 Play maze forced-prop 轨迹复查发现 nominal 30.5 m 的北侧路线被替换为 18.4 m 的南侧近直线路线，离箱体最近 9.9 m——actor 只看 nominal 局部路径+depth，critic/reward 指向不可见走廊，绕路/进度奖励失效。**修复**：`prm.py` 新增 `Prm.local_world_reference_path` + `_local_detour_cells`：在 nominal 的 0.1 m 密化采样上找被 footprint / invalid 段覆盖的连续 run，用 8 邻域 cell A* 在 nominal polyline 的 `tube_radius_m = 2.0 m` tube 内局部绕行并保留 nominal 前缀/后缀；可通行口径与 nominal `world_segment_passable` 一致（`world_free` 不扣 padding、world clearance ≥ 0.31、高度差、对角不切角、footprint 距离取 min），保留原 z 与 `z_offset=0.5 m`；tube 内无解返回 `None`。锚点取密化采样上 blocker 两侧最近可通格，实测 15 点 nominal（间距 1.4–2.5 m）起弯/汇回距 blocker 中心稳定在 0.76 m、最近 0.67–0.70 m。`goal_commands.py`：`select_episode_blocker_vertex` 与 `_seed_case_b_world_paths` 改用该函数；删除 `EPISODE_BLOCKER_FULL_ROUTE_ATTEMPTS`（不再有全局重规划门控），新增 `EPISODE_BLOCKER_LOCAL_TUBE_M = 2.0`；`world_detour_exists`/`world_astar_path` 不再被训练路径调用（保留 API 与测试）。新增单测：U 形 nominal 局部参考留 tube 内且离箱子 0.5–1.4 m（旧全局 A* 偏离 >5 m）、局部被封死时拒绝全局绕行、`select_episode_blocker_vertex` 返回局部参考、15 点稀疏 nominal 的锚点/ z_offset 回归、非零 padding 下按 nominal clearance 判定、case-B teacher stub 更新。全量 160 条通过。见 §3.1、§4.8、§11 |
