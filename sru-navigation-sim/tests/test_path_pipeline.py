@@ -3300,6 +3300,48 @@ def test_r4_rejoin_bonus_pays_once_after_advancing_past_a_block(monkeypatch):
     assert float(rewards.rejoin_bonus(env, "robot_goal")[0]) == pytest.approx(0.0)
 
 
+def test_r4_rejoin_bonus_is_suppressed_when_r1_settlement_already_paid(monkeypatch):
+    from isaaclab_nav_task.navigation.mdp import rewards
+
+    class Pm:
+        def __init__(self):
+            self.jump_paid = torch.zeros(1)
+            self.s_track = torch.zeros(1)
+
+        def get_nearest_passable(self):
+            return self.passable
+
+        def get_last_settlement_diagnostics(self):
+            return torch.tensor([False]), self.jump_paid, torch.zeros(1)
+
+    def run_case(jump_paid_value):
+        pm = Pm()
+        goal = SimpleNamespace(paths_manager=pm)
+        env = SimpleNamespace(
+            num_envs=1,
+            device="cpu",
+            step_dt=0.2,
+            episode_length_buf=torch.tensor([5]),
+            command_manager=SimpleNamespace(get_term=lambda name: goal),
+        )
+        outs = []
+        for passable, s_track, paid in (
+            (False, 0.0, 0.0),
+            (False, 0.0, 0.0),
+            (True, 1.0, jump_paid_value),
+        ):
+            pm.passable = torch.tensor([passable])
+            pm.s_track = torch.tensor([s_track])
+            pm.jump_paid = torch.tensor([paid])
+            outs.append(float(rewards.rejoin_bonus(env, "robot_goal", bonus=0.5, min_block_steps=2, min_advance_m=0.1)[0]))
+        return outs
+
+    monkeypatch.setenv("GO2W_DETOUR_REWARD", "1")
+    assert run_case(1.0)[-1] == pytest.approx(0.0)
+    assert run_case(0.0)[-1] == pytest.approx(0.5 / 0.2)
+    monkeypatch.delenv("GO2W_DETOUR_REWARD")
+
+
 def test_v15_focus_goals_are_drawn_from_the_focus_region_and_spawns_from_outside():
     from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import PositionSampler
 

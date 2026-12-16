@@ -872,7 +872,7 @@ R3 的 `blocked_standstill_penalty` 权重为 0，`progress`/`lateral_movement` 
 | `blocked_standstill_penalty` | 权重 −1.5，仅 `standstill_active × relax` |
 | `lateral_movement` | 权重仍 −0.02，但 relax 区乘 `(1-relax)`，横移免罚 |
 | `progress`（直连） | 权重仍 0.15，但 relax 区乘 `(1-relax)` |
-| `rejoin_bonus`（R4） | 配置权重 1.0，但仅 `GO2W_DETOUR_REWARD=1` 时生效（否则函数返回 0），且 world-path active 回合返回 0；成功汇入后一次性 **+0.5/回合**（函数返回 `bonus/dt`，manager 再乘 dt）。触发条件：最近段 `nearest_passable` 由 False→True、blocked 持续 ≥2 步、且 `s_track` 已越过进入 blocked 时的弧长 +0.1 m；每回合最多一次，防振荡刷分 |
+| `rejoin_bonus`（R4） | 配置权重 1.0，但仅 `GO2W_DETOUR_REWARD=1` 时生效（否则函数返回 0）；**world-path active 回合返回 0，且同一 rejoin 事件已由 R1 `jump_over_invalid` settlement 支付（`get_last_settlement_diagnostics()` 的 `jump_paid > 0`，与 reward 同一步缓存时序）时也返回 0**，避免与连续 progress/名义路径结算重复；成功汇入后一次性 **+0.5/回合**（函数返回 `bonus/dt`，manager 再乘 dt）。触发条件：最近段 `nearest_passable` 由 False→True、blocked 持续 ≥2 步、且 `s_track` 已越过进入 blocked 时的弧长 +0.1 m；每回合最多一次，防振荡刷分 |
 
 **`GO2W_WORLD_PATH=1`（2026-12-14，changes 2/3，默认关闭）**：prop 回合以及 case B invalid/noisy 回合（分支 `exp/go2w-caseb-detour-reward`）在放置时已由全程/干净 H_world
 A* 给出世界可行路径（投放门控复用同一次调用并把路径记入 `WorldPathTracker`，见 §4.8）。开启后：
@@ -881,7 +881,8 @@ A* 给出世界可行路径（投放门控复用同一次调用并把路径记�
   nominal，形状与维度不变，actor 完全不变——它仍看 stale、带噪的本地路段，保持部署契约）；
   case-A blocker 两侧都可通时，tracker 同时保存左右两条局部绕行，按机器人接近的一侧选择并锁定，
   critic 观测与 `progress_along_path` / `path_deviation_penalty` / `heading_progress_to_path` /
-  `detour_path_progress` 自动跟随所选侧（单侧可通时仍只有一条）；
+  `detour_path_progress` 自动跟随所选侧（单侧可通时仍只有一条）；active 回合 `rejoin_bonus`
+  仍为 0，且非 active 回合若本步 R1 `jump_paid_m > 0`（已结算同一个 rejoin），R4 也返回 0；
 - `progress_along_path`、`path_deviation_penalty`、`heading_progress_to_path` 改以世界路径为参考
   （设计为连续付款：世界路径全段可行，所以没有 invalid/relax/settlement，
   `get_reward_relax_at_nearest` 对 active 回合返回 False；当前实现问题见下方注意）；
@@ -1306,4 +1307,6 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **Randomized blocker sizes** | 本次 | `episode_prop` blocker 尺寸随机化：`detour_reward.py` 新增 `blocker_size_classes()`/`GO2W_BLOCKER_SIZES`（默认 0.2,0.35,0.5,0.6,0.8,1.2,1.6,2.0 m 底面边长，高=边长×4/3）与 `blocker_asset_name()`；`b2w/navigation_env_cfg.py` 每 env 预创建每尺寸类一个 kinematic `episode_blocker_s<k>`，`navigation_env_cfg.py` 深度相机对每类各建一个 transform-tracked raycast target（`is_shared=True`）；`goal_commands.py` 每局 reset 按均匀分布选类，按 `blocker_size_m` 做 footprint/侧净空/局部参考门控（`select_episode_blocker_vertex(..., blocker_size_m)`），只有选中类 teleport 到路径、其余归位 z=−20，`mark_episode_blocker` 标记 footprint 覆盖的所有 nominal segments，新增 `Metrics/robot_goal/blocker_size`；`trace_episodes.py` 兼容尺寸类池。新增 3 条单测（尺寸类解析/校验、尺寸缩放选择与走廊拒绝、放置类选择/高度/归零），全量 163 条通过；24 envs×12 resets 实测 maze/non_maze/pits 各尺寸可投放、stairs/doors 0 投放且无错误，深度按尺寸类正确变化。见 §3.1、§3.2、§4.8、§10.3、§11 |
 | **Two-sided local detour reference** | 本次 | case-A blocker 两侧都可通过时生成左右两条对称局部绕行并都纳入奖励参考：`prm.py` 新增 `local_world_reference_paths(..., both_sides=True)` 与带符号横向侧约束/惩罚的 `_local_detour_cells(side_preference=±1)`，两侧均纯侧且不同则返回两条（共享 nominal 前缀/后缀），单侧可通退回单条；`goal_commands.py` `select_episode_blocker_vertex(..., with_alternative=True)` 返回三元组并在投放时写 `WorldPathTracker.set_pair`；`path_generator.py` `WorldPathTracker` 保存 alt 路线/cum/mask，`update` 先选较近侧、在越过分歧点后按距离差/门限锁定侧，禁止两侧切换重复领 progress，编码/奖励自动取所选侧；`trace_episodes.py` 记录所选路线。单测新增 4 条（对称双侧、单侧退回、tracker 选边锁定/不重复支付、投放写入两条），全量 167 条通过；24 envs×10 resets 实测 2/5 次 blocker 投放得到双侧路线（0.2/0.6 m）且端点一致、无错误。见 §4.8、§5、§9 |
 | **Fix two-sided detour reference bugs** | 本次 | 2026-12-16 1024 envs×20 resets 审计修复两处：1) `prm.py` `local_world_reference_paths` 的 patch 输出从盲抽 `cells[::3]` 改为贪心 chord-safe 简化（每段直线需所有经过格在 `allowed` 内且高度差 ≤ max_dh，否则保留中间点），消除弦切角造成的 clearance < 0.31/穿 footprint/高度弦问题；2) `both_sides=True` 只对与 footprint 相交的 blocked run 做左右侧 A*，其余 invalid/noisy 段统一单侧修复，并要求 pair 两侧 patch 折线分离 ≥ 2 格（0.2 m），避免 dirty nominal 路径产生近重合伪 pair。新增 2 条回归单测（synthetic maze-like map 的 clearance/footprint/height 弦断言；wall-crossing + one-sided blocker 的 pair 拒绝断言，均在旧实现上失败），全量 169 条通过；离线复核 20 个真实样本：40 条路线全部 clearance ≥ 0.31（min 0.316）、0 footprint/非 free/oob/height；64 envs×8 resets 实际环境探针 18 对/24 单侧、无近重合 pair（Hausdorff 最小 0.65 m）、无异常。见 §4.8 |
+| **Suppress duplicate rejoin bonus after R1 settlement** | 本次 | `rewards.py` `rejoin_bonus` 在原有 `world_path_active()` 屏蔽之外，增加对 `pm.get_last_settlement_diagnostics()` 的 `jump_paid > 0` 判断：同一 rejoin 事件已由 R1 `jump_over_invalid` 按米结算时不再支付 +0.5 的 R4 bonus；无 settlement 的 rejoin 仍按原逻辑付一次。新增单测 `test_r4_rejoin_bonus_is_suppressed_when_r1_settlement_already_paid`（旧实现会返回 bonus，新实现返回 0），全量 170 条通过。见 §9.1 |
+
 

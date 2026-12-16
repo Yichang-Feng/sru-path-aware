@@ -597,6 +597,15 @@ def rejoin_bonus(
         if active_fn is not None
         else torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
     )
+    # R1 (`jump_over_invalid`) already pays the rejoin metres as path progress on the nominal
+    # path; suppress the one-time R4 bonus for the same rejoin event so the two terms cannot
+    # double-count. The cached settlement diagnostic uses the same one-step timing as the
+    # reward terms (computed before the command update).
+    settlement_fn = getattr(pm, "get_last_settlement_diagnostics", None)
+    if settlement_fn is not None:
+        _, jump_paid, _ = settlement_fn()
+        if torch.is_tensor(jump_paid):
+            active = active | (jump_paid.to(device=active.device) > 0.0)
     return event * float(bonus) / env.step_dt * (~active).float()
 
 
