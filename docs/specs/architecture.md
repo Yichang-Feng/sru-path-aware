@@ -459,6 +459,22 @@ blocker 中心约 0.7–0.8 m（实测 20 m 直线与 36 m U 形 15 点路径均
 non_maze 12/48、pits 9/72、stairs 0/120、doors 0/12 投放，全部 8 个尺寸类在 maze/non-maze 都出现过）。tube 内找不到局部绕行时返回 `None` → 不投放该候选 / 跳过 case-B teacher，不再退而接受远处
 的全局改道。
 
+**双侧对称参考路径（2026-12-16，case-A blocker）**：`episode_prop` 投放调用
+`Prm.local_world_reference_paths(..., both_sides=True)`（`local_world_reference_path` 仍返回第一条，供
+case-B 单侧修复与既有测试使用）。每个 blocked run 的 cell A* 分别以 `side_preference=+1`（nominal
+前进方向左侧）和 `-1`（右侧）运行：对 opposite-side cell 加 1000/step 惩罚，并要求结果顶点相对局部
+nominal polyline 的带符号横向距离不越过中线的 1 格容差；两侧都得到纯侧且几何不同则返回两条完整路线
+（共享 nominal 前缀/后缀，仅 blocked run 的绕行不同；两侧路径在对称环境里镜像等长），只有一侧可通或
+非纯侧时退回单条路线。`select_episode_blocker_vertex(..., with_alternative=True)` 返回
+`(vertex_idx, primary, alternative)`；`_place_episode_blocker` 在 alternative 非空时调用
+`WorldPathTracker.set_pair`，否则仍 `set` 单条。`WorldPathTracker` 同时保存两条路线与各自 cum/mask：
+`update` 每步把机器人分别投影到两条路线，未锁定前选较近的一条（并用于 critic 路径观测和各奖励
+参考），当机器人进入距分歧点 `divergence_arc + 0.25 m` 之后、两条路线距离差 >0.25 m 且最近距离
+≤`gate_m` 时锁定所选侧；锁定后 `selected_side` 不再切换，避免同一回合在两侧之间切换重复领取
+progress。只有一侧可通时 `has_alt=False`，行为与原单路线完全一致；case-B teacher 仍只有单条路线。
+实测 24 envs×10 resets 的 5 次 actual blocker placement 中 2 次（0.2 / 0.6 m）得到双侧路线、3 次
+（较大尺寸或障碍靠近一侧）为单侧；两条路线端点一致、最大分离 >0.2 m、点数最大 37。见 §5、§9、§14。
+
 **2026-12-15 分支 `exp/go2w-caseb-detour-reward`：case B 也纳入同一特权教师**。两类绕行对 actor
 都是「nominal 局部路径 + 深度图」，不增加任何 actor 观测标志/局部重规划：
 - **case A**（路径穿过物理 blocker）：使用带 prop footprint 的局部参考路线；
@@ -849,6 +865,9 @@ A* 给出世界可行路径（投放门控复用同一次调用并把路径记�
 
 - **critic** 的 `target_path` / `target_path_local` 改读该世界路径（无噪声；无 prop 回合回退到
   nominal，形状与维度不变，actor 完全不变——它仍看 stale、带噪的本地路段，保持部署契约）；
+  case-A blocker 两侧都可通时，tracker 同时保存左右两条局部绕行，按机器人接近的一侧选择并锁定，
+  critic 观测与 `progress_along_path` / `path_deviation_penalty` / `heading_progress_to_path` /
+  `detour_path_progress` 自动跟随所选侧（单侧可通时仍只有一条）；
 - `progress_along_path`、`path_deviation_penalty`、`heading_progress_to_path` 改以世界路径为参考
   （设计为连续付款：世界路径全段可行，所以没有 invalid/relax/settlement，
   `get_reward_relax_at_nearest` 对 active 回合返回 False；当前实现问题见下方注意）；
@@ -1271,3 +1290,4 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **numba 加速无 footprint 世界 A*** | 本次 | `prm.py`: `Prm.world_astar_path(extra_obstacle_mask=None)` 新增 numba 编译的 8 邻域 A* fast path（`_world_astar_fast`；约束/代价与参考完全一致，等代价最优路 tie-break 可能不同），原 Python 实现保留为 `_world_astar_python` 作为带 footprint（case A）与 numba 不可用/溢出时的 fallback；`_get_numba_world_astar` 惰性编译并临时屏蔽 AppLauncher 注入的旧 bundled `coverage` 以修复 numba import。单测新增 2 条（fast/reference 约束与总长一致、numba 缺失回退），共 155 条。见 §4.8 |
 | **局部绕行 H_world 参考路径** | 本次 | **根因**：旧 case-A/case-B 参考路径用 `Prm.world_astar_path(start, goal, ...)` 做全局 cell A*，不锚定 nominal 路线；2026-12-16 对 `model_3000` 的 Play maze forced-prop 轨迹复查发现 nominal 30.5 m 的北侧路线被替换为 18.4 m 的南侧近直线路线，离箱体最近 9.9 m——actor 只看 nominal 局部路径+depth，critic/reward 指向不可见走廊，绕路/进度奖励失效。**修复**：`prm.py` 新增 `Prm.local_world_reference_path` + `_local_detour_cells`：在 nominal 的 0.1 m 密化采样上找被 footprint / invalid 段覆盖的连续 run，用 8 邻域 cell A* 在 nominal polyline 的 `tube_radius_m = 2.0 m` tube 内局部绕行并保留 nominal 前缀/后缀；可通行口径与 nominal `world_segment_passable` 一致（`world_free` 不扣 padding、world clearance ≥ 0.31、高度差、对角不切角、footprint 距离取 min），保留原 z 与 `z_offset=0.5 m`；tube 内无解返回 `None`。锚点取密化采样上 blocker 两侧最近可通格，实测 15 点 nominal（间距 1.4–2.5 m）起弯/汇回距 blocker 中心稳定在 0.76 m、最近 0.67–0.70 m。`goal_commands.py`：`select_episode_blocker_vertex` 与 `_seed_case_b_world_paths` 改用该函数；删除 `EPISODE_BLOCKER_FULL_ROUTE_ATTEMPTS`（不再有全局重规划门控），新增 `EPISODE_BLOCKER_LOCAL_TUBE_M = 2.0`；`world_detour_exists`/`world_astar_path` 不再被训练路径调用（保留 API 与测试）。新增单测：U 形 nominal 局部参考留 tube 内且离箱子 0.5–1.4 m（旧全局 A* 偏离 >5 m）、局部被封死时拒绝全局绕行、`select_episode_blocker_vertex` 返回局部参考、15 点稀疏 nominal 的锚点/ z_offset 回归、非零 padding 下按 nominal clearance 判定、case-B teacher stub 更新。全量 160 条通过。见 §3.1、§4.8、§11 |
 | **Randomized blocker sizes** | 本次 | `episode_prop` blocker 尺寸随机化：`detour_reward.py` 新增 `blocker_size_classes()`/`GO2W_BLOCKER_SIZES`（默认 0.2,0.35,0.5,0.6,0.8,1.2,1.6,2.0 m 底面边长，高=边长×4/3）与 `blocker_asset_name()`；`b2w/navigation_env_cfg.py` 每 env 预创建每尺寸类一个 kinematic `episode_blocker_s<k>`，`navigation_env_cfg.py` 深度相机对每类各建一个 transform-tracked raycast target（`is_shared=True`）；`goal_commands.py` 每局 reset 按均匀分布选类，按 `blocker_size_m` 做 footprint/侧净空/局部参考门控（`select_episode_blocker_vertex(..., blocker_size_m)`），只有选中类 teleport 到路径、其余归位 z=−20，`mark_episode_blocker` 标记 footprint 覆盖的所有 nominal segments，新增 `Metrics/robot_goal/blocker_size`；`trace_episodes.py` 兼容尺寸类池。新增 3 条单测（尺寸类解析/校验、尺寸缩放选择与走廊拒绝、放置类选择/高度/归零），全量 163 条通过；24 envs×12 resets 实测 maze/non_maze/pits 各尺寸可投放、stairs/doors 0 投放且无错误，深度按尺寸类正确变化。见 §3.1、§3.2、§4.8、§10.3、§11 |
+| **Two-sided local detour reference** | 本次 | case-A blocker 两侧都可通过时生成左右两条对称局部绕行并都纳入奖励参考：`prm.py` 新增 `local_world_reference_paths(..., both_sides=True)` 与带符号横向侧约束/惩罚的 `_local_detour_cells(side_preference=±1)`，两侧均纯侧且不同则返回两条（共享 nominal 前缀/后缀），单侧可通退回单条；`goal_commands.py` `select_episode_blocker_vertex(..., with_alternative=True)` 返回三元组并在投放时写 `WorldPathTracker.set_pair`；`path_generator.py` `WorldPathTracker` 保存 alt 路线/cum/mask，`update` 先选较近侧、在越过分歧点后按距离差/门限锁定侧，禁止两侧切换重复领 progress，编码/奖励自动取所选侧；`trace_episodes.py` 记录所选路线。单测新增 4 条（对称双侧、单侧退回、tracker 选边锁定/不重复支付、投放写入两条），全量 167 条通过；24 envs×10 resets 实测 2/5 次 blocker 投放得到双侧路线（0.2/0.6 m）且端点一致、无错误。见 §4.8、§5、§9 |

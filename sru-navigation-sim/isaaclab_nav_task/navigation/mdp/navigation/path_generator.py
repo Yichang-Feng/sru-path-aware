@@ -1651,6 +1651,10 @@ class WorldPathTracker:
     the progress/deviation/heading rewards use it on prop episodes (`active=True`). Inactive
     episodes fall back to the nominal path at every call site, so both layouts share one code path.
 
+    When a case-A blocker admits symmetric local detours on both sides (`set_pair`), the tracker
+    keeps both routes and pays whichever side the robot takes; it locks that side once the robot
+    commits past the shared prefix so progress cannot be doubled by switching sides.
+
     Progress uses the same payment contract as the nominal v2 tracker: the projection is followed
     at most `SYNC_RATE` m/step, credit is paid at most `PAY_CAP` m/step while within `gate_m` of
     the route and within `CONT_TOL` of the projection, and the optional S1b displacement cap
@@ -1678,6 +1682,14 @@ class WorldPathTracker:
         self.points_w = torch.zeros((self.num_envs, self.max_points, 3), dtype=torch.float32, device=device)
         self.mask = torch.zeros((self.num_envs, self.max_points), dtype=torch.bool, device=device)
         self.cum = torch.zeros((self.num_envs, self.max_points), dtype=torch.float32, device=device)
+        # Optional mirrored side route for case-A blockers where both sides are passable.
+        self.alt_points_w = torch.zeros_like(self.points_w)
+        self.alt_mask = torch.zeros_like(self.mask)
+        self.alt_cum = torch.zeros_like(self.cum)
+        self.has_alt = torch.zeros((self.num_envs,), dtype=torch.bool, device=device)
+        self.selected_side = torch.zeros((self.num_envs,), dtype=torch.long, device=device)
+        self.side_locked = torch.zeros((self.num_envs,), dtype=torch.bool, device=device)
+        self.divergence_arc = torch.zeros((self.num_envs,), dtype=torch.float32, device=device)
         self.active = torch.zeros((self.num_envs,), dtype=torch.bool, device=device)
         self.s_track = torch.zeros((self.num_envs,), dtype=torch.float32, device=device)
         self.s_reward = torch.zeros((self.num_envs,), dtype=torch.float32, device=device)
@@ -1699,33 +1711,134 @@ class WorldPathTracker:
                 return
         self.active[ids] = False
         self.mask[ids] = False
+        self.alt_mask[ids] = False
+        self.has_alt[ids] = False
+        self.selected_side[ids] = 0
+        self.side_locked[ids] = False
+        self.divergence_arc[ids] = 0.0
         self.s_track[ids] = 0.0
         self.s_reward[ids] = 0.0
         self.distance[ids] = float("inf")
         self.progress[ids] = 0.0
         self._prev_pos_valid[ids] = False
 
-    def set(self, env_id: int, points_w: torch.Tensor) -> None:
-        """Record one env's world-frame reference path, `(M, 3)`, and activate it."""
-        points = points_w.to(self.device, dtype=torch.float32)
+    def _write_route(self, env_id: int, points: torch.Tensor, points_buf, mask_buf, cum_buf) -> int:
         count = min(int(points.shape[0]), self.max_points)
+        points_buf[env_id] = 0.0
+        mask_buf[env_id] = False
+        cum_buf[env_id] = 0.0
         if count < 2:
-            self.active[env_id] = False
-            return
-        self.points_w[env_id, :count] = points[:count]
-        self.mask[env_id] = False
-        self.mask[env_id, :count] = True
+            return count
+        points_buf[env_id, :count] = points[:count]
+        mask_buf[env_id, :count] = True
         seg = torch.norm(points[1:count] - points[: count - 1], dim=-1)
-        self.cum[env_id, 0] = 0.0
-        self.cum[env_id, 1:count] = torch.cumsum(seg, dim=0)
+        cum_buf[env_id, 0] = 0.0
+        cum_buf[env_id, 1:count] = torch.cumsum(seg, dim=0)
         if count < self.max_points:
-            self.cum[env_id, count:] = self.cum[env_id, count - 1]
+            cum_buf[env_id, count:] = cum_buf[env_id, count - 1]
+        return count
+
+    def _reset_tracking(self, env_id: int, active: bool) -> None:
         self.s_track[env_id] = 0.0
         self.s_reward[env_id] = 0.0
         self.distance[env_id] = float("inf")
         self.progress[env_id] = 0.0
-        self.active[env_id] = True
+        self.active[env_id] = active
         self._prev_pos_valid[env_id] = False
+
+    def set(self, env_id: int, points_w: torch.Tensor) -> None:
+        """Record one env's world-frame reference path, `(M, 3)`, and activate it."""
+        points = points_w.to(self.device, dtype=torch.float32)
+        count = self._write_route(env_id, points, self.points_w, self.mask, self.cum)
+        self.alt_mask[env_id] = False
+        self.has_alt[env_id] = False
+        self.selected_side[env_id] = 0
+        self.side_locked[env_id] = False
+        self.divergence_arc[env_id] = 0.0
+        self._reset_tracking(env_id, count >= 2)
+
+    def set_pair(self, env_id: int, points_a: torch.Tensor, points_b: torch.Tensor) -> None:
+        """Record two world-frame side routes (shared nominal prefix/suffix) for one env.
+
+        Both sides are valid at placement; the tracker picks whichever the robot approaches and
+        locks that side once the robot commits past the shared prefix, so the same episode cannot
+        earn progress on both routes.
+        """
+        a = points_a.to(self.device, dtype=torch.float32)
+        b = points_b.to(self.device, dtype=torch.float32)
+        ca = self._write_route(env_id, a, self.points_w, self.mask, self.cum)
+        cb = self._write_route(env_id, b, self.alt_points_w, self.alt_mask, self.alt_cum)
+        if ca < 2 and cb < 2:
+            self.active[env_id] = False
+            self.has_alt[env_id] = False
+            self._reset_tracking(env_id, False)
+            return
+        if ca < 2 or cb < 2:
+            if cb >= 2:
+                self.points_w[env_id] = self.alt_points_w[env_id]
+                self.mask[env_id] = self.alt_mask[env_id]
+                self.cum[env_id] = self.alt_cum[env_id]
+            self.alt_mask[env_id] = False
+            self.has_alt[env_id] = False
+            self.selected_side[env_id] = 0
+            self.side_locked[env_id] = False
+            self.divergence_arc[env_id] = 0.0
+            self._reset_tracking(env_id, True)
+            return
+        n = min(ca, cb)
+        diff = torch.norm(
+            self.points_w[env_id, :n, :2] - self.alt_points_w[env_id, :n, :2], dim=-1
+        ) > 1e-4
+        idxs = torch.nonzero(diff, as_tuple=False)
+        if idxs.numel() == 0:
+            self.alt_mask[env_id] = False
+            self.has_alt[env_id] = False
+            self.divergence_arc[env_id] = 0.0
+        else:
+            di = int(idxs[0].item())
+            self.has_alt[env_id] = True
+            self.divergence_arc[env_id] = (
+                float(self.cum[env_id, max(di - 1, 0)].item()) if di > 0 else 0.0
+            )
+        self.selected_side[env_id] = 0
+        self.side_locked[env_id] = False
+        self._reset_tracking(env_id, True)
+
+    def active_points(self, env_id: int) -> torch.Tensor:
+        """Selected reference route for one env, `(M, 3)` (main or alternative side)."""
+        points, mask, _ = self._selected_route()
+        count = int(mask[env_id].sum().item())
+        return points[env_id, :count]
+
+    def _selected_route(self):
+        if not bool(self.has_alt.any()):
+            return self.points_w, self.mask, self.cum
+        use_alt = self.has_alt & (self.selected_side == 1)
+        if not bool(use_alt.any()):
+            return self.points_w, self.mask, self.cum
+        points = torch.where(use_alt[:, None, None], self.alt_points_w, self.points_w)
+        mask = torch.where(use_alt[:, None], self.alt_mask, self.mask)
+        cum = torch.where(use_alt[:, None], self.alt_cum, self.cum)
+        return points, mask, cum
+
+    def _project_route(self, points, mask, cum, robot_pos_w):
+        pts = points[..., :2]
+        a = pts[:, :-1]
+        b = pts[:, 1:]
+        seg = b - a
+        lens = torch.norm(seg, dim=-1) + 1e-9
+        valid = mask[:, :-1] & mask[:, 1:]
+        robot = robot_pos_w[:, None, :2]
+        t = (torch.sum((robot - a) * seg, dim=-1) / (lens**2)).clamp(0.0, 1.0)
+        proj = a + t.unsqueeze(-1) * seg
+        dist = torch.norm(robot - proj, dim=-1)
+        dist = torch.where(valid, dist, torch.full_like(dist, float("inf")))
+        best_d, best_i = torch.min(dist, dim=1)
+        best_lens = lens.gather(1, best_i.unsqueeze(1)).squeeze(1)
+        best_t = t.gather(1, best_i.unsqueeze(1)).squeeze(1)
+        # `cum[i]` is the arc length at point i, i.e. the start of segment i.
+        prev_cum = cum.gather(1, best_i.unsqueeze(1)).squeeze(1)
+        return best_d, prev_cum + best_t * best_lens
 
     def refresh_frame(self, inverse_pos: torch.Tensor, inverse_rot: torch.Tensor) -> None:
         """Refresh only the body-frame transform used by the encoders.
@@ -1752,23 +1865,34 @@ class WorldPathTracker:
         self._last_inv_pos = inverse_pos
         self._last_inv_rot = inverse_rot
         self.progress = torch.zeros_like(self.progress)
-        pts = self.points_w[..., :2]
-        a = pts[:, :-1]
-        b = pts[:, 1:]
-        seg = b - a
-        lens = torch.norm(seg, dim=-1) + 1e-9
-        valid = self.mask[:, :-1] & self.mask[:, 1:]
-        robot = robot_pos_w[:, None, :2]
-        t = (torch.sum((robot - a) * seg, dim=-1) / (lens**2)).clamp(0.0, 1.0)
-        proj = a + t.unsqueeze(-1) * seg
-        dist = torch.norm(robot - proj, dim=-1)
-        dist = torch.where(valid, dist, torch.full_like(dist, float("inf")))
-        best_d, best_i = torch.min(dist, dim=1)
-        best_lens = lens.gather(1, best_i.unsqueeze(1)).squeeze(1)
-        best_t = t.gather(1, best_i.unsqueeze(1)).squeeze(1)
-        # `cum[i]` is the arc length at point i, i.e. the start of segment i.
-        prev_cum = self.cum.gather(1, best_i.unsqueeze(1)).squeeze(1)
-        s_glob = prev_cum + best_t * best_lens
+        best_d, s_glob = self._project_route(
+            self.points_w, self.mask, self.cum, robot_pos_w
+        )
+        if bool(self.has_alt.any()):
+            alt_d, alt_s = self._project_route(
+                self.alt_points_w, self.alt_mask, self.alt_cum, robot_pos_w
+            )
+            both = self.has_alt
+            choose_alt = alt_d < best_d - 1e-6
+            cand = choose_alt.long()
+            cand_s = torch.where(choose_alt, alt_s, s_glob)
+            dmin = torch.minimum(best_d, alt_d)
+            diff = (best_d - alt_d).abs()
+            can_lock = (
+                both
+                & ~self.side_locked
+                & (dmin <= self.gate_m)
+                & (diff > 0.25)
+                & (cand_s > self.divergence_arc + 0.25)
+            )
+            self.side_locked = self.side_locked | can_lock
+            locked_sel = torch.where(can_lock, cand, self.selected_side)
+            new_sel = torch.where(self.side_locked, locked_sel, cand)
+            new_sel = torch.where(both, new_sel, torch.zeros_like(new_sel))
+            self.selected_side = new_sel
+            use_alt = new_sel == 1
+            best_d = torch.where(use_alt, alt_d, best_d)
+            s_glob = torch.where(use_alt, alt_s, s_glob)
         active = self.active
         self.distance = torch.where(active, best_d, torch.full_like(best_d, float("inf")))
         s_track_new = self.s_track + (s_glob - self.s_track).clamp(-SYNC_RATE, SYNC_RATE)
@@ -1784,20 +1908,21 @@ class WorldPathTracker:
         self.s_track = torch.where(active, s_track_new, self.s_track)
 
     def _sample(self, s: torch.Tensor) -> torch.Tensor:
-        """Sample the path at arc lengths `s` `(B, N)`, clamped to the path ends."""
+        """Sample the selected route at arc lengths `s` `(B, N)`, clamped to the path ends."""
+        points, mask, cum = self._selected_route()
         s = s.clamp(min=0.0)
-        idx = torch.searchsorted(self.cum, s.contiguous(), right=True)
+        idx = torch.searchsorted(cum, s.contiguous(), right=True)
         # The padded tail repeats the final arc length, so `searchsorted(right=True)` lands past
         # the valid points at `s = L`. Clamp to the last real segment.
-        counts = self.mask.sum(dim=1).clamp(min=2)
+        counts = mask.sum(dim=1).clamp(min=2)
         idx = torch.minimum(idx, (counts - 1).unsqueeze(1).expand_as(idx)).clamp(min=1)
         i0 = idx - 1
         i1 = idx
-        c0 = self.cum.gather(1, i0)
-        c1 = self.cum.gather(1, i1)
+        c0 = cum.gather(1, i0)
+        c1 = cum.gather(1, i1)
         w = ((s - c0) / (c1 - c0 + 1e-9)).clamp(0.0, 1.0).unsqueeze(-1)
-        p0 = self.points_w.gather(1, i0.unsqueeze(-1).expand(-1, -1, 3))
-        p1 = self.points_w.gather(1, i1.unsqueeze(-1).expand(-1, -1, 3))
+        p0 = points.gather(1, i0.unsqueeze(-1).expand(-1, -1, 3))
+        p1 = points.gather(1, i1.unsqueeze(-1).expand(-1, -1, 3))
         return p0 + w * (p1 - p0)
 
     def _encode(self, s: torch.Tensor, raw_log_distance: bool) -> torch.Tensor:
@@ -1815,8 +1940,9 @@ class WorldPathTracker:
 
     def encode_global(self, num_points: int = 15) -> torch.Tensor:
         """`(B, N, 4)` body-frame route, direction + row-normalised log distance (nominal encoding)."""
-        count = self.mask.sum(dim=1).clamp(min=2)
-        total = self.cum.gather(1, (count - 1).unsqueeze(1))
+        _, mask, cum = self._selected_route()
+        count = mask.sum(dim=1).clamp(min=2)
+        total = cum.gather(1, (count - 1).unsqueeze(1))
         fraction = torch.linspace(0.0, 1.0, num_points, device=self.device)
         return self._encode(fraction.unsqueeze(0) * total, raw_log_distance=False)
 

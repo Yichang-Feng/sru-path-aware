@@ -4229,3 +4229,196 @@ def test_detour_path_progress_pays_only_on_world_path_active_episodes():
     )
     out = detour_path_progress(env, command_name="robot_goal", per_metre=True)
     assert out.tolist() == pytest.approx([1.0, 0.0])
+
+
+# ---------------------------------------------------------------------------
+# Symmetric two-side local detours (2026-12-16)
+# ---------------------------------------------------------------------------
+
+
+def test_local_world_reference_paths_returns_symmetric_pair_when_both_sides_pass():
+    heights = np.full((240, 240), WALL, dtype=np.int16)
+    heights[10:230, 10:230] = FREE
+    prm = make_prm(heights)
+    xs = np.linspace(30.0, 210.0, 15)
+    path_h = np.stack([xs, np.full_like(xs, 100.0), np.full_like(xs, 100.0)], axis=1)
+    bx, by = 120, 100
+    foot = np.zeros_like(prm._world_free_np, dtype=bool)
+    foot[bx - 3 : bx + 4, by - 3 : by + 4] = True
+
+    routes = prm.local_world_reference_paths(
+        path_h, foot, clearance_m=0.31, tube_radius_m=2.0, both_sides=True
+    )
+    assert len(routes) == 2
+    above, below = routes
+    assert above[:, 1].max() > 100.0 and above[:, 1].min() >= 100.0
+    assert below[:, 1].min() < 100.0 and below[:, 1].max() <= 100.0
+    for route in routes:
+        assert np.allclose(route[0, :2], path_h[0, :2])
+        assert np.allclose(route[-1, :2], path_h[-1, :2])
+        assert np.allclose(route[:, 2], 100.0)
+        ri = np.rint(route[:, :2]).astype(int)
+        assert not foot[ri[:, 0], ri[:, 1]].any()
+    len_above = float(np.linalg.norm(np.diff(above[:, :2], axis=0), axis=1).sum())
+    len_below = float(np.linalg.norm(np.diff(below[:, :2], axis=0), axis=1).sum())
+    assert len_above == pytest.approx(len_below, rel=0.02)
+    dev_above = _dist_to_polyline(above[:, :2], path_h[:, :2]).max()
+    dev_below = _dist_to_polyline(below[:, :2], path_h[:, :2]).max()
+    assert dev_above == pytest.approx(dev_below, abs=1.0)
+
+    # One side walled off: only the open side remains, and the default single-route API agrees.
+    heights2 = heights.copy()
+    heights2[:, :96] = WALL
+    prm2 = make_prm(heights2)
+    routes_one = prm2.local_world_reference_paths(
+        path_h, foot, clearance_m=0.31, tube_radius_m=2.0, both_sides=True
+    )
+    assert len(routes_one) == 1
+    assert routes_one[0][:, 1].max() > 100.0 and routes_one[0][:, 1].min() >= 100.0
+
+
+def test_select_episode_blocker_vertex_returns_alternative_only_when_two_sides():
+    from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import (
+        select_episode_blocker_vertex,
+    )
+
+    xs = np.linspace(20.0, 180.0, 15)
+    path_h = np.stack([xs, np.full_like(xs, 100.0), np.zeros_like(xs)], axis=1)
+    path_w = path_h * np.array([H_SCALE, H_SCALE, 0.0])
+
+    open_room = np.full((200, 200), WALL, dtype=np.int16)
+    open_room[5:195, 5:195] = FREE
+    selected_open = select_episode_blocker_vertex(
+        SimpleNamespace(prm=make_prm(open_room)), path_h, path_w,
+        blocker_size_m=0.6, with_alternative=True,
+    )
+    assert selected_open is not None and len(selected_open) == 3
+    idx, primary, alt = selected_open
+    assert primary is not None and alt is not None
+    assert primary[:, 1].max() > 100.0 and alt[:, 1].min() < 100.0
+
+    one_side = np.full((200, 200), WALL, dtype=np.int16)
+    one_side[:, 96:145] = FREE  # corridor y=96..144; below has <1.2 m side margin
+    selected_one = select_episode_blocker_vertex(
+        SimpleNamespace(prm=make_prm(one_side)), path_h, path_w,
+        blocker_size_m=0.6, with_alternative=True,
+    )
+    assert selected_one is not None and len(selected_one) == 3
+    _, primary_one, alt_one = selected_one
+    assert primary_one is not None and alt_one is None
+
+
+def test_world_path_tracker_pays_either_side_and_locks_committed_side():
+    from isaaclab_nav_task.navigation.mdp.navigation.path_generator import WorldPathTracker
+
+    device = torch.device("cpu")
+    side_a = torch.tensor(
+        [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [4.0, 0.0, 0.0], [5.0, 1.0, 0.0],
+         [6.0, 1.0, 0.0], [7.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+        dtype=torch.float32,
+    )
+    side_b = torch.tensor(
+        [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [4.0, 0.0, 0.0], [5.0, -1.0, 0.0],
+         [6.0, -1.0, 0.0], [7.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+        dtype=torch.float32,
+    )
+
+    def update(tracker, x, y):
+        robot = torch.tensor([[x, y, 0.0]])
+        tracker.update(-robot.clone(), torch.tensor([[1.0, 0.0, 0.0, 0.0]]), robot)
+
+    # Following side A locks A after the shared prefix and pays along A.
+    ta = WorldPathTracker(1, 64, device, gate_m=0.8)
+    ta.set_pair(0, side_a, side_b)
+    assert bool(ta.has_alt[0])
+    for x, y in ((0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (3.0, 0.0), (4.0, 0.0), (4.5, 0.5)):
+        update(ta, x, y)
+    assert bool(ta.side_locked[0]) and int(ta.selected_side[0]) == 0
+    paid_a = float(ta.s_reward[0])
+    assert paid_a > 4.5
+
+    # Crossing to side B after locking must not pay the B bypass.
+    update(ta, 5.0, -1.0)
+    assert float(ta.progress[0]) == pytest.approx(0.0, abs=1e-6)
+    assert int(ta.selected_side[0]) == 0
+
+    # Following side B from the start locks B and encodes/pays that side.
+    tb = WorldPathTracker(1, 64, device, gate_m=0.8)
+    tb.set_pair(0, side_a, side_b)
+    for x, y in ((0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (3.0, 0.0), (4.0, 0.0), (4.5, -0.5)):
+        update(tb, x, y)
+    assert bool(tb.side_locked[0]) and int(tb.selected_side[0]) == 1
+    assert float(tb.s_reward[0]) > 4.5
+    selected_points, _, _ = tb._selected_route()
+    assert torch.allclose(selected_points[0, : len(side_b), :2], side_b[:, :2])
+
+    # A normal single-route set clears the alternative.
+    tb.set(0, side_b)
+    assert not bool(tb.has_alt[0]) and int(tb.selected_side[0]) == 0
+
+
+def test_place_episode_blocker_stores_both_sides_in_world_tracker(monkeypatch):
+    from isaaclab_nav_task.navigation.mdp.navigation import goal_commands as gc
+    from isaaclab_nav_task.navigation.mdp.navigation import path_generator
+    from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import (
+        RobotNavigationGoalCommand,
+    )
+    from isaaclab_nav_task.navigation.mdp.navigation.path_generator import WorldPathTracker
+
+    class AssetProbe:
+        def write_root_pose_to_sim(self, poses, env_ids):
+            self.poses = poses.clone()
+
+        def write_root_velocity_to_sim(self, velocities, env_ids):
+            self.velocities = velocities.clone()
+
+    heights = np.full((240, 240), WALL, dtype=np.int16)
+    heights[10:230, 10:230] = FREE
+    prm = make_prm(heights)
+    xs = np.linspace(40.0, 200.0, 15)
+    path_h = np.stack([xs, np.full_like(xs, 120.0), np.full_like(xs, 100.0)], axis=1)
+    path_w = path_h * np.array([H_SCALE, H_SCALE, H_SCALE])
+    gp = SimpleNamespace(prm=prm, path=path_h.tolist())
+    asset = AssetProbe()
+    tracker = WorldPathTracker(1, 64, torch.device("cpu"))
+    marked = {}
+
+    cmd = RobotNavigationGoalCommand.__new__(RobotNavigationGoalCommand)
+    cmd._env = SimpleNamespace(device="cpu")
+    cmd._debug_vis_handle = None
+    cmd._episode_blocker_enabled = True
+    cmd._blocker_assets = [asset]
+    cmd._blocker_sizes = [0.6]
+    cmd._episode_blocker_size = torch.zeros(1)
+    cmd.metrics = {"blocker_size": torch.zeros(1)}
+    cmd.world_paths = tracker
+    cmd.paths_manager = SimpleNamespace(
+        paths=[gp],
+        paths_w=torch.tensor(path_w[None], dtype=torch.float32),
+        mark_episode_blocker=lambda env_ids, vertices, blocker_xy, cfg, blocker_sizes_m=None: marked.update(
+            vertices=vertices, blocker_xy=blocker_xy
+        ),
+    )
+    terrain = SimpleNamespace(
+        _height_field_door_points=torch.full((1, 2, 4), -1.0),
+        _height_field_stair_mask=torch.zeros((1, 240, 240), dtype=torch.bool),
+        _height_field_visual=torch.zeros((1, 240, 240), dtype=torch.int16),
+        _height_field_blocker_eligible=torch.tensor([[True]]),
+    )
+    cmd.env = SimpleNamespace(scene=SimpleNamespace(terrain=terrain))
+    cmd.cfg = SimpleNamespace(
+        path_cfg=v2_cfg(block_prob_start=1.0, block_prob_end=1.0, block_prob_ramp_iters=1)
+    )
+    path_generator.set_path_curriculum_iteration(4000)
+    monkeypatch.setattr(path_generator.torch, "rand", lambda shape, device: torch.zeros(shape, device=device))
+    monkeypatch.setattr(
+        gc.torch, "randint",
+        lambda low, high, size, device=None, dtype=torch.long: torch.zeros(size, dtype=dtype, device=device),
+    )
+    cmd._place_episode_blocker(torch.tensor([0]), torch.tensor([0]))
+    assert marked.get("vertices", [None])[0] is not None
+    assert bool(tracker.active[0]) and bool(tracker.has_alt[0])
+    route_a = tracker.points_w[0, : int(tracker.mask[0].sum())]
+    route_b = tracker.alt_points_w[0, : int(tracker.alt_mask[0].sum())]
+    assert np.allclose(route_a[0, :2], route_b[0, :2])
+    assert float(route_a[:, 1].min()) != float(route_b[:, 1].min()) or float(route_a[:, 1].max()) != float(route_b[:, 1].max())

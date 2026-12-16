@@ -800,6 +800,36 @@ class Prm:
             kept.append(cells[-1])
         return np.array([[x, y, int(h[x, y])] for x, y in kept], dtype=np.float64)
 
+    @staticmethod
+    def _signed_lateral_cells(points_xy: np.ndarray, polyline_xy: np.ndarray) -> np.ndarray:
+        """Signed lateral distance (height-map cells) of points to the nearest polyline segment.
+
+        Positive means the point lies to the left of the polyline direction (a -> b); zero on the
+        line. Used to split a blocked run's local detour into its two symmetric sides.
+        """
+        pts = np.asarray(points_xy, dtype=np.float64)
+        poly = np.asarray(polyline_xy, dtype=np.float64)
+        if pts.ndim != 2 or pts.shape[0] == 0:
+            return np.zeros((0,), dtype=np.float64)
+        best_d2 = np.full(pts.shape[0], np.inf, dtype=np.float64)
+        signed = np.zeros(pts.shape[0], dtype=np.float64)
+        for a, b in zip(poly[:-1], poly[1:]):
+            vx = float(b[0] - a[0])
+            vy = float(b[1] - a[1])
+            l2 = vx * vx + vy * vy
+            if l2 < 1e-12:
+                continue
+            t = np.clip(((pts[:, 0] - a[0]) * vx + (pts[:, 1] - a[1]) * vy) / l2, 0.0, 1.0)
+            dx = pts[:, 0] - (a[0] + t * vx)
+            dy = pts[:, 1] - (a[1] + t * vy)
+            d2 = dx * dx + dy * dy
+            closer = d2 < best_d2
+            cross = vx * dy - vy * dx
+            sign = np.where(cross >= 0.0, 1.0, -1.0)
+            signed = np.where(closer, sign * np.sqrt(d2), signed)
+            best_d2 = np.where(closer, d2, best_d2)
+        return signed
+
     def local_world_reference_path(
         self,
         path_h: np.ndarray,
@@ -808,13 +838,6 @@ class Prm:
         tube_radius_m: float = 2.0,
     ) -> Optional[np.ndarray]:
         """H_world reference that keeps the nominal route and only adds local detours.
-
-        `world_astar_path(start, goal, ...)` solves spawn->goal from scratch on the H_world cell
-        grid. The nominal path comes from the sparse PRM roadmap (and may carry noise or a
-        non-optimal category), so the grid A* can return a completely different corridor - observed
-        2026-12-16: nominal 30.5 m loop vs H_world 18.4 m shortcut in another maze row, 9.9 m away
-        from the prop. The actor only sees the nominal local path + depth, so such a reference
-        points the critic and progress reward at a route the policy cannot follow.
 
         Each contiguous run of nominal *dense* samples that is not passable on H_world (prop
         footprint added, or the case-B invalid/noisy segments) is replaced by an 8-connected cell
@@ -832,9 +855,35 @@ class Prm:
         footprint). Padding the free mask first made the local teacher require ~0.8 m from walls and
         reject nominally-passable segments.
         """
+        routes = self.local_world_reference_paths(
+            path_h,
+            extra_obstacle_mask=extra_obstacle_mask,
+            clearance_m=clearance_m,
+            tube_radius_m=tube_radius_m,
+            both_sides=False,
+        )
+        return routes[0] if routes else None
+
+    def local_world_reference_paths(
+        self,
+        path_h: np.ndarray,
+        extra_obstacle_mask: Optional[np.ndarray] = None,
+        clearance_m: float = 0.31,
+        tube_radius_m: float = 2.0,
+        both_sides: bool = False,
+    ) -> list[np.ndarray]:
+        """Local H_world reference route(s), optionally one per side of the blocked run.
+
+        With ``both_sides=False`` (case-B repair, default) returns at most one route, identical to
+        ``local_world_reference_path``. With ``both_sides=True`` each blocked run is solved twice
+        with an A* preference for the left and the right side of the local nominal polyline. When
+        both sides are valid and geometrically distinct, two complete routes are returned (both share
+        the nominal prefix/suffix; only the blocked run's bypass differs). When only one side is
+        passable, or the route is not side-pure, a single route is returned.
+        """
         pts = np.asarray(path_h, dtype=np.float64)
         if pts.ndim != 2 or pts.shape[0] < 2 or pts.shape[1] < 2:
-            return None
+            return []
         xy = pts[:, :2]
         rows, cols = self._world_height_np.shape
 
@@ -848,7 +897,7 @@ class Prm:
         if extra_obstacle_mask is not None:
             footprint = extra_obstacle_mask.astype(bool, copy=False)
             if footprint.shape != free_base.shape:
-                return None
+                return []
             free = free_base & ~footprint
             dist_footprint = (distance_transform_edt(~footprint) * self.h_scale).astype(np.float32)
             clear_dist = np.minimum(base_clear, dist_footprint)
@@ -897,7 +946,7 @@ class Prm:
         dense_z = np.asarray(dense_z_l, dtype=np.float64)
         dense_arc = np.asarray(dense_arc_l, dtype=np.float64)
         if len(dense_xy) < 2:
-            return None
+            return []
         n_dense = len(dense_xy)
 
         max_dh = float(self.cfg.max_height_diff)
@@ -934,7 +983,7 @@ class Prm:
             while b < n_dense - 1 and not dense_point_ok(b):
                 b += 1
             if not dense_point_ok(a) or not dense_point_ok(b):
-                return None
+                return []
             if runs and a <= runs[-1][1]:
                 runs[-1][1] = max(runs[-1][1], b)
             else:
@@ -942,23 +991,9 @@ class Prm:
             i = j + 1
 
         if not runs:
-            return pts.copy()
+            return [pts.copy()]
 
-        patches = []
-        for a, b in runs:
-            start = (int(round(float(dense_xy[a, 0]))), int(round(float(dense_xy[a, 1]))))
-            goal = (int(round(float(dense_xy[b, 0]))), int(round(float(dense_xy[b, 1]))))
-            cells = self._local_detour_cells(
-                dense_xy[a : b + 1],
-                start,
-                goal,
-                free,
-                allowed,
-                clearance_m,
-                tube_radius_m,
-            )
-            if cells is None:
-                return None
+        def make_patch(a: int, b: int, cells: list[tuple[int, int]]) -> np.ndarray:
             kept = cells[::3]
             if kept[-1] != cells[-1]:
                 kept.append(cells[-1])
@@ -975,36 +1010,116 @@ class Prm:
             else:
                 patch_xy = np.vstack([dense_xy[a], dense_xy[b]])
                 pz = np.array([dense_z[a], dense_z[b]], dtype=np.float64)
-            patch = np.column_stack([patch_xy, pz])
-            patches.append((a, b, patch))
+            return np.column_stack([patch_xy, pz])
 
-        out_pts: list[np.ndarray] = []
+        def cells_for_run(a: int, b: int, side: int):
+            start = (int(round(float(dense_xy[a, 0]))), int(round(float(dense_xy[a, 1]))))
+            goal = (int(round(float(dense_xy[b, 0]))), int(round(float(dense_xy[b, 1]))))
+            return self._local_detour_cells(
+                dense_xy[a : b + 1],
+                start,
+                goal,
+                free,
+                allowed,
+                clearance_m,
+                tube_radius_m,
+                side_preference=side,
+            )
 
-        def add_point(pt: np.ndarray) -> None:
-            if out_pts and np.linalg.norm(pt[:2] - out_pts[-1][:2]) <= 1e-6:
-                return
-            out_pts.append(pt)
+        def pure_side(cells, side: int, polyline: np.ndarray) -> bool:
+            if cells is None or len(cells) == 0:
+                return False
+            lat = self._signed_lateral_cells(np.asarray(cells, dtype=np.float64), polyline)
+            # One cell of tolerance keeps centerline anchor cells neutral.
+            return bool(np.all(side * lat >= -1.0))
 
-        orig_idx = 0
-        for a, b, patch in patches:
-            s_a = float(dense_arc[a])
-            s_b = float(dense_arc[b])
-            while orig_idx < n_pts and cum_orig[orig_idx] < s_a - 1e-6:
+        run_patches: list[dict] = []
+        has_two_sides = False
+        for a, b in runs:
+            if not both_sides:
+                cells = cells_for_run(a, b, 0)
+                if cells is None:
+                    return []
+                run_patches.append({"a": a, "b": b, "single": make_patch(a, b, cells)})
+                continue
+            polyline = dense_xy[a : b + 1]
+            cells_l = cells_for_run(a, b, 1)
+            cells_r = cells_for_run(a, b, -1)
+            ok_l = pure_side(cells_l, 1, polyline)
+            ok_r = pure_side(cells_r, -1, polyline)
+            if ok_l and ok_r:
+                p_l = make_patch(a, b, cells_l)
+                p_r = make_patch(a, b, cells_r)
+                same_patch = p_l.shape == p_r.shape and np.allclose(
+                    p_l[:, :2], p_r[:, :2], atol=1e-6
+                )
+                if same_patch:
+                    run_patches.append({"a": a, "b": b, "single": p_l})
+                else:
+                    run_patches.append({"a": a, "b": b, "left": p_l, "right": p_r})
+                    has_two_sides = True
+            elif ok_l:
+                run_patches.append({"a": a, "b": b, "single": make_patch(a, b, cells_l)})
+            elif ok_r:
+                run_patches.append({"a": a, "b": b, "single": make_patch(a, b, cells_r)})
+            else:
+                cells0 = cells_for_run(a, b, 0)
+                if cells0 is None:
+                    return []
+                run_patches.append({"a": a, "b": b, "single": make_patch(a, b, cells0)})
+
+        def assemble(patches: list[tuple[int, int, np.ndarray]]) -> Optional[np.ndarray]:
+            out_pts: list[np.ndarray] = []
+
+            def add_point(pt: np.ndarray) -> None:
+                if out_pts and np.linalg.norm(pt[:2] - out_pts[-1][:2]) <= 1e-6:
+                    return
+                out_pts.append(pt)
+
+            orig_idx = 0
+            for a, b, patch in patches:
+                s_a = float(dense_arc[a])
+                s_b = float(dense_arc[b])
+                while orig_idx < n_pts and cum_orig[orig_idx] < s_a - 1e-6:
+                    add_point(pts[orig_idx])
+                    orig_idx += 1
+                while orig_idx < n_pts and cum_orig[orig_idx] <= s_b + 1e-6:
+                    orig_idx += 1
+                add_point(patch[0])
+                for pt in patch[1:]:
+                    add_point(pt)
+            while orig_idx < n_pts:
                 add_point(pts[orig_idx])
                 orig_idx += 1
-            while orig_idx < n_pts and cum_orig[orig_idx] <= s_b + 1e-6:
-                orig_idx += 1
-            add_point(patch[0])
-            for pt in patch[1:]:
-                add_point(pt)
-        while orig_idx < n_pts:
-            add_point(pts[orig_idx])
-            orig_idx += 1
+            out = np.asarray(out_pts, dtype=np.float64)
+            if out.ndim != 2 or out.shape[0] < 2:
+                return None
+            return out
 
-        out = np.asarray(out_pts, dtype=np.float64)
-        if out.ndim != 2 or out.shape[0] < 2:
-            return None
-        return out
+        if not has_two_sides:
+            patches = [
+                (rp["a"], rp["b"], rp.get("single", rp.get("left")))
+                for rp in run_patches
+            ]
+            out = assemble(patches)
+            return [out] if out is not None else []
+
+        routes: list[np.ndarray] = []
+        for which in ("left", "right"):
+            patches = [
+                (rp["a"], rp["b"], rp[which] if which in rp else rp["single"])
+                for rp in run_patches
+            ]
+            out = assemble(patches)
+            if out is not None:
+                routes.append(out)
+        if (
+            len(routes) == 2
+            and routes[0].shape == routes[1].shape
+            and np.allclose(routes[0][:, :2], routes[1][:, :2], atol=1e-6)
+        ):
+            return [routes[0]]
+        return routes
 
     def _local_detour_cells(
         self,
@@ -1015,8 +1130,14 @@ class Prm:
         allowed: np.ndarray,
         clearance_m: float,
         tube_radius_m: float,
+        side_preference: int = 0,
     ) -> Optional[list[tuple[int, int]]]:
-        """8-connected cell A* between two anchors inside a tube around `polyline`."""
+        """8-connected cell A* between two anchors inside a tube around `polyline`.
+
+        ``side_preference`` (+1 = left, -1 = right of the local polyline direction) adds a large
+        per-cell penalty for cells on the opposite side, producing the two symmetric bypasses when
+        both sides are passable. ``0`` keeps the original unrestricted shortest path.
+        """
         rows, cols = self._world_height_np.shape
         if start == goal:
             return [start]
@@ -1043,6 +1164,11 @@ class Prm:
             indexing="ij",
         )
         d2 = np.full(gx.shape, np.inf, dtype=np.float64)
+        signed_grid = None
+        best_d2_side = None
+        if side_preference != 0:
+            signed_grid = np.zeros(gx.shape, dtype=np.float64)
+            best_d2_side = np.full(gx.shape, np.inf, dtype=np.float64)
         for k in range(len(polyline) - 1):
             ax, ay = float(polyline[k, 0]), float(polyline[k, 1])
             bx, by = float(polyline[k + 1, 0]), float(polyline[k + 1, 1])
@@ -1054,8 +1180,20 @@ class Prm:
                 t = np.clip(((gx - ax) * vx + (gy - ay) * vy) / length2, 0.0, 1.0)
             px = ax + t * vx
             py = ay + t * vy
-            d2 = np.minimum(d2, (gx - px) ** 2 + (gy - py) ** 2)
+            dx = gx - px
+            dy = gy - py
+            d_k = dx * dx + dy * dy
+            if signed_grid is not None:
+                closer = d_k < best_d2_side
+                cross = vx * dy - vy * dx
+                sign = np.where(cross >= 0.0, 1.0, -1.0)
+                signed_grid = np.where(closer, sign * np.sqrt(d_k), signed_grid)
+                best_d2_side = np.where(closer, d_k, best_d2_side)
+            d2 = np.minimum(d2, d_k)
         tube = d2 <= (radius_cells * radius_cells + 1e-9)
+        side_bad = None
+        if signed_grid is not None:
+            side_bad = (float(side_preference) * signed_grid) < -1.0
         sub_free = free[x0 : x1 + 1, y0 : y1 + 1]
         sub_allowed = allowed[x0 : x1 + 1, y0 : y1 + 1] & tube
         h = self._world_height_np[x0 : x1 + 1, y0 : y1 + 1]
@@ -1072,6 +1210,7 @@ class Prm:
             return None
         max_dh = float(self.cfg.max_height_diff)
         neighbors = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+        side_penalty = 1000.0
         g_score = {s: 0.0}
         came_from: dict[tuple[int, int], tuple[int, int]] = {}
         heap = [(math.hypot(g[0] - s[0], g[1] - s[1]), 0.0, s)]
@@ -1090,7 +1229,13 @@ class Prm:
                 if dx != 0 and dy != 0:
                     if not ok(cur[0] + dx, cur[1]) or not ok(cur[0], cur[1] + dy):
                         continue
+                    if side_bad is not None and (
+                        side_bad[cur[0] + dx, cur[1]] or side_bad[cur[0], cur[1] + dy]
+                    ):
+                        continue
                 step = math.sqrt(2.0) if dx != 0 and dy != 0 else 1.0
+                if side_bad is not None and side_bad[nb[0], nb[1]]:
+                    step += side_penalty
                 ng = gc + step
                 if ng < g_score.get(nb, math.inf):
                     g_score[nb] = ng

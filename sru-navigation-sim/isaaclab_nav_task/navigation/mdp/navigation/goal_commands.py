@@ -537,8 +537,8 @@ def _blocker_footprint_mask(prm, x: int, y: int, blocker_size_m: float) -> np.nd
 
 
 def select_episode_blocker_vertex(
-    gp, path_h, path_w, blocker_size_m: float = 0.6
-) -> tuple[int, np.ndarray] | None:
+    gp, path_h, path_w, blocker_size_m: float = 0.6, with_alternative: bool = False
+) -> tuple[int, np.ndarray] | tuple[int, np.ndarray, np.ndarray | None] | None:
     """Choose a path vertex whose prop has a free footprint, a ≥1.2 m side detour, and a local
     H_world reference bypass.
 
@@ -550,7 +550,9 @@ def select_episode_blocker_vertex(
     such a local reference exists; a far-away global reroute is no longer accepted.
 
     Returns `(vertex_index, world_path_h)` where `world_path_h` is the H_world reference
-    (`(M, 3)` height-map points) used by the critic/reward path, or `None`.
+    (`(M, 3)` height-map points) used by the critic/reward path, or `None`. With
+    `with_alternative=True` returns `(vertex_index, primary, alternative)` where `alternative` is
+    the mirrored side detour when both sides are passable, else `None`.
     """
     prm = gp.prm
     n = len(path_h)
@@ -601,6 +603,18 @@ def select_episode_blocker_vertex(
         if max(side_counts) < side_required_cells:
             continue
 
+        if with_alternative and hasattr(prm, "local_world_reference_paths"):
+            routes = prm.local_world_reference_paths(
+                path_h,
+                extra_obstacle_mask=footprint,
+                clearance_m=EPISODE_BLOCKER_CLEARANCE_M,
+                tube_radius_m=EPISODE_BLOCKER_LOCAL_TUBE_M,
+                both_sides=True,
+            )
+            if routes:
+                alt = routes[1] if len(routes) > 1 else None
+                return idx, routes[0], alt
+            continue
         world_path = prm.local_world_reference_path(
             path_h,
             extra_obstacle_mask=footprint,
@@ -608,6 +622,8 @@ def select_episode_blocker_vertex(
             tube_radius_m=EPISODE_BLOCKER_LOCAL_TUBE_M,
         )
         if world_path is not None:
+            if with_alternative:
+                return idx, world_path, None
             return idx, world_path
     return None
 
@@ -1486,16 +1502,29 @@ class RobotNavigationGoalCommand(CommandTerm):
             path_h = np.asarray(gp.path, dtype=np.float64)
             path_w = self.paths_manager.paths_w[int(env_id), : len(path_h)].cpu().numpy()
             selected = select_episode_blocker_vertex(
-                gp, path_h, path_w, blocker_size_m=size
+                gp, path_h, path_w, blocker_size_m=size, with_alternative=True
             )
             if selected is None:
                 continue
-            selected, world_path_h = selected
+            if len(selected) == 3:
+                selected, world_path_h, alt_world_path_h = selected
+            else:
+                selected, world_path_h = selected
+                alt_world_path_h = None
             if getattr(self, "world_paths", None) is not None:
                 world_pts = gp.prm.rescale_points_to_world(
                     torch.as_tensor(world_path_h, dtype=torch.float32, device=self.device)
                 )
-                self.world_paths.set(int(env_id), world_pts)
+                if alt_world_path_h is not None:
+                    alt_pts = gp.prm.rescale_points_to_world(
+                        torch.as_tensor(alt_world_path_h, dtype=torch.float32, device=self.device)
+                    )
+                    if alt_pts.shape[0] <= self.world_paths.max_points:
+                        self.world_paths.set_pair(int(env_id), world_pts, alt_pts)
+                    else:
+                        self.world_paths.set(int(env_id), world_pts)
+                else:
+                    self.world_paths.set(int(env_id), world_pts)
 
             point = path_h[selected]
             x = int(round(float(point[0])))

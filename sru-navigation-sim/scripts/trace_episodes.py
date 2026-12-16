@@ -143,8 +143,7 @@ def main():
             wp_active = False
             if world_paths is not None and bool(world_paths.active[0]):
                 wp_active = True
-                count = int(world_paths.mask[0].sum().item())
-                wp = world_paths.points_w[0, :count, :2].detach().cpu().numpy()
+                wp = world_paths.active_points(0)[:, :2].detach().cpu().numpy()
             blocker = None
             for blocker_asset in blocker_assets:
                 bpos = blocker_asset.data.root_pos_w[0].detach().cpu().numpy()
