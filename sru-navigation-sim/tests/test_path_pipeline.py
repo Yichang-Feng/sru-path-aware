@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from scipy.ndimage import distance_transform_edt
 
 from isaaclab_nav_task.navigation.mdp.navigation.path_generator import GlobalPath, GlobalPathConfig, MultiPath
 from isaaclab_nav_task.navigation.mdp.navigation.prm import Prm, PrmConfig
@@ -4422,3 +4423,73 @@ def test_place_episode_blocker_stores_both_sides_in_world_tracker(monkeypatch):
     route_b = tracker.alt_points_w[0, : int(tracker.alt_mask[0].sum())]
     assert np.allclose(route_a[0, :2], route_b[0, :2])
     assert float(route_a[:, 1].min()) != float(route_b[:, 1].min()) or float(route_a[:, 1].max()) != float(route_b[:, 1].max())
+
+
+def test_local_world_reference_chords_respect_clearance():
+    """Simplified detour segments must stay in allowed cells (no corner-cutting chords).
+
+    Synthetic maze-like map found to reproduce the old ``cells[::3]`` decimation bug: the old
+    route had a straight segment whose rasterised cells dipped to 0.283 m clearance (<0.31 m).
+    """
+    heights = np.full((120, 120), WALL, dtype=np.int16)
+    heights[5:115, 5:115] = FREE
+    for x0, x1, y0, y1 in (
+        (28, 33, 61, 64),
+        (58, 60, 44, 49),
+        (87, 92, 27, 32),
+        (95, 100, 49, 51),
+        (103, 108, 89, 92),
+    ):
+        heights[x0:x1, y0:y1] = WALL
+    prm = make_prm(heights)
+    path_h = _densify_polyline([(15, 60), (60, 60), (80, 80), (105, 80)], step_cells=10.0)
+    free = prm._world_free_np
+    foot = np.zeros_like(free, dtype=bool)
+    foot[64:71, 64:71] = True
+    routes = prm.local_world_reference_paths(
+        path_h, foot, clearance_m=0.31, tube_radius_m=2.0, both_sides=True
+    )
+    assert routes
+    dfp = (distance_transform_edt(~foot) * H_SCALE).astype(np.float32)
+    combined = np.minimum(prm._world_clearance_np, dfp)
+    for route in routes:
+        assert route.shape[1] == 3
+        ri = np.rint(route[:, :2]).astype(int)
+        assert not foot[ri[:, 0], ri[:, 1]].any()
+        for p1, p2 in zip(route[:-1], route[1:]):
+            assert prm.in_bounds(p1) and prm.in_bounds(p2)
+            cc, rr = prm._segment_cells(p1, p2)
+            assert free[cc, rr].all(), "reference chord leaves free space"
+            assert not foot[cc, rr].any(), "reference chord crosses blocker footprint"
+            assert float(combined[cc, rr].min()) >= 0.31 - 1e-6, "reference chord cuts below clearance"
+            h = prm._world_height_np[cc, rr]
+            if len(h) > 1:
+                assert float(np.abs(np.diff(h)).max()) <= prm.cfg.max_height_diff
+
+
+def test_local_world_reference_two_sides_ignores_non_blocker_blocked_runs():
+    """Only the footprint-touching run may split into two sides.
+
+    The nominal path here also crosses a free-standing wall whose two-side bypass is open, while
+    the blocker itself sits against a wall so only one side is passable. Old code split every
+    blocked run and returned a spurious pair; fixed code must return a single route.
+    """
+    heights = np.full((240, 240), WALL, dtype=np.int16)
+    heights[10:230, 10:230] = FREE
+    heights[80:83, 90:111] = WALL   # non-blocker blocked run; both sides open
+    heights[140:180, 85:97] = WALL  # wall under the path near blocker (160, 100)
+    prm = make_prm(heights)
+    xs = np.linspace(30.0, 210.0, 15)
+    path_h = np.stack([xs, np.full_like(xs, 100.0), np.full_like(xs, 100.0)], axis=1)
+    free = prm._world_free_np
+    foot = np.zeros_like(free, dtype=bool)
+    foot[98:103, 158:163] = True  # blocker footprint (size 0.4 m at x=160, y=100)
+    assert free[foot].all()
+    routes = prm.local_world_reference_paths(
+        path_h, foot, clearance_m=0.31, tube_radius_m=2.0, both_sides=True
+    )
+    assert len(routes) == 1
+    route = routes[0]
+    # The single route must bypass the one-sided blocker footprint.
+    ri = np.rint(route[:, :2]).astype(int)
+    assert not foot[ri[:, 0], ri[:, 1]].any()

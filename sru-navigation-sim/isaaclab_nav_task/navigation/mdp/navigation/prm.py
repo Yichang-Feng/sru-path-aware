@@ -875,11 +875,13 @@ class Prm:
         """Local H_world reference route(s), optionally one per side of the blocked run.
 
         With ``both_sides=False`` (case-B repair, default) returns at most one route, identical to
-        ``local_world_reference_path``. With ``both_sides=True`` each blocked run is solved twice
-        with an A* preference for the left and the right side of the local nominal polyline. When
-        both sides are valid and geometrically distinct, two complete routes are returned (both share
-        the nominal prefix/suffix; only the blocked run's bypass differs). When only one side is
-        passable, or the route is not side-pure, a single route is returned.
+        ``local_world_reference_path``. With ``both_sides=True`` only the blocked run(s) that touch
+        the supplied footprint are solved twice with an A* preference for the left and right side
+        of the local nominal polyline; other blocked runs (invalid/noisy nominal segments) use one
+        shared single-sided repair. When the blocker's both sides are valid and separated by at
+        least 2 cells (0.2 m), two complete routes are returned (both share the nominal prefix/
+        suffix; only the blocker run's bypass differs). When only one side is passable, the route is
+        not side-pure, or the two variants nearly coincide, a single route is returned.
         """
         pts = np.asarray(path_h, dtype=np.float64)
         if pts.ndim != 2 or pts.shape[0] < 2 or pts.shape[1] < 2:
@@ -898,10 +900,12 @@ class Prm:
             footprint = extra_obstacle_mask.astype(bool, copy=False)
             if footprint.shape != free_base.shape:
                 return []
+            footprint_mask = footprint
             free = free_base & ~footprint
             dist_footprint = (distance_transform_edt(~footprint) * self.h_scale).astype(np.float32)
             clear_dist = np.minimum(base_clear, dist_footprint)
         else:
+            footprint_mask = None
             free = free_base
             clear_dist = base_clear
         allowed = free & (clear_dist >= clearance_m)
@@ -928,6 +932,7 @@ class Prm:
         dense_xy_l: list[np.ndarray] = []
         dense_z_l: list[float] = []
         dense_arc_l: list[float] = []
+        dense_src_seg: list[int] = []
         for i in range(n_pts - 1):
             p0, p1 = xy[i], xy[i + 1]
             length = float(seg_len[i])
@@ -939,9 +944,11 @@ class Prm:
                 dense_xy_l.append(p0 + t * (p1 - p0))
                 dense_z_l.append(float(zs[i] + t * (zs[i + 1] - zs[i])))
                 dense_arc_l.append(float(cum_orig[i] + t * length))
+                dense_src_seg.append(i)
         dense_xy_l.append(xy[-1].copy())
         dense_z_l.append(float(zs[-1]))
         dense_arc_l.append(float(cum_orig[-1]))
+        dense_src_seg.append(n_pts - 2)
         dense_xy = np.asarray(dense_xy_l, dtype=np.float64)
         dense_z = np.asarray(dense_z_l, dtype=np.float64)
         dense_arc = np.asarray(dense_arc_l, dtype=np.float64)
@@ -960,13 +967,60 @@ class Prm:
             heights = self._world_height_np[cc, rr]
             if not np.all(np.abs(np.diff(heights)) <= max_dh) or not allowed[cc, rr].all():
                 dense_blocked[k] = True
+        # A long sparse nominal chord can rasterise through an invalid cell that the one-cell
+        # resampling misses. For every such bad cell, mark the nearest dense step of its origin
+        # segment blocked so that only that local piece is repaired (not the whole sparse leg).
+        steps_by_seg: dict[int, list[int]] = {}
+        for k in range(n_dense - 1):
+            steps_by_seg.setdefault(int(dense_src_seg[k]), []).append(k)
+        for i in range(n_pts - 1):
+            ks = steps_by_seg.get(i)
+            if not ks:
+                continue
+            p1, p2 = xy[i], xy[i + 1]
+            if not (self.in_bounds(p1) and self.in_bounds(p2)):
+                continue
+            cc, rr = self._segment_cells(p1, p2)
+            heights = self._world_height_np[cc, rr]
+            bad_cells = ~allowed[cc, rr]
+            if len(heights) > 1:
+                dh_bad = np.abs(np.diff(heights)) > max_dh
+                if dh_bad.any():
+                    affected = np.zeros(len(heights), dtype=bool)
+                    affected[:-1] |= dh_bad
+                    affected[1:] |= dh_bad
+                    bad_cells = bad_cells | affected
+            if not bad_cells.any():
+                continue
+            # dense point candidates covering this original segment
+            cand_idx = list(ks) + [ks[-1] + 1]
+            cand_xy = dense_xy[cand_idx, :2]
+            bad_xy = np.column_stack([cc[bad_cells], rr[bad_cells]]).astype(np.float64)
+            seg_steps = set(steps_by_seg[i])
+            for cell_xy in bad_xy:
+                j = int(np.argmin(np.linalg.norm(cand_xy - cell_xy[None, :], axis=1)))
+                point_idx = cand_idx[j]
+                # Mark the dense steps on both sides of the nearest sample so the run brackets
+                # the bad cell and its anchors cannot leave a nominal chord crossing it.
+                for dense_step in (point_idx - 1, point_idx):
+                    if dense_step in seg_steps:
+                        dense_blocked[dense_step] = True
 
         def dense_point_ok(k: int) -> bool:
-            x = int(round(float(dense_xy[k, 0])))
-            y = int(round(float(dense_xy[k, 1])))
-            if not (0 <= x < rows and 0 <= y < cols) or not free[x, y]:
-                return False
-            return bool(allowed[x, y]) or k == 0 or k == n_dense - 1
+            px = float(dense_xy[k, 0])
+            py = float(dense_xy[k, 1])
+            # `_segment_cells` rasterises with int() (floor on the positive height-map grid),
+            # while A* endpoints use round(); require both cells to be allowed so fractional
+            # anchors near a cell boundary cannot make the first/last chord clip clearance.
+            for x, y in (
+                (int(round(px)), int(round(py))),
+                (int(px), int(py)),
+            ):
+                if not (0 <= x < rows and 0 <= y < cols) or not free[x, y]:
+                    return False
+                if not bool(allowed[x, y]) and k != 0 and k != n_dense - 1:
+                    return False
+            return True
 
         runs: list[list[int]] = []
         i = 0
@@ -993,14 +1047,40 @@ class Prm:
         if not runs:
             return [pts.copy()]
 
+        def chord_ok(p1: np.ndarray, p2: np.ndarray) -> bool:
+            """Whether a straight chord stays inside the allowed cells and height band."""
+            if not (self.in_bounds(p1) and self.in_bounds(p2)):
+                return False
+            cc, rr = self._segment_cells(p1, p2)
+            if not allowed[cc, rr].all():
+                return False
+            heights = self._world_height_np[cc, rr]
+            return len(heights) <= 1 or bool(np.all(np.abs(np.diff(heights)) <= max_dh))
+
+        def simplify_patch_xy(cells: list[tuple[int, int]], a: int, b: int) -> np.ndarray:
+            """Greedy chord-safe simplification of the A* cell path (no blind every-3rd cell)."""
+            cell_pts = [np.asarray(c, dtype=np.float64) for c in cells]
+            if len(cell_pts) < 2:
+                return np.vstack([dense_xy[a], dense_xy[b]]).astype(np.float64)
+            # Keep the rounded cell centres as candidate points around the fractional nominal
+            # anchors so the tiny anchor-to-cell segment can also be chord-checked.
+            pts = [dense_xy[a].copy(), *cell_pts, dense_xy[b].copy()]
+            n = len(pts)
+            kept = [pts[0]]
+            i = 0
+            while i < n - 1:
+                j = n - 1
+                while j > i + 1 and not chord_ok(pts[i], pts[j]):
+                    j -= 1
+                # If even the adjacent cell fails due to anchor/fractional rounding, keep it;
+                # the A* cell path itself is valid and the next iteration can continue from there.
+                kept.append(pts[j])
+                i = j
+            return np.asarray(kept, dtype=np.float64)
+
         def make_patch(a: int, b: int, cells: list[tuple[int, int]]) -> np.ndarray:
-            kept = cells[::3]
-            if kept[-1] != cells[-1]:
-                kept.append(cells[-1])
-            patch_xy = np.asarray(kept, dtype=np.float64)
+            patch_xy = simplify_patch_xy(cells, a, b)
             if len(patch_xy) >= 2:
-                patch_xy[0] = dense_xy[a]
-                patch_xy[-1] = dense_xy[b]
                 pz = self._world_height_np[
                     np.clip(np.rint(patch_xy[:, 0]).astype(np.int64), 0, rows - 1),
                     np.clip(np.rint(patch_xy[:, 1]).astype(np.int64), 0, cols - 1),
@@ -1033,10 +1113,44 @@ class Prm:
             # One cell of tolerance keeps centerline anchor cells neutral.
             return bool(np.all(side * lat >= -1.0))
 
+        def run_touches_footprint(a: int, b: int) -> bool:
+            if footprint_mask is None:
+                return False
+            for k in range(a, b + 1):
+                x = int(round(float(dense_xy[k, 0])))
+                y = int(round(float(dense_xy[k, 1])))
+                if 0 <= x < rows and 0 <= y < cols and footprint_mask[x, y]:
+                    return True
+            for k in range(a, b):
+                p1, p2 = dense_xy[k], dense_xy[k + 1]
+                if not (self.in_bounds(p1) and self.in_bounds(p2)):
+                    continue
+                cc, rr = self._segment_cells(p1, p2)
+                if footprint_mask[cc, rr].any():
+                    return True
+            return False
+
+        def polyline_separation(a_xy: np.ndarray, b_xy: np.ndarray) -> float:
+            def max_min(points: np.ndarray, poly: np.ndarray) -> float:
+                dist = np.full(len(points), np.inf, dtype=np.float64)
+                for q0, q1 in zip(poly[:-1], poly[1:]):
+                    ab = q1 - q0
+                    l2 = float(ab @ ab)
+                    if l2 < 1e-12:
+                        dist = np.minimum(dist, np.linalg.norm(points - q0, axis=1))
+                        continue
+                    t = np.clip(((points - q0) @ ab) / l2, 0.0, 1.0)
+                    dist = np.minimum(
+                        dist, np.linalg.norm(points - (q0 + t[:, None] * ab), axis=1)
+                    )
+                return float(dist.max())
+
+            return max(max_min(a_xy, b_xy), max_min(b_xy, a_xy))
+
         run_patches: list[dict] = []
         has_two_sides = False
         for a, b in runs:
-            if not both_sides:
+            if not (both_sides and run_touches_footprint(a, b)):
                 cells = cells_for_run(a, b, 0)
                 if cells is None:
                     return []
@@ -1050,10 +1164,9 @@ class Prm:
             if ok_l and ok_r:
                 p_l = make_patch(a, b, cells_l)
                 p_r = make_patch(a, b, cells_r)
-                same_patch = p_l.shape == p_r.shape and np.allclose(
-                    p_l[:, :2], p_r[:, :2], atol=1e-6
-                )
-                if same_patch:
+                # Require a real geometric separation (>= 2 cells = 0.2 m); a one-cell tie/dither
+                # on the same side of the blocker is not a symmetric two-sided bypass.
+                if polyline_separation(p_l[:, :2], p_r[:, :2]) < 2.0:
                     run_patches.append({"a": a, "b": b, "single": p_l})
                 else:
                     run_patches.append({"a": a, "b": b, "left": p_l, "right": p_r})

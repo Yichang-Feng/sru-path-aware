@@ -452,7 +452,13 @@ progress/deviation/heading 奖励指向策略不可见的另一条走廊，绕�
 2.0 m` tube 内求局部绕行，**保留 nominal 前缀与后缀（含原 z 与 `GlobalPathConfig.z_offset = 0.5 m`
 抬高；patch 点用 world height + 同一偏移），绕过后立即汇回 nominal**。锚点取密化采样上 blocked
 run 两侧最近的可通格，因此即使 15 点 nominal 的 waypoint 间距有 1.5–2.5 m，起弯/汇回点稳定在离
-blocker 中心约 0.7–0.8 m（实测 20 m 直线与 36 m U 形 15 点路径均为 0.76 m，最近 0.67–0.70 m），
+blocker 中心约 0.7–0.8 m（实测 20 m 直线与 36 m U 形 15 点路径均为 0.76 m，最近 0.67–0.70 m）。
+patch 输出使用贪心 chord-safe 简化（替代旧 `cells[::3]` 抽稀）：仅当两点之间直线经过的所有 cell
+都满足 `allowed`（free + clearance ≥ 0.31，含 footprint 距离）且相邻高度差 ≤ `max_height_diff` 时才
+合并，否则保留中间拐点，因此不会出现抽稀弦切角导致的 clearance 下降。锚点 `dense_point_ok` 同时要求
+`round` 与 `int(floor)` 对应的格 allowed（两者在 fractional 坐标跨格时可能不同）；对 0.1 m 密化采样漏掉
+的稀疏 nominal 整段 chord 坏格，只在原始段内把最近密化点两侧的 dense step 标 blocked 做局部修复，
+不会把整个稀疏段扩大成 patch。
 路径中心离方块边缘约 0.4–0.7 m（body clearance 0.31 m + cell 量化；小/大尺寸均按各自 footprint
 计算：中心离方块中心约 size/2 + 0.5 m 左右），额外长度随该局 blocker 尺寸增大；大尺寸（到 2.0 m 边长）
 在 maze/non-maze 可用位置更少、在窄走廊/门/楼梯会被门控跳过（实测 24 envs×12 resets：maze 21/36、
@@ -461,11 +467,13 @@ non_maze 12/48、pits 9/72、stairs 0/120、doors 0/12 投放，全部 8 个尺�
 
 **双侧对称参考路径（2026-12-16，case-A blocker）**：`episode_prop` 投放调用
 `Prm.local_world_reference_paths(..., both_sides=True)`（`local_world_reference_path` 仍返回第一条，供
-case-B 单侧修复与既有测试使用）。每个 blocked run 的 cell A* 分别以 `side_preference=+1`（nominal
-前进方向左侧）和 `-1`（右侧）运行：对 opposite-side cell 加 1000/step 惩罚，并要求结果顶点相对局部
-nominal polyline 的带符号横向距离不越过中线的 1 格容差；两侧都得到纯侧且几何不同则返回两条完整路线
-（共享 nominal 前缀/后缀，仅 blocked run 的绕行不同；两侧路径在对称环境里镜像等长），只有一侧可通或
-非纯侧时退回单条路线。`select_episode_blocker_vertex(..., with_alternative=True)` 返回
+case-B 单侧修复与既有测试使用）。**只有与 footprint 相交的 blocked run** 的 cell A* 分别以
+`side_preference=+1`（nominal 前进方向左侧）和 `-1`（右侧）运行：对 opposite-side cell 加 1000/step
+惩罚，并要求结果顶点相对局部 nominal polyline 的带符号横向距离不越过中线的 1 格容差；其他 blocked
+run（noisy/invalid nominal 段）统一使用同一条单侧修复（side=0），保证两条候选路线只在 blocker 段
+不同。两侧都得到纯侧且两条 patch 折线的 Hausdorff 分离 ≥ 2 格（0.2 m）时返回两条完整路线（共享
+nominal 前缀/后缀；两侧路径在对称环境里镜像等长），只有一侧可通、非纯侧或两条路线近重合时退回单条
+路线。`select_episode_blocker_vertex(..., with_alternative=True)` 返回
 `(vertex_idx, primary, alternative)`；`_place_episode_blocker` 在 alternative 非空时调用
 `WorldPathTracker.set_pair`，否则仍 `set` 单条。`WorldPathTracker` 同时保存两条路线与各自 cum/mask：
 `update` 每步把机器人分别投影到两条路线，未锁定前选较近的一条（并用于 critic 路径观测和各奖励
@@ -473,7 +481,13 @@ nominal polyline 的带符号横向距离不越过中线的 1 格容差；两侧
 ≤`gate_m` 时锁定所选侧；锁定后 `selected_side` 不再切换，避免同一回合在两侧之间切换重复领取
 progress。只有一侧可通时 `has_alt=False`，行为与原单路线完全一致；case-B teacher 仍只有单条路线。
 实测 24 envs×10 resets 的 5 次 actual blocker placement 中 2 次（0.2 / 0.6 m）得到双侧路线、3 次
-（较大尺寸或障碍靠近一侧）为单侧；两条路线端点一致、最大分离 >0.2 m、点数最大 37。见 §5、§9、§14。
+（较大尺寸或障碍靠近一侧）为单侧；两条路线端点一致、最大分离 >0.2 m、点数最大 37。2026-12-16
+1024 envs×20 resets 审计后修复两处：旧版 `cells[::3]` 抽稀在 42/59 条路线切出 clearance < 0.31 段
+（6/59 < 0.26 m），以及旧版对所有 blocked run 分侧导致 dirty nominal 上 3/20 个近重合伪 pair；修复
+后离线复核 20 个真实样本：40 条路线（20 对）0 条 clearance 违例（min 0.316）、0 footprint/oob/height/
+not_free；64 envs×8 resets 实际环境探针得到 18 对/24 单侧、无近重合 pair（Hausdorff 最小 0.65 m）、
+无异常；dirty nominal 上非 blocker 段产生伪 pair 的场景由新增 `test_local_world_reference_two_sides_
+ignores_non_blocker_blocked_runs` 锁定。见 §5、§9、§14。
 
 **2026-12-15 分支 `exp/go2w-caseb-detour-reward`：case B 也纳入同一特权教师**。两类绕行对 actor
 都是「nominal 局部路径 + 深度图」，不增加任何 actor 观测标志/局部重规划：
@@ -1291,3 +1305,5 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **局部绕行 H_world 参考路径** | 本次 | **根因**：旧 case-A/case-B 参考路径用 `Prm.world_astar_path(start, goal, ...)` 做全局 cell A*，不锚定 nominal 路线；2026-12-16 对 `model_3000` 的 Play maze forced-prop 轨迹复查发现 nominal 30.5 m 的北侧路线被替换为 18.4 m 的南侧近直线路线，离箱体最近 9.9 m——actor 只看 nominal 局部路径+depth，critic/reward 指向不可见走廊，绕路/进度奖励失效。**修复**：`prm.py` 新增 `Prm.local_world_reference_path` + `_local_detour_cells`：在 nominal 的 0.1 m 密化采样上找被 footprint / invalid 段覆盖的连续 run，用 8 邻域 cell A* 在 nominal polyline 的 `tube_radius_m = 2.0 m` tube 内局部绕行并保留 nominal 前缀/后缀；可通行口径与 nominal `world_segment_passable` 一致（`world_free` 不扣 padding、world clearance ≥ 0.31、高度差、对角不切角、footprint 距离取 min），保留原 z 与 `z_offset=0.5 m`；tube 内无解返回 `None`。锚点取密化采样上 blocker 两侧最近可通格，实测 15 点 nominal（间距 1.4–2.5 m）起弯/汇回距 blocker 中心稳定在 0.76 m、最近 0.67–0.70 m。`goal_commands.py`：`select_episode_blocker_vertex` 与 `_seed_case_b_world_paths` 改用该函数；删除 `EPISODE_BLOCKER_FULL_ROUTE_ATTEMPTS`（不再有全局重规划门控），新增 `EPISODE_BLOCKER_LOCAL_TUBE_M = 2.0`；`world_detour_exists`/`world_astar_path` 不再被训练路径调用（保留 API 与测试）。新增单测：U 形 nominal 局部参考留 tube 内且离箱子 0.5–1.4 m（旧全局 A* 偏离 >5 m）、局部被封死时拒绝全局绕行、`select_episode_blocker_vertex` 返回局部参考、15 点稀疏 nominal 的锚点/ z_offset 回归、非零 padding 下按 nominal clearance 判定、case-B teacher stub 更新。全量 160 条通过。见 §3.1、§4.8、§11 |
 | **Randomized blocker sizes** | 本次 | `episode_prop` blocker 尺寸随机化：`detour_reward.py` 新增 `blocker_size_classes()`/`GO2W_BLOCKER_SIZES`（默认 0.2,0.35,0.5,0.6,0.8,1.2,1.6,2.0 m 底面边长，高=边长×4/3）与 `blocker_asset_name()`；`b2w/navigation_env_cfg.py` 每 env 预创建每尺寸类一个 kinematic `episode_blocker_s<k>`，`navigation_env_cfg.py` 深度相机对每类各建一个 transform-tracked raycast target（`is_shared=True`）；`goal_commands.py` 每局 reset 按均匀分布选类，按 `blocker_size_m` 做 footprint/侧净空/局部参考门控（`select_episode_blocker_vertex(..., blocker_size_m)`），只有选中类 teleport 到路径、其余归位 z=−20，`mark_episode_blocker` 标记 footprint 覆盖的所有 nominal segments，新增 `Metrics/robot_goal/blocker_size`；`trace_episodes.py` 兼容尺寸类池。新增 3 条单测（尺寸类解析/校验、尺寸缩放选择与走廊拒绝、放置类选择/高度/归零），全量 163 条通过；24 envs×12 resets 实测 maze/non_maze/pits 各尺寸可投放、stairs/doors 0 投放且无错误，深度按尺寸类正确变化。见 §3.1、§3.2、§4.8、§10.3、§11 |
 | **Two-sided local detour reference** | 本次 | case-A blocker 两侧都可通过时生成左右两条对称局部绕行并都纳入奖励参考：`prm.py` 新增 `local_world_reference_paths(..., both_sides=True)` 与带符号横向侧约束/惩罚的 `_local_detour_cells(side_preference=±1)`，两侧均纯侧且不同则返回两条（共享 nominal 前缀/后缀），单侧可通退回单条；`goal_commands.py` `select_episode_blocker_vertex(..., with_alternative=True)` 返回三元组并在投放时写 `WorldPathTracker.set_pair`；`path_generator.py` `WorldPathTracker` 保存 alt 路线/cum/mask，`update` 先选较近侧、在越过分歧点后按距离差/门限锁定侧，禁止两侧切换重复领 progress，编码/奖励自动取所选侧；`trace_episodes.py` 记录所选路线。单测新增 4 条（对称双侧、单侧退回、tracker 选边锁定/不重复支付、投放写入两条），全量 167 条通过；24 envs×10 resets 实测 2/5 次 blocker 投放得到双侧路线（0.2/0.6 m）且端点一致、无错误。见 §4.8、§5、§9 |
+| **Fix two-sided detour reference bugs** | 本次 | 2026-12-16 1024 envs×20 resets 审计修复两处：1) `prm.py` `local_world_reference_paths` 的 patch 输出从盲抽 `cells[::3]` 改为贪心 chord-safe 简化（每段直线需所有经过格在 `allowed` 内且高度差 ≤ max_dh，否则保留中间点），消除弦切角造成的 clearance < 0.31/穿 footprint/高度弦问题；2) `both_sides=True` 只对与 footprint 相交的 blocked run 做左右侧 A*，其余 invalid/noisy 段统一单侧修复，并要求 pair 两侧 patch 折线分离 ≥ 2 格（0.2 m），避免 dirty nominal 路径产生近重合伪 pair。新增 2 条回归单测（synthetic maze-like map 的 clearance/footprint/height 弦断言；wall-crossing + one-sided blocker 的 pair 拒绝断言，均在旧实现上失败），全量 169 条通过；离线复核 20 个真实样本：40 条路线全部 clearance ≥ 0.31（min 0.316）、0 footprint/非 free/oob/height；64 envs×8 resets 实际环境探针 18 对/24 单侧、无近重合 pair（Hausdorff 最小 0.65 m）、无异常。见 §4.8 |
+
