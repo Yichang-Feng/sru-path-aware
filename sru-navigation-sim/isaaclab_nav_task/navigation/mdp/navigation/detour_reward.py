@@ -48,3 +48,37 @@ def detour_progress_weight() -> float:
         return float(raw)
     except ValueError as exc:
         raise ValueError(f"GO2W_DETOUR_PROGRESS_WEIGHT must be numeric, got {raw!r}.") from exc
+
+
+DEFAULT_BLOCKER_SIZES_M = (0.2, 0.35, 0.5, 0.6, 0.8, 1.2, 1.6, 2.0)
+"""Footprint-side size classes (m) of the per-episode kinematic blocker.
+
+The old fixed blocker was 0.6 x 0.6 x 0.8 m. One pre-spawned kinematic cuboid per class is kept
+per environment (raycast meshes and PhysX colliders cannot be rescaled safely mid-simulation), and
+each episode picks a class uniformly at reset; the height keeps the original 0.6:0.8 aspect
+(height = side * 4/3). Override with ``GO2W_BLOCKER_SIZES="0.3,0.6,1.0,1.5,2.0"``.
+"""
+
+
+def blocker_size_classes() -> tuple[float, ...]:
+    """Return the sorted blocker footprint side classes in metres."""
+    raw = os.environ.get("GO2W_BLOCKER_SIZES", "").strip()
+    if not raw:
+        return DEFAULT_BLOCKER_SIZES_M
+    try:
+        values = tuple(sorted({float(part) for part in raw.replace(";", ",").split(",") if part.strip()}))
+    except ValueError as exc:
+        raise ValueError(f"GO2W_BLOCKER_SIZES must be comma-separated metres, got {raw!r}.") from exc
+    if not values or any(v <= 0.0 for v in values):
+        raise ValueError(f"GO2W_BLOCKER_SIZES must contain positive values, got {raw!r}.")
+    return values
+
+
+def blocker_height_m(side_m: float) -> float:
+    """Blocker height for a footprint side, preserving the original 0.6:0.6:0.8 aspect."""
+    return float(side_m) * (0.8 / 0.6)
+
+
+def blocker_asset_name(class_index: int) -> str:
+    """Scene key / prim-name suffix of the pre-spawned blocker class."""
+    return f"episode_blocker_s{class_index}"

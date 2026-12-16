@@ -28,6 +28,9 @@ from isaaclab_nav_task.navigation.config.path_aware import (  # noqa: F401
     insert_obs_terms,
 )
 from isaaclab_nav_task.navigation.mdp.navigation.detour_reward import (
+    blocker_asset_name,
+    blocker_height_m,
+    blocker_size_classes,
     detour_progress_weight,
     detour_reward_enabled,
 )
@@ -350,22 +353,32 @@ class B2WNavigationEnvCfg(NavigationEnvCfg):
         self.scene.terrain.terrain_generator = gen
 
         if blocker_mode() == "episode_prop":
-            self.scene.episode_blocker = RigidObjectCfg(
-                prim_path="{ENV_REGEX_NS}/episode_blocker",
-                spawn=sim_utils.CuboidCfg(
-                    size=(0.6, 0.6, 0.8),
-                    rigid_props=sim_utils.RigidBodyPropertiesCfg(
-                        kinematic_enabled=True,
-                        disable_gravity=True,
+            # One pre-spawned kinematic cuboid per blocker size class per environment. Each episode
+            # picks a class uniformly at reset; inactive classes stay parked 20 m underground. This
+            # avoids runtime USD/PhysX rescaling (which invalidates simulation views) while giving
+            # the depth ray-caster a correct per-class shared mesh.
+            for k, side in enumerate(blocker_size_classes()):
+                name = blocker_asset_name(k)
+                setattr(
+                    self.scene,
+                    name,
+                    RigidObjectCfg(
+                        prim_path="{ENV_REGEX_NS}/" + name,
+                        spawn=sim_utils.CuboidCfg(
+                            size=(side, side, blocker_height_m(side)),
+                            rigid_props=sim_utils.RigidBodyPropertiesCfg(
+                                kinematic_enabled=True,
+                                disable_gravity=True,
+                            ),
+                            mass_props=sim_utils.MassPropertiesCfg(mass=20.0),
+                            collision_props=sim_utils.CollisionPropertiesCfg(),
+                            visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.35, 0.15, 0.05)),
+                        ),
+                        init_state=RigidObjectCfg.InitialStateCfg(pos=(0.0, 0.0, -20.0)),
                     ),
-                    mass_props=sim_utils.MassPropertiesCfg(mass=20.0),
-                    collision_props=sim_utils.CollisionPropertiesCfg(),
-                    visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.35, 0.15, 0.05)),
-                ),
-                init_state=RigidObjectCfg.InitialStateCfg(pos=(0.0, 0.0, -20.0)),
-            )
-            # The plain RayCaster only sees `/World/ground`; add the kinematic cube as a second,
-            # transform-tracked target so the actor's depth observation actually contains it.
+                )
+            # The plain RayCaster only sees `/World/ground`; add the kinematic cubes as extra,
+            # transform-tracked targets so the actor's depth observation actually contains them.
             apply_multimesh_blocker_depth_camera(self)
 
         self.scene.terrain.max_init_terrain_level = 10

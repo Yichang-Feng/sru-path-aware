@@ -50,7 +50,13 @@ from .path_generator import (
     set_path_curriculum_iteration,
     blocker_probability,
 )
-from .detour_reward import episode_blocker_prop_enabled, world_path_enabled
+from .detour_reward import (
+    blocker_asset_name,
+    blocker_height_m,
+    blocker_size_classes,
+    episode_blocker_prop_enabled,
+    world_path_enabled,
+)
 from .prm import MultiPRM
 
 if TYPE_CHECKING:
@@ -519,7 +525,20 @@ polyline. If no bypass exists inside the tube the prop is not placed / the teach
 """
 
 
-def select_episode_blocker_vertex(gp, path_h, path_w) -> tuple[int, np.ndarray] | None:
+def _blocker_footprint_mask(prm, x: int, y: int, blocker_size_m: float) -> np.ndarray:
+    """Axis-aligned footprint cell mask for a square blocker centred on height-map cell (x, y)."""
+    rows, cols = prm._world_free_np.shape
+    half_cells = int(np.ceil(0.5 * float(blocker_size_m) / float(prm.h_scale)))
+    mask = np.zeros((rows, cols), dtype=bool)
+    x0, x1 = max(0, x - half_cells), min(rows, x + half_cells + 1)
+    y0, y1 = max(0, y - half_cells), min(cols, y + half_cells + 1)
+    mask[x0:x1, y0:y1] = True
+    return mask
+
+
+def select_episode_blocker_vertex(
+    gp, path_h, path_w, blocker_size_m: float = 0.6
+) -> tuple[int, np.ndarray] | None:
     """Choose a path vertex whose prop has a free footprint, a ≥1.2 m side detour, and a local
     H_world reference bypass.
 
@@ -542,8 +561,8 @@ def select_episode_blocker_vertex(gp, path_h, path_w) -> tuple[int, np.ndarray] 
         return None
     cumulative = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(path_w[:, :2], axis=0), axis=1))])
     h_scale = float(prm.h_scale)
-    half_cells = int(np.ceil(0.3 / h_scale))
-    footprint_radius_cells = int(np.ceil((0.3 + 0.05) / h_scale))
+    half_side_m = 0.5 * float(blocker_size_m)
+    footprint_radius_cells = int(np.ceil((half_side_m + 0.05) / h_scale))
     side_required_cells = int(np.ceil(1.2 / h_scale))
     rows, cols = prm._world_free_np.shape
 
@@ -560,10 +579,7 @@ def select_episode_blocker_vertex(gp, path_h, path_w) -> tuple[int, np.ndarray] 
         if int(prm._height_np[x, y]) != 0 or int(prm._world_height_np[x, y]) != 0:
             continue
 
-        x0, x1 = max(0, x - half_cells), min(rows, x + half_cells + 1)
-        y0, y1 = max(0, y - half_cells), min(cols, y + half_cells + 1)
-        footprint = np.zeros_like(prm._world_free_np, dtype=bool)
-        footprint[x0:x1, y0:y1] = True
+        footprint = _blocker_footprint_mask(prm, x, y, blocker_size_m)
         if prm._padding_np[footprint].any() or not prm._world_free_np[footprint].all():
             continue
 
@@ -700,9 +716,20 @@ class RobotNavigationGoalCommand(CommandTerm):
         self._sampling_initialized = False
         self._position_sampler: Optional[PositionSampler] = None
         self.paths_manager: Optional[MultiPath] = None
-        self._episode_blocker_enabled = (
-            episode_blocker_prop_enabled() and "episode_blocker" in self.env.scene.keys()
-        )
+        self._blocker_assets = []
+        self._blocker_sizes = []
+        if episode_blocker_prop_enabled():
+            scene_keys = self.env.scene.keys()
+            for k, side in enumerate(blocker_size_classes()):
+                name = blocker_asset_name(k)
+                if name in scene_keys:
+                    self._blocker_assets.append(self.env.scene[name])
+                    self._blocker_sizes.append(float(side))
+            if not self._blocker_assets and "episode_blocker" in scene_keys:
+                # Legacy single fixed-size blocker (tests / old scene configs).
+                self._blocker_assets.append(self.env.scene["episode_blocker"])
+                self._blocker_sizes.append(0.6)
+        self._episode_blocker_enabled = episode_blocker_prop_enabled() and bool(self._blocker_assets)
 
     def _init_command_buffers(self):
         """Initialize command state buffers."""
@@ -949,6 +976,9 @@ class RobotNavigationGoalCommand(CommandTerm):
         self.metrics["world_path_teacher_frac"] = torch.zeros(self.num_envs, device=self.device)
         self.metrics["case_b_teacher_frac"] = torch.zeros(self.num_envs, device=self.device)
         self.metrics["invalid_path_episode"] = torch.zeros(self.num_envs, device=self.device)
+        # Sampled blocker footprint side (m) of this episode; 0 when no blocker was placed.
+        self._episode_blocker_size = torch.zeros(self.num_envs, device=self.device)
+        self.metrics["blocker_size"] = torch.zeros(self.num_envs, device=self.device)
 
     def _init_success_buckets(self):
         """Initialize per-episode terrain/blocker bucket state and rolling success tracker."""
@@ -1386,23 +1416,53 @@ class RobotNavigationGoalCommand(CommandTerm):
         if self.world_paths is not None:
             print("[world-path] privileged H_world reference ENABLED", flush=True)
 
+    def _resolve_blocker_pool(self):
+        """Return `(assets, sizes)` for the size-class pool (legacy single-asset fallback)."""
+        assets = getattr(self, "_blocker_assets", None)
+        sizes = getattr(self, "_blocker_sizes", None)
+        if assets is not None and sizes is not None and len(assets) == len(sizes) and len(assets) > 0:
+            return list(assets), list(sizes)
+        try:
+            asset = self.env.scene["episode_blocker"]
+        except Exception:
+            return [], []
+        if asset is None:
+            return [], []
+        return [asset], [0.6]
+
     def _place_episode_blocker(self, env_ids_tensor: torch.Tensor, terrain_indices: torch.Tensor) -> None:
-        """Place one kinematic 0.6 x 0.6 x 0.8 m blocker on each eligible generated path."""
+        """Place one randomised-size kinematic blocker per eligible path.
+
+        Each reset attempt samples one size class from `GO2W_BLOCKER_SIZES` (default spans 0.2-2.0 m
+        footprint side; height = side * 4/3) per environment. The chosen class's pre-spawned cuboid
+        is teleported onto the path; all other classes are parked at z=-20. A path vertex is
+        accepted only when its footprint fits the size class, has a >=1.2 m free side margin, and
+        admits a local H_world reference detour inside the nominal tube.
+        """
         world_paths = getattr(self, "world_paths", None)
         if world_paths is not None:
             # Every placement attempt starts from the nominal path; a retry that does not place
             # a blocker must not inherit the previous attempt's H_world route.
             world_paths.reset(env_ids_tensor)
+        if hasattr(self, "_episode_blocker_size"):
+            self._episode_blocker_size[env_ids_tensor] = 0.0
+        if hasattr(self, "metrics") and "blocker_size" in self.metrics:
+            self.metrics["blocker_size"][env_ids_tensor] = 0.0
         if not self._episode_blocker_enabled:
             return
+        assets, sizes = self._resolve_blocker_pool()
+        if not assets:
+            return
 
-        asset = self.env.scene["episode_blocker"]
         n = len(env_ids_tensor)
         place_probability = blocker_probability(self.cfg.path_cfg)
         place_mask = torch.rand((n,), device=self.device) < place_probability
-        poses = torch.zeros((n, 7), device=self.device)
-        poses[:, 2] = -20.0
-        poses[:, 3] = 1.0
+        class_idx = torch.randint(0, len(sizes), (n,), device=self.device)
+        active_poses = torch.zeros((n, 7), device=self.device)
+        active_poses[:, 2] = -20.0
+        active_poses[:, 3] = 1.0
+        chosen_class = torch.full((n,), -1, dtype=torch.long, device=self.device)
+        chosen_size = torch.zeros((n,), dtype=torch.float32, device=self.device)
         vertices: list[int | None] = [None] * n
         terrain = self.env.scene.terrain
         door_points = getattr(terrain, "_height_field_door_points", None)
@@ -1421,10 +1481,13 @@ class RobotNavigationGoalCommand(CommandTerm):
             if blocker_eligible is not None and not bool(blocker_eligible[tile_id].any()):
                 continue
 
+            size = float(sizes[int(class_idx[i].item())])
             gp = self.paths_manager.paths[int(env_id)]
             path_h = np.asarray(gp.path, dtype=np.float64)
             path_w = self.paths_manager.paths_w[int(env_id), : len(path_h)].cpu().numpy()
-            selected = select_episode_blocker_vertex(gp, path_h, path_w)
+            selected = select_episode_blocker_vertex(
+                gp, path_h, path_w, blocker_size_m=size
+            )
             if selected is None:
                 continue
             selected, world_path_h = selected
@@ -1438,20 +1501,47 @@ class RobotNavigationGoalCommand(CommandTerm):
             x = int(round(float(point[0])))
             y = int(round(float(point[1])))
             ground_z = float(gp.prm.height_map[x, y].item()) * float(gp.prm.v_scale)
-            poses[i, :2] = self.paths_manager.paths_w[int(env_id), selected, :2]
-            poses[i, 2] = ground_z + 0.41
+            active_poses[i, :2] = self.paths_manager.paths_w[int(env_id), selected, :2]
+            active_poses[i, 2] = ground_z + 0.5 * blocker_height_m(size) + 0.01
+            chosen_class[i] = int(class_idx[i].item())
+            chosen_size[i] = size
             vertices[i] = selected
 
-        asset.write_root_pose_to_sim(poses, env_ids=env_ids_tensor)
-        asset.write_root_velocity_to_sim(
-            torch.zeros((n, 6), device=self.device), env_ids=env_ids_tensor
-        )
+        placed = torch.tensor([v is not None for v in vertices], device=self.device)
+        # Park inactive classes per environment, not at the world origin: writing thousands of
+        # kinematic cuboids to the same point overflows PhysX broadphase found-lost pairs.
+        try:
+            origins = self.env.scene.env_origins[env_ids_tensor, :2].to(self.device)
+        except Exception:
+            origins = torch.zeros((n, 2), device=self.device)
+        for k, asset in enumerate(assets):
+            poses_k = torch.zeros((n, 7), device=self.device)
+            poses_k[:, :2] = origins
+            poses_k[:, 2] = -20.0 - 2.0 * float(k)
+            poses_k[:, 3] = 1.0
+            mine = placed & (chosen_class == k)
+            if bool(mine.any()):
+                poses_k[mine] = active_poses[mine]
+            asset.write_root_pose_to_sim(poses_k, env_ids=env_ids_tensor)
+            asset.write_root_velocity_to_sim(
+                torch.zeros((n, 6), device=self.device), env_ids=env_ids_tensor
+            )
+        if hasattr(self, "_episode_blocker_size"):
+            self._episode_blocker_size[env_ids_tensor] = chosen_size
+        if hasattr(self, "metrics") and "blocker_size" in self.metrics:
+            self.metrics["blocker_size"][env_ids_tensor] = chosen_size
         blocker_xy_world = [
-            (float(poses[i, 0]), float(poses[i, 1])) if vertices[i] is not None else None
+            (float(active_poses[i, 0]), float(active_poses[i, 1]))
+            if vertices[i] is not None
+            else None
             for i in range(n)
         ]
         self.paths_manager.mark_episode_blocker(
-            env_ids_tensor, vertices, blocker_xy_world, self.cfg.path_cfg
+            env_ids_tensor,
+            vertices,
+            blocker_xy_world,
+            self.cfg.path_cfg,
+            blocker_sizes_m=chosen_size.tolist(),
         )
 
     def _get_terrain_indices(self, env_ids: torch.Tensor) -> torch.Tensor:
@@ -1898,6 +1988,8 @@ class RobotNavigationGoalCommand(CommandTerm):
             self.metrics["world_path_teacher_frac"].zero_()
         self.metrics["case_b_teacher_frac"] = self._episode_case_b_teacher.float()
         self.metrics["invalid_path_episode"] = self._episode_has_invalid_path.float()
+        if hasattr(self, "_episode_blocker_size"):
+            self.metrics["blocker_size"] = self._episode_blocker_size.clone()
 
         # Path tracking diagnostics (from the cache filled in `_update_command`).
         if self._cached_path_dist is not None:

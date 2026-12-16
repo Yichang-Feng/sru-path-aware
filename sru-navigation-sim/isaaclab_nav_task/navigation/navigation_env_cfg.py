@@ -483,16 +483,26 @@ def apply_multimesh_blocker_depth_camera(env_cfg) -> None:
     modes that bake obstacles into the terrain mesh need no extra ray-cast target.
     """
     camera_cfg = getattr(env_cfg.scene, "raycast_camera", None)
-    blocker_cfg = getattr(env_cfg.scene, "episode_blocker", None)
-    if camera_cfg is None or blocker_cfg is None:
+    if camera_cfg is None:
+        return
+    blocker_cfgs = []
+    for name, value in vars(env_cfg.scene).items():
+        if not name.startswith("episode_blocker") or value is None:
+            continue
+        if hasattr(value, "prim_path") and value.prim_path:
+            blocker_cfgs.append(value)
+    if not blocker_cfgs:
         return
     if isinstance(camera_cfg, MultiMeshRayCasterCameraCfg):
         return
-    blocker_target = BlockerAwareRayCasterCameraCfg.RaycastTargetCfg(
-        prim_expr=blocker_cfg.prim_path,
-        is_shared=True,
-        track_mesh_transforms=True,
-    )
+    blocker_targets = [
+        BlockerAwareRayCasterCameraCfg.RaycastTargetCfg(
+            prim_expr=cfg.prim_path,
+            is_shared=True,
+            track_mesh_transforms=True,
+        )
+        for cfg in blocker_cfgs
+    ]
     env_cfg.scene.raycast_camera = BlockerAwareRayCasterCameraCfg(
         prim_path=camera_cfg.prim_path,
         update_period=camera_cfg.update_period,
@@ -507,5 +517,5 @@ def apply_multimesh_blocker_depth_camera(env_cfg) -> None:
         ray_cast_drift_range=copy.deepcopy(camera_cfg.ray_cast_drift_range),
         visualizer_cfg=copy.deepcopy(camera_cfg.visualizer_cfg),
         ray_alignment=camera_cfg.ray_alignment,
-        mesh_prim_paths=[*camera_cfg.mesh_prim_paths, blocker_target],
+        mesh_prim_paths=[*camera_cfg.mesh_prim_paths, *blocker_targets],
     )

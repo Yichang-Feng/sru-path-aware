@@ -179,18 +179,26 @@ maze 14 / non_maze 10 / stairs 12 / pits 7 / doors 5 块（具体分配由生成
 - `GO2W_BLOCKER_MODE=static_terrain`：maze/non_maze 地形生成时把 1–3 个 0.4–0.8 m 方块写入
   H_world，H_plan 保持干净；只有 `blocker_eligible=True` 的瓦片可投放，stairs/doors/pits 专用
   瓦片为 False。maze 内嵌楼梯允许在其它平地投放，但候选 footprint 不得覆盖 stair mask。
-- `GO2W_BLOCKER_MODE=episode_prop`：场景中为每个 env 创建一个 kinematic 0.6×0.6×0.8 m 方块。
-  方块投放现服从 `block_probability` 课程：默认使用 path cfg 的 0.15→0.30；评测强制
+- `GO2W_BLOCKER_MODE=episode_prop`：场景中为每个 env 按尺寸类预创建一个 kinematic 方块池
+  （`GO2W_BLOCKER_SIZES`，默认底面边长 `[0.2, 0.35, 0.5, 0.6, 0.8, 1.2, 1.6, 2.0] m`，高度保持原
+  0.6:0.6:0.8 比例 = 边长 ×4/3；每类 `RigidObject` prim `{ENV_REGEX_NS}/episode_blocker_s<k>`）。
+  每局 reset 按均匀分布选一个尺寸类，把选中类的方块 teleport 到路径上，其余类停 z=−20 m；
+  这样 PhysX collider 与深度 raycast 网格都来自启动时各尺寸类自己的几何，避免运行中改 USD scale
+  使 simulation view 失效。方块投放仍服从 `block_probability` 课程：默认使用 path cfg 的 0.15→0.30；评测强制
   `GO2W_BLOCKER_PROB_START=END=1` 时不因概率跳过，但仍受下面的 eligibility / 净空 / 局部绕行参考
   门控约束（未通过则本局不投放，因此即使概率为 1 也不是每局必投）。2026-12-13 的从 0 训练使用
   0.10→0.50 / 4000 轮，避免开局同时面对全部导航和全部 blocker。
   每次 path rebuild 后只在 eligible、无 stair/door/pit 的瓦片上选择路径中段点（距两端
-  ≥2.5 m、路径长 ≥6 m）。候选必须满足：footprint 全部在 H_world free、单侧连续净空 ≥1.2 m，
+  ≥2.5 m、路径长 ≥6 m）。候选必须按本局抽到的 `blocker_size_m` 满足：footprint（边长＝size、
+  半格 ceil(size/2/h_scale)）全部在 H_world free、单侧连续净空 ≥1.2 m（从 footprint 外沿算起），
   并在加入 prop footprint 后由 `Prm.local_world_reference_path` 在 nominal polyline 的 2.0 m
   tube 内找到局部绕行、同时保留 nominal 前缀/后缀（2026-12-16 起取代原来的“全程 spawn→goal
   H_world A*”门控——后者会在 maze 里跳到完全不同的走廊，见 §4.8）；blocked 段与锚点在 nominal 的
-  0.1 m 密化采样上确定，绕行在 blocker 前约 0.5–1 m 起弯并汇回；tube 内无解则跳过该候选。
-  通过后 teleport 方块并同步标记相邻两段及 world blocker 坐标。
+  0.1 m 密化采样上确定，绕行在 blocker 前约 0.5–1 m 起弯并汇回；大尺寸在狭窄地形（maze corridor /
+  door / pits）可能放不下或 tube 内无解，此时跳过该候选/本局不投放（不改变原有 tile eligibility）。
+  通过后 teleport 选中类方块（中心 z = ground + height/2 + 0.01），其余类归位 z=−20，并同步标记
+  footprint 覆盖的所有 nominal segments 及 world blocker 坐标；新增 `Metrics/robot_goal/blocker_size`
+  = 本局实际投放的 footprint 边长（未投放 0）。
 - 两种模式都要求 `GO2W_DETOUR_REWARD=1` 才能形成完整的 no-pay/no-punish/rejoin 训练语义；
   `GO2W_BLOCKER_MODE` 未设置时默认 `off`；若设为 static/prop 但 detour reward 未开启，
   环境构造直接报错，避免沿穿障路径 legacy 实时付款。
@@ -216,12 +224,13 @@ maze 14 / non_maze 10 / stairs 12 / pits 7 / doors 5 块（具体分配由生成
 旧 Go2W Phase/Paper/V2 任务仍用各自相机（Paper 为 ZED-X 噪声模型 `go2w`）。
 
 **episode_prop 的 blocker 深度可见性（2026-12-15）**：`RayCaster` 只支持一个静态 mesh，而
-`episode_prop` 的 0.6×0.6×0.8 m 方块是独立的 kinematic `RigidObject` prim
-（`{ENV_REGEX_NS}/episode_blocker`），此前深度图和 critic height scan 都只打 `/World/ground`，
+`episode_prop` 的方块是独立的 kinematic `RigidObject` prim
+（尺寸类池 `{ENV_REGEX_NS}/episode_blocker_s<k>`，默认 0.2–2.0 m 边长、高度=边长×4/3），
+此前深度图和 critic height scan 都只打 `/World/ground`，
 **完全看不到这个方块**（actor 只能直行撞上去/接触终止）。现在 `GO2W_BLOCKER_MODE=episode_prop`
 时 `raycast_camera` 换成 `BlockerAwareRayCasterCameraCfg`（`MultiMeshRayCasterCameraCfg` 子类，
 `class_type = FastGroundMultiMeshRayCasterCamera`），目标为 `/World/ground` +
-`RaycastTargetCfg("{ENV_REGEX_NS}/episode_blocker", is_shared=True, track_mesh_transforms=True)`，
+对每个尺寸类各加一个 `RaycastTargetCfg("{ENV_REGEX_NS}/episode_blocker_s<k>", is_shared=True, track_mesh_transforms=True)`（同类几何共享一个 Warp mesh；停在地下的尺寸类无命中），
 保持相同的内参/位姿/`data_types`/`update_period` 和深度编码管线；其它 blocker 模式仍用普通
 `RayCasterCamera`。`FastGroundMultiMeshRayCasterCamera` 覆写 `_initialize_warp_meshes`，对静态字符串
 目标 `/World/ground` 预先使用静态 `RayCaster` 的 USD 直读 fast path 填 Warp mesh 缓存，避免
@@ -425,7 +434,7 @@ rev18 把封顶改成两条：
 ### 4.8 世界可行参考路径（`GO2W_WORLD_PATH=1`，case A/B 特权参考）
 
 `episode_prop` 投放时 `select_episode_blocker_vertex`（`goal_commands.py`）调用
-`Prm.local_world_reference_path`（带 prop footprint，`clearance_m = 0.31`，`tube_radius_m = 2.0`）
+`Prm.local_world_reference_path`（带按本局 blocker 尺寸生成的 footprint，`clearance_m = 0.31`，`tube_radius_m = 2.0`）
 生成 H_world 参考路径，返回 `(vertex_idx, world_path_h)`；路径经 `rescale_points_to_world` 存入
 `WorldPathTracker`（`path_generator.py`，每 env 最多 512 点）。**actor 永远看不到**这条路径。
 
@@ -444,8 +453,10 @@ progress/deviation/heading 奖励指向策略不可见的另一条走廊，绕�
 抬高；patch 点用 world height + 同一偏移），绕过后立即汇回 nominal**。锚点取密化采样上 blocked
 run 两侧最近的可通格，因此即使 15 点 nominal 的 waypoint 间距有 1.5–2.5 m，起弯/汇回点稳定在离
 blocker 中心约 0.7–0.8 m（实测 20 m 直线与 36 m U 形 15 点路径均为 0.76 m，最近 0.67–0.70 m），
-路径中心离 0.6×0.6 箱体约 0.5–1.0 m（footprint 半宽 0.3 m + body clearance 0.31 m），额外长度约
-~1–2 m。tube 内找不到局部绕行时返回 `None` → 不投放该候选 / 跳过 case-B teacher，不再退而接受远处
+路径中心离方块边缘约 0.4–0.7 m（body clearance 0.31 m + cell 量化；小/大尺寸均按各自 footprint
+计算：中心离方块中心约 size/2 + 0.5 m 左右），额外长度随该局 blocker 尺寸增大；大尺寸（到 2.0 m 边长）
+在 maze/non-maze 可用位置更少、在窄走廊/门/楼梯会被门控跳过（实测 24 envs×12 resets：maze 21/36、
+non_maze 12/48、pits 9/72、stairs 0/120、doors 0/12 投放，全部 8 个尺寸类在 maze/non-maze 都出现过）。tube 内找不到局部绕行时返回 `None` → 不投放该候选 / 跳过 case-B teacher，不再退而接受远处
 的全局改道。
 
 **2026-12-15 分支 `exp/go2w-caseb-detour-reward`：case B 也纳入同一特权教师**。两类绕行对 actor
@@ -1021,6 +1032,8 @@ thigh 都不终止——台阶面刷碰产生垂直力。水平力主导的接�
 - `Episode_Termination/base_contact`、`/time_out`
 - `Metrics/robot_goal/dwell_run_max`（本局最长连续驻留步数）。**它被当前门槛截断**，门槛之
   上的余量只能在评测侧看（`eval_policy.py --no_dwell_termination`）。
+- `Metrics/robot_goal/blocker_size`（本局实际投放的 blocker 底面边长，m；未投放为 0；配
+  `success_{invalid_path,blocker_near,...}` 分桶和 `blocked_episode` 看不同尺寸的使用情况）。
 - `Curriculum/dwell_steps_curriculum/*`：当前训练**不注册**这个 term，日志里看不到；再看到
   说明有人把自动课程打开了。
 
@@ -1108,6 +1121,7 @@ Go2W v1.6 : runner 与 B2W 完全相同（seed 60, 6000 it）| env 与 B2W 统�
 | `GO2W_ACTOR_LOCAL_ONLY` | actor 改用 6 点非均匀局部路径 0.4–4.5 m、删全局 15 点（2600 维）；默认 `0`。训练/Play/eval 必须一致，旧 checkpoint 不兼容 | 否 |
 | `GO2W_WORLD_PATH` | prop + case B invalid 回合的 critic 路径观测与 progress/deviation/heading 奖励改读 `WorldPathTracker` 局部绕行 H_world 参考路径；默认 `0`（见 §4.8） | 否 |
 | `GO2W_DETOUR_PROGRESS_WEIGHT` | 可选额外 `detour_path_progress` 奖励权重（每米；仅 world-path active 回合）；默认未设=0（见 §4.8、§9.1） | 否 |
+| `GO2W_BLOCKER_SIZES` | episode_prop blocker 底面边长尺寸类（逗号分隔米），默认 `0.2,0.35,0.5,0.6,0.8,1.2,1.6,2.0`；高度按 ×4/3 比例，每局均匀抽一类（见 §3.1） | 否 |
 
 ### 11.1 训练与评测命令
 
@@ -1250,9 +1264,10 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **Actor-local-only observations** | `83db57e` | `GO2W_ACTOR_LOCAL_ONLY=1`（默认关闭，仅 Go2W PathAwareV1p6）：actor 删除 15 点全局路径，改为 6 个非均匀局部点 `distances_m=[0.4,0.8,1.2,2.0,3.0,4.5]`（24 维，仍作 6 个 near query），critic 保留 60 维全局路径且其局部路径改为无噪声 5 点 2 m。`ActorCriticSRU` 新增 `critic_path_length` / `local_path_distances_m`，actor/critic 的 PathEncoder max_len 分别为 6 / 20，path-dropout fallback 按显式距离构造；`get_path_local`/`generated_path_local_reshaped` 支持 `distances_m`。维度 policy 2600 / critic 5793，旧 checkpoint 不兼容。依据：离线探针显示 actor 全局路径注意力 0.5–31 % 且无行为收益、32 维旁路占首层输入 67 %。见 §5.2、§5.4、§7 |
 | **文档同步（2026-12-15）** | 工作区（未提交） | 对照当前代码修正活文档：单测 148；§4.5 补 `GO2W_DETOUR_REWARD=1` 的 `payable`/`s_reward`/`jump` 语义与 world-path 支付契约；新增 §4.8 `WorldPathTracker` 说明及 2026-12-15 工作区修复（`refresh_frame` 修复 progress 清零、投影符号、gate/CONT_TOL/S1b、重试清除）；§5.4 更正部署 exporter 尚未同步 local-only 布局；§9.1 修复 world-path 段落导致的断表并补 active 回合说明；§11 补 local-only 观测与缺失的环境变量；§12 更新第 13 条已知坑；§13 同步 2026-12-14/15 评测结果与 Phase 4 状态；§14 回填历史行 commit（`fd27cca` / `83db57e`） |
 | **World-path payment/timing fixes** | 工作区（未提交） | `WorldPathTracker` 新增 `refresh_frame`（reset 步不再调用 `update`，修复 `progress` 被清零）并修正投影 `t` 的符号；付款加入 `gate_m`（`path_cfg.gate_normal_m`）/ `CONT_TOL` / S1b 位移封顶（`GO2W_S1B_DISPLACEMENT_CAP`）；`_place_episode_blocker` 每次投放尝试先 reset 旧 world path。新增 4 条单测：`refresh_frame` 不吞 progress、gate/CONT_TOL、S1b 开/关、重试清除（随后又有 2 条相机测试，共 148 条全过）。见 §4.5、§4.8、§12-13 |
-| **Episode-prop blocker depth visibility (A)** | 工作区（未提交） | `GO2W_BLOCKER_MODE=episode_prop` 时 `raycast_camera` 由 `RayCasterCamera` 换成 `BlockerAwareRayCasterCameraCfg`（`MultiMeshRayCasterCameraCfg` 子类 + `FastGroundMultiMeshRayCasterCamera`）：目标 `/World/ground` + `RaycastTargetCfg("{ENV_REGEX_NS}/episode_blocker", is_shared=True, track_mesh_transforms=True)`，使 actor 深度真正看到 kinematic blocker（此前只打地面、零像素）；静态地面走静态 RayCaster 的 USD 直读路径避免 trimesh 转换数千万三角形卡死 sim.reset；保持 D435 内参/位姿/噪声/编码管线。新增 2 条配置单测，单测共 148 条；运行时 local 2/4 env 验证放置 blocker 前后 depth 有 >150 像素变化，Play 16-env smoke 完成 1 轮更新。见 §3.2 |
+| **Episode-prop blocker depth visibility (A)** | 工作区（未提交） | `GO2W_BLOCKER_MODE=episode_prop` 时 `raycast_camera` 由 `RayCasterCamera` 换成 `BlockerAwareRayCasterCameraCfg`（`MultiMeshRayCasterCameraCfg` 子类 + `FastGroundMultiMeshRayCasterCamera`）：目标 `/World/ground` + 对每个尺寸类各加一个 `RaycastTargetCfg("{ENV_REGEX_NS}/episode_blocker_s<k>", is_shared=True, track_mesh_transforms=True)`（同类几何共享一个 Warp mesh；停在地下的尺寸类无命中），使 actor 深度真正看到 kinematic blocker（此前只打地面、零像素）；静态地面走静态 RayCaster 的 USD 直读路径避免 trimesh 转换数千万三角形卡死 sim.reset；保持 D435 内参/位姿/噪声/编码管线。新增 2 条配置单测，单测共 148 条；运行时 local 2/4 env 验证放置 blocker 前后 depth 有 >150 像素变化，Play 16-env smoke 完成 1 轮更新。见 §3.2 |
 | **Training bucket success metrics** | 本次 | `goal_commands.py` 新增 `BucketSuccessTracker`、`classify_terrain_tiles` 与 `Metrics/robot_goal/success_{stairs,stairs_up,stairs_down,stairs_flat,blocker,blocker_near,no_blocker}` + `n_*`（200 局滚动窗口，outcome 取 `success_tracker` termination 结果；`blocker_near` 与 C1 near 同口径 `blocked_steps>0 & dist_block_min<2 m`）。只增加训练 metrics 日志，不改变观测/动作/奖励/终止/RNG；新增 3 条单测共 151 条。判读与 C1 `near/rejoin/detour/freeze/standstill` 定义写入 `train_log_reading_guide` §2.1、`eval_protocol` §4.1。见 §10.3 |
 | **Case-B privileged teacher + detour progress reward** | 分支 `exp/go2w-caseb-detour-reward` | `GO2W_WORLD_PATH=1` 扩展到 case B（nominal 路径含非 blocker invalid 段）：`_seed_case_b_world_paths` 用 `Prm.world_astar_path(..., extra_obstacle_mask=None, clearance_m=0.31)` 生成干净 H_world 参考路线写入 `WorldPathTracker`，与 case A 的 prop 路线统一 reward/critic 参考；actor 观测不变（nominal local path + depth）。`Prm.world_astar_path` 增加无 footprint 缓存 EDT。新增可选 `detour_path_progress` 奖励（`GO2W_DETOUR_PROGRESS_WEIGHT`，仅 world-path active 回合按 gated progress 每米付款，默认 0）；新增 `success_invalid_path` 桶与 `world_path_teacher_frac`/`case_b_teacher_frac`/`invalid_path_episode` 指标。新增 2 条单测，全量 153 条。见 §4.8、§9.1、§10.3 |
 | **关闭 Go2W V1p6 path dropout** | 本次 | `Go2WNavMDPORunnerPathAwareV1p6Cfg.__post_init__` 把继承自 B2W 的 `algorithm.path_dropout_prob` 从 0.2 改为 0.0（B2W 仍为 0.2）。理由：dropout 回合是 episode 级整局屏蔽路径（local-only 下 6 个局部点即 actor 全部路径输入），奖励仍按不可见的真实路径支付，策略学成“没路径→站住”（`--ablate_path zero`：SR 0.005、freeze 0.97），约 20% 训练回合以超时结束，r3/probcur 训练 `time_out` 长期钉在 0.17–0.19 的伪影地板；关闭后训练分布与 eval/Play（从不施加 dropout）一致。单测：Go2W v1.6 `path_dropout_prob == 0`、B2W 仍 0.2（新断言在旧实现上失败）。见 §5.4、§7、§8.3、§11 |
 | **numba 加速无 footprint 世界 A*** | 本次 | `prm.py`: `Prm.world_astar_path(extra_obstacle_mask=None)` 新增 numba 编译的 8 邻域 A* fast path（`_world_astar_fast`；约束/代价与参考完全一致，等代价最优路 tie-break 可能不同），原 Python 实现保留为 `_world_astar_python` 作为带 footprint（case A）与 numba 不可用/溢出时的 fallback；`_get_numba_world_astar` 惰性编译并临时屏蔽 AppLauncher 注入的旧 bundled `coverage` 以修复 numba import。单测新增 2 条（fast/reference 约束与总长一致、numba 缺失回退），共 155 条。见 §4.8 |
 | **局部绕行 H_world 参考路径** | 本次 | **根因**：旧 case-A/case-B 参考路径用 `Prm.world_astar_path(start, goal, ...)` 做全局 cell A*，不锚定 nominal 路线；2026-12-16 对 `model_3000` 的 Play maze forced-prop 轨迹复查发现 nominal 30.5 m 的北侧路线被替换为 18.4 m 的南侧近直线路线，离箱体最近 9.9 m——actor 只看 nominal 局部路径+depth，critic/reward 指向不可见走廊，绕路/进度奖励失效。**修复**：`prm.py` 新增 `Prm.local_world_reference_path` + `_local_detour_cells`：在 nominal 的 0.1 m 密化采样上找被 footprint / invalid 段覆盖的连续 run，用 8 邻域 cell A* 在 nominal polyline 的 `tube_radius_m = 2.0 m` tube 内局部绕行并保留 nominal 前缀/后缀；可通行口径与 nominal `world_segment_passable` 一致（`world_free` 不扣 padding、world clearance ≥ 0.31、高度差、对角不切角、footprint 距离取 min），保留原 z 与 `z_offset=0.5 m`；tube 内无解返回 `None`。锚点取密化采样上 blocker 两侧最近可通格，实测 15 点 nominal（间距 1.4–2.5 m）起弯/汇回距 blocker 中心稳定在 0.76 m、最近 0.67–0.70 m。`goal_commands.py`：`select_episode_blocker_vertex` 与 `_seed_case_b_world_paths` 改用该函数；删除 `EPISODE_BLOCKER_FULL_ROUTE_ATTEMPTS`（不再有全局重规划门控），新增 `EPISODE_BLOCKER_LOCAL_TUBE_M = 2.0`；`world_detour_exists`/`world_astar_path` 不再被训练路径调用（保留 API 与测试）。新增单测：U 形 nominal 局部参考留 tube 内且离箱子 0.5–1.4 m（旧全局 A* 偏离 >5 m）、局部被封死时拒绝全局绕行、`select_episode_blocker_vertex` 返回局部参考、15 点稀疏 nominal 的锚点/ z_offset 回归、非零 padding 下按 nominal clearance 判定、case-B teacher stub 更新。全量 160 条通过。见 §3.1、§4.8、§11 |
+| **Randomized blocker sizes** | 本次 | `episode_prop` blocker 尺寸随机化：`detour_reward.py` 新增 `blocker_size_classes()`/`GO2W_BLOCKER_SIZES`（默认 0.2,0.35,0.5,0.6,0.8,1.2,1.6,2.0 m 底面边长，高=边长×4/3）与 `blocker_asset_name()`；`b2w/navigation_env_cfg.py` 每 env 预创建每尺寸类一个 kinematic `episode_blocker_s<k>`，`navigation_env_cfg.py` 深度相机对每类各建一个 transform-tracked raycast target（`is_shared=True`）；`goal_commands.py` 每局 reset 按均匀分布选类，按 `blocker_size_m` 做 footprint/侧净空/局部参考门控（`select_episode_blocker_vertex(..., blocker_size_m)`），只有选中类 teleport 到路径、其余归位 z=−20，`mark_episode_blocker` 标记 footprint 覆盖的所有 nominal segments，新增 `Metrics/robot_goal/blocker_size`；`trace_episodes.py` 兼容尺寸类池。新增 3 条单测（尺寸类解析/校验、尺寸缩放选择与走廊拒绝、放置类选择/高度/归零），全量 163 条通过；24 envs×12 resets 实测 maze/non_maze/pits 各尺寸可投放、stairs/doors 0 投放且无错误，深度按尺寸类正确变化。见 §3.1、§3.2、§4.8、§10.3、§11 |

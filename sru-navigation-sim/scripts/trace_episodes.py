@@ -91,11 +91,19 @@ def main():
     unwrapped = env.unwrapped
     cmd = unwrapped.command_manager.get_term("robot_goal")
     robot = unwrapped.scene["robot"]
-    blocker_asset = None
-    try:
-        blocker_asset = unwrapped.scene["episode_blocker"]
-    except Exception:
-        pass
+    from isaaclab_nav_task.navigation.mdp.navigation.detour_reward import (
+        blocker_asset_name,
+        blocker_size_classes,
+    )
+
+    blocker_assets = []
+    scene_keys = unwrapped.scene.keys()
+    for k in range(len(blocker_size_classes())):
+        name = blocker_asset_name(k)
+        if name in scene_keys:
+            blocker_assets.append(unwrapped.scene[name])
+    if "episode_blocker" in scene_keys:
+        blocker_assets.append(unwrapped.scene["episode_blocker"])
 
     obs = env.get_observations()
     if isinstance(obs, tuple):
@@ -138,10 +146,11 @@ def main():
                 count = int(world_paths.mask[0].sum().item())
                 wp = world_paths.points_w[0, :count, :2].detach().cpu().numpy()
             blocker = None
-            if blocker_asset is not None:
+            for blocker_asset in blocker_assets:
                 bpos = blocker_asset.data.root_pos_w[0].detach().cpu().numpy()
                 if float(bpos[2]) > -10.0:
                     blocker = bpos[:2].copy()
+                    break
             current = {
                 "goal": cmd.goal_position_world[0, :2].detach().cpu().numpy().copy(),
                 "path": path_w.copy(),

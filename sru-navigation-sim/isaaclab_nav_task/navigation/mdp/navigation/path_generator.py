@@ -477,20 +477,54 @@ class MultiPath:
         vertex_indices: Sequence[int | None],
         blocker_xy_world: Sequence[tuple[float, float] | None],
         cfg_path: GlobalPathConfig,
+        blocker_sizes_m: Sequence[float] | None = None,
     ) -> None:
-        """Mark the path segments covered by a per-episode physical blocker."""
-        for env_id, vertex, blocker_xy in zip(
-            env_ids.tolist(), vertex_indices, blocker_xy_world, strict=False
+        """Mark the path segments covered by a per-episode physical blocker.
+
+        `blocker_sizes_m` is the footprint side per placed environment; when given, every nominal
+        segment whose cell line intersects the footprint is marked (a large blocker can span more
+        than the two segments adjacent to `vertex`). Defaults to the legacy 0.6 m footprint.
+        """
+        for j, (env_id, vertex, blocker_xy) in enumerate(
+            zip(env_ids.tolist(), vertex_indices, blocker_xy_world, strict=False)
         ):
             if vertex is None:
                 continue
             path = self.paths[int(env_id)]
-            for seg in (vertex - 1, vertex):
-                if 0 <= seg < self.num_seg:
-                    self.world_blocker_mask[int(env_id), seg] = True
-                    self.seg_passable[int(env_id), seg] = False
-                    path.world_blocker_mask[seg] = True
-                    path.seg_passable[seg] = False
+            size = 0.6
+            if blocker_sizes_m is not None and j < len(blocker_sizes_m):
+                size = float(blocker_sizes_m[j])
+            segs = {seg for seg in (vertex - 1, vertex) if 0 <= seg < self.num_seg}
+            prm = getattr(path, "prm", None)
+            path_arr = getattr(path, "path", None)
+            if prm is not None and path_arr is not None and blocker_xy is not None:
+                xy = np.asarray(path_arr, dtype=np.float64)[:, :2]
+                if xy.ndim == 2 and len(xy) >= 2:
+                    anchor = prm.rescale_points_to_heightmap(
+                        torch.tensor(
+                            [[blocker_xy[0], blocker_xy[1], 0.0]],
+                            dtype=torch.float32,
+                            device=prm.terrain_origin.device,
+                        )
+                    )[0, :2].detach().cpu().numpy()
+                    rows, cols = prm._world_height_np.shape
+                    half = int(np.ceil(0.5 * size / float(prm.h_scale)))
+                    ax = int(round(float(anchor[0])))
+                    ay = int(round(float(anchor[1])))
+                    footprint = np.zeros((rows, cols), dtype=bool)
+                    footprint[
+                        max(0, ax - half) : min(rows, ax + half + 1),
+                        max(0, ay - half) : min(cols, ay + half + 1),
+                    ] = True
+                    for seg in range(min(len(xy) - 1, self.num_seg)):
+                        cc, rr = prm._segment_cells(xy[seg], xy[seg + 1])
+                        if footprint[cc, rr].any():
+                            segs.add(seg)
+            for seg in sorted(segs):
+                self.world_blocker_mask[int(env_id), seg] = True
+                self.seg_passable[int(env_id), seg] = False
+                path.world_blocker_mask[seg] = True
+                path.seg_passable[seg] = False
             path.blocker_vertex_index = int(vertex)
             self._block_vertex_index[int(env_id)] = int(vertex)
             if blocker_xy is not None:

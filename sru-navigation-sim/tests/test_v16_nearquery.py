@@ -480,6 +480,7 @@ def test_episode_prop_depth_camera_raycasts_the_kinematic_blocker(monkeypatch):
     """
     monkeypatch.setenv("GO2W_BLOCKER_MODE", "episode_prop")
     monkeypatch.setenv("GO2W_DETOUR_REWARD", "1")
+    monkeypatch.setenv("GO2W_BLOCKER_SIZES", "0.4,1.2")
     monkeypatch.delenv("GO2W_ACTOR_LOCAL_ONLY", raising=False)
     monkeypatch.delenv("GO2W_WORLD_PATH", raising=False)
 
@@ -496,11 +497,14 @@ def test_episode_prop_depth_camera_raycasts_the_kinematic_blocker(monkeypatch):
     assert isinstance(cam, MultiMeshRayCasterCameraCfg)
     assert list(cam.mesh_prim_paths[:1]) == ["/World/ground"]
     targets = [t for t in cam.mesh_prim_paths[1:] if not isinstance(t, str)]
-    assert len(targets) == 1
-    target = targets[0]
-    assert target.prim_expr == "{ENV_REGEX_NS}/episode_blocker"
-    assert target.track_mesh_transforms is True
-    assert target.is_shared is True
+    assert len(targets) == 2
+    assert [t.prim_expr for t in targets] == [
+        "{ENV_REGEX_NS}/episode_blocker_s0",
+        "{ENV_REGEX_NS}/episode_blocker_s1",
+    ]
+    for target in targets:
+        assert target.track_mesh_transforms is True
+        assert target.is_shared is True
     # Go2W v1p6's pose/intrinsics/period overrides must apply to the converted config.
     assert tuple(cam.offset.pos) == tuple(GO2W_V1P6_CAMERA_POS)
     assert (cam.pattern_cfg.width, cam.pattern_cfg.height) == (64, 40)

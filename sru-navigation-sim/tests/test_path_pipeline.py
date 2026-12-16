@@ -2636,8 +2636,18 @@ def test_phase3_episode_prop_builds_scene_asset(monkeypatch):
     monkeypatch.setenv("GO2W_DETOUR_REWARD", "1")
     monkeypatch.setenv("GO2W_BLOCKER_MODE", "episode_prop")
     cfg = B2WNavigationEnvCfg()
-    assert cfg.scene.episode_blocker is not None
-    assert cfg.scene.episode_blocker.prim_path.endswith("/episode_blocker")
+    from isaaclab_nav_task.navigation.mdp.navigation.detour_reward import (
+        blocker_asset_name,
+        blocker_size_classes,
+    )
+
+    sizes = blocker_size_classes()
+    assert len(sizes) >= 2 and sizes[0] < 0.6 and sizes[-1] >= 1.5
+    for k in range(len(sizes)):
+        asset = getattr(cfg.scene, blocker_asset_name(k))
+        assert asset is not None
+        assert asset.prim_path.endswith("/" + blocker_asset_name(k))
+    assert cfg.scene.episode_blocker is None
 
 
 def test_phase2_inject_switch_disables_old_block_event_even_for_infeasible(monkeypatch):
@@ -2689,6 +2699,128 @@ def _corridor_prm(y0: int, y1: int) -> Prm:
     prm = make_prm(heights)
     prm.height_map = torch.from_numpy(heights.copy())
     return prm
+
+
+def test_blocker_size_classes_env_override_and_validation(monkeypatch):
+    from isaaclab_nav_task.navigation.mdp.navigation.detour_reward import (
+        DEFAULT_BLOCKER_SIZES_M,
+        blocker_size_classes,
+    )
+
+    monkeypatch.delenv("GO2W_BLOCKER_SIZES", raising=False)
+    assert blocker_size_classes() == DEFAULT_BLOCKER_SIZES_M
+    assert min(DEFAULT_BLOCKER_SIZES_M) < 0.6 < max(DEFAULT_BLOCKER_SIZES_M)
+    assert max(DEFAULT_BLOCKER_SIZES_M) == pytest.approx(2.0)
+    monkeypatch.setenv("GO2W_BLOCKER_SIZES", "1.5, 0.3,0.6")
+    assert blocker_size_classes() == (0.3, 0.6, 1.5)
+    for bad in ("0.5,abc", "0,0.5", ""):
+        monkeypatch.setenv("GO2W_BLOCKER_SIZES", bad)
+        if bad == "":
+            assert blocker_size_classes() == DEFAULT_BLOCKER_SIZES_M
+        else:
+            with pytest.raises(ValueError):
+                blocker_size_classes()
+
+
+def test_select_episode_blocker_scales_with_size():
+    from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import (
+        select_episode_blocker_vertex,
+    )
+
+    heights = np.full((200, 200), WALL, dtype=np.int16)
+    heights[:, 82:118] = FREE  # 3.6 m corridor
+    prm = make_prm(heights)
+    xs = np.linspace(20, 180, 15)
+    path_h = np.stack([xs, np.full_like(xs, 100.0), np.zeros_like(xs)], axis=1)
+    path_w = path_h * np.array([H_SCALE, H_SCALE, 0.0])
+    gp = SimpleNamespace(prm=prm)
+    small = select_episode_blocker_vertex(gp, path_h, path_w, blocker_size_m=0.6)
+    assert small is not None
+    idx, route = small
+    assert route is not None and route.shape[1] == 3
+    # The reference must stay inside the 3.6 m corridor for the small blocker.
+    assert route[:, 1].min() > 82 and route[:, 1].max() < 118
+    assert select_episode_blocker_vertex(gp, path_h, path_w, blocker_size_m=2.0) is None
+
+
+def test_place_episode_blocker_uses_chosen_size_class(monkeypatch):
+    from isaaclab_nav_task.navigation.mdp.navigation import goal_commands as gc
+    from isaaclab_nav_task.navigation.mdp.navigation import path_generator
+    from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import (
+        RobotNavigationGoalCommand,
+    )
+
+    class AssetProbe:
+        def __init__(self):
+            self.poses = None
+
+        def write_root_pose_to_sim(self, poses, env_ids):
+            self.poses = poses.clone()
+
+        def write_root_velocity_to_sim(self, velocities, env_ids):
+            self.velocities = velocities.clone()
+
+    # 3.6 m corridor map: 0.6 m fits, 2.0 m does not.
+    heights = np.full((200, 200), WALL, dtype=np.int16)
+    heights[:, 82:118] = FREE
+    prm = make_prm(heights)
+    xs = np.linspace(20, 180, 15)
+    path_h = np.stack([xs, np.full_like(xs, 100.0), np.zeros_like(xs)], axis=1)
+    path_w = path_h * np.array([H_SCALE, H_SCALE, 0.0])
+    gp = SimpleNamespace(prm=prm, path=path_h.tolist())
+    assets = [AssetProbe(), AssetProbe()]
+    marked = {}
+    cmd = RobotNavigationGoalCommand.__new__(RobotNavigationGoalCommand)
+    cmd._env = SimpleNamespace(device="cpu")
+    cmd.env = cmd._env
+    cmd._debug_vis_handle = None
+    cmd._episode_blocker_enabled = True
+    cmd._blocker_assets = assets
+    cmd._blocker_sizes = [0.6, 2.0]
+    cmd._episode_blocker_size = torch.zeros(1)
+    cmd.metrics = {"blocker_size": torch.zeros(1)}
+    cmd.paths_manager = SimpleNamespace(
+        paths=[gp],
+        paths_w=torch.tensor(path_w[None], dtype=torch.float32),
+        mark_episode_blocker=lambda env_ids, vertices, blocker_xy, cfg, blocker_sizes_m=None: marked.update(
+            vertices=vertices, blocker_xy=blocker_xy, sizes=blocker_sizes_m
+        ),
+    )
+    terrain = SimpleNamespace(
+        _height_field_door_points=torch.full((1, 2, 4), -1.0),
+        _height_field_stair_mask=torch.zeros((1, 200, 200), dtype=torch.bool),
+        _height_field_visual=torch.zeros((1, 200, 200), dtype=torch.int16),
+        _height_field_blocker_eligible=torch.tensor([[True]]),
+    )
+    cmd.env = SimpleNamespace(scene=SimpleNamespace(terrain=terrain))
+    cmd.cfg = SimpleNamespace(
+        path_cfg=v2_cfg(block_prob_start=1.0, block_prob_end=1.0, block_prob_ramp_iters=1)
+    )
+    path_generator.set_path_curriculum_iteration(4000)
+    monkeypatch.setattr(path_generator.torch, "rand", lambda shape, device: torch.zeros(shape, device=device))
+
+    def force_class(idx):
+        def fake_randint(low, high, size, device=None, dtype=torch.long):
+            return torch.full(size, int(idx), dtype=dtype, device=device)
+        monkeypatch.setattr(gc.torch, "randint", fake_randint)
+
+    force_class(0)
+    cmd._place_episode_blocker(torch.tensor([0]), torch.tensor([0]))
+    assert marked.get("vertices", [None])[0] is not None
+    assert float(cmd._episode_blocker_size[0]) == pytest.approx(0.6)
+    assert float(cmd.metrics["blocker_size"][0]) == pytest.approx(0.6)
+    assert float(assets[0].poses[0, 2]) > 0.0
+    assert float(assets[1].poses[0, 2]) < -10.0
+    # Blocker centre height tracks the size class: 0.8/0.6 * 0.6 = 0.8 -> z = ground + 0.41.
+    assert float(assets[0].poses[0, 2]) == pytest.approx(0.41, abs=0.02)
+
+    force_class(1)
+    marked.clear()
+    cmd._place_episode_blocker(torch.tensor([0]), torch.tensor([0]))
+    assert marked.get("vertices", [None])[0] is None
+    assert float(cmd._episode_blocker_size[0]) == pytest.approx(0.0)
+    assert float(assets[0].poses[0, 2]) < -10.0
+    assert float(assets[1].poses[0, 2]) < -10.0
 
 
 def test_phase3_episode_blocker_requires_a_wide_world_detour():
@@ -2906,7 +3038,7 @@ def test_phase3_place_episode_blocker_excludes_stairs_pits_and_doors():
     cmd.paths_manager = SimpleNamespace(
         paths=[gp],
         paths_w=torch.tensor(path_w[None], dtype=torch.float32),
-        mark_episode_blocker=lambda env_ids, vertices, blocker_xy, cfg: marked.update(
+        mark_episode_blocker=lambda env_ids, vertices, blocker_xy, cfg, blocker_sizes_m=None: marked.update(
             vertices=vertices, blocker_xy=blocker_xy
         ),
     )
@@ -2970,7 +3102,7 @@ def test_phase3_episode_prop_obeys_ramped_blocker_probability(monkeypatch):
     cmd.paths_manager = SimpleNamespace(
         paths=[gp],
         paths_w=torch.tensor(path_w[None], dtype=torch.float32),
-        mark_episode_blocker=lambda env_ids, vertices, blocker_xy, cfg: marked.update(
+        mark_episode_blocker=lambda env_ids, vertices, blocker_xy, cfg, blocker_sizes_m=None: marked.update(
             vertices=vertices
         ),
     )
@@ -3895,7 +4027,7 @@ def test_world_path_is_cleared_on_every_placement_attempt(monkeypatch):
     cmd.paths_manager = SimpleNamespace(
         paths=[gp],
         paths_w=torch.tensor(path_w[None], dtype=torch.float32),
-        mark_episode_blocker=lambda env_ids, vertices, blocker_xy, cfg: None,
+        mark_episode_blocker=lambda env_ids, vertices, blocker_xy, cfg, blocker_sizes_m=None: None,
     )
     terrain = SimpleNamespace(
         _height_field_door_points=torch.full((1, 2, 4), -1.0),
