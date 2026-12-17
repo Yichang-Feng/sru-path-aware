@@ -65,6 +65,16 @@ def _p90(xs):
     return xs[lo] + (xs[hi] - xs[lo]) * (k - lo)
 
 
+def _is_timeout(e):
+    # A full-horizon episode records `steps == max_episode_length - 1` (449 for the 90 s / 0.2 s
+    # horizon), because the counter is sampled after env.step resets the episode. `ended_early`
+    # is computed in eval_policy.py against that same off-by-one maximum, so prefer it and only
+    # fall back to the step threshold when older records lack the field.
+    if "ended_early" in e:
+        return not e["ended_early"]
+    return e.get("steps", 0) >= STEPS_HORIZON - 1
+
+
 def stats(eps):
     n = len(eps)
     if n == 0:
@@ -77,7 +87,7 @@ def stats(eps):
         "sr": sr,
         "lo": lo,
         "hi": hi,
-        "timeout": sum(1 for e in eps if e.get("steps", 0) >= STEPS_HORIZON) / n,
+        "timeout": sum(1 for e in eps if _is_timeout(e)) / n,
         "ended_early": sum(1 for e in eps if e.get("ended_early")) / n,
         "traveled": _med([e.get("traveled", 0.0) for e in eps]),
         "steps": _med([e.get("steps", 0) for e in eps]),

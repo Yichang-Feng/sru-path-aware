@@ -529,3 +529,121 @@ def test_blocker_off_keeps_the_plain_static_raycast_camera(monkeypatch):
     assert not isinstance(cam, MultiMeshRayCasterCameraCfg)
     assert isinstance(cam, RayCasterCameraCfg)
     assert list(cam.mesh_prim_paths) == ["/World/ground"]
+
+# ---------------------------------------------------------------------------
+# Near/far path-query split (GO2W_NEAR_QUERY_POINTS)
+# ---------------------------------------------------------------------------
+
+
+def test_near_far_path_group_module_splits_queries_and_mean_pools():
+    from rsl_rl.networks.sru_memory.attention import (
+        NearFarCrossAttentionFuseModule,
+        NearFarPathGroupCrossAttentionFuseModule,
+    )
+
+    torch.manual_seed(0)
+    old = NearFarCrossAttentionFuseModule(64, 16, 4, (1, 5, 8), near_num_tokens=6).eval()
+    new = NearFarPathGroupCrossAttentionFuseModule(
+        64, 16, 4, (1, 5, 8), near_num_tokens=4, far_num_tokens=2
+    ).eval()
+    assert new.near_pool.weight.shape == (32, 128)
+    assert new.far_path_pool.weight.shape == (32, 64)
+    far_w = new.far_path_pool.weight.detach()
+    for token in range(2):
+        assert torch.allclose(far_w[:, token * 32 : (token + 1) * 32], torch.eye(32) / 2)
+    assert torch.count_nonzero(new.far_path_pool.bias) == 0
+
+    # Exact equivalence with the unsplit module when the old near_attn is reused for both groups
+    # and its pool weights are partitioned by token (near_pool bias on the near group only).
+    with torch.no_grad():
+        old_sd = old.state_dict()
+        new_sd = new.state_dict()
+        for key, value in old_sd.items():
+            if key.startswith("near_pool."):
+                continue
+            new_sd[key].copy_(value)
+        for key, value in old.near_attn.state_dict().items():
+            new.far_path_attn.state_dict()[key].copy_(value)
+        # Keep the old out_proj bias once on the near group; the far group adds zero bias.
+        new.far_path_attn.out_proj.bias.zero_()
+        old_pool_w = old.near_pool.weight.detach()
+        new.near_pool.weight.copy_(old_pool_w[:, :128])
+        new.near_pool.bias.copy_(old.near_pool.bias)
+        new.far_path_pool.weight.copy_(old_pool_w[:, 128:])
+        new.far_path_pool.bias.zero_()
+
+    img = torch.randn(2, 64, 5, 8)
+    info = torch.randn(2, 16)
+    near_info = torch.randn(2, 6, 16)
+    with torch.inference_mode():
+        expected = old(img, info, near_info)
+        actual = new(img, info, near_info[:, :4], near_info[:, 4:])
+    assert torch.allclose(actual, expected, atol=1e-6)
+
+
+def test_actor_near_far_path_query_split_and_jit_exporter():
+    import os
+    import tempfile
+
+    from rsl_rl.modules import ActorCriticSRU
+
+    distances = [0.4, 0.8, 1.2, 2.0, 3.0, 4.5]
+    actor_critic = ActorCriticSRU(
+        2600,
+        5793,
+        3,
+        actor_hidden_dims=[32, 16],
+        critic_hidden_dims=[32, 16],
+        activation="elu",
+        rnn_hidden_size=32,
+        rnn_num_layers=1,
+        dropout=0.0,
+        num_cameras=1,
+        image_input_dims=(64, 5, 8),
+        height_input_dims=(64, 7, 7),
+        path_length=24,
+        near_far_attention=True,
+        local_path_points=6,
+        near_query_points=4,
+        local_path_horizon_m=4.5,
+        local_path_distances_m=distances,
+        critic_path_length=80,
+        init_noise_std=1.0,
+    ).eval()
+    assert actor_critic.near_query_points == 4
+    assert actor_critic.far_query_points == 2
+    assert hasattr(actor_critic.attn_image_net, "far_path_attn")
+    obs = torch.randn(1, 2600)
+    with torch.inference_mode():
+        assert actor_critic.act_inference(obs).shape == (1, 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            actor_critic.memory_a.hidden_states = None
+            reference = actor_critic.act_inference(obs)
+            actor_critic.export_jit(path=tmp, filename="policy.pt")
+            exported = torch.jit.load(os.path.join(tmp, "policy.pt"))
+            assert torch.allclose(exported(obs), reference, atol=1e-5)
+
+    # Path dropout still replaces all six local anchors, independent of the query split.
+    masked = actor_critic.apply_path_dropout(torch.randn(2, 2600), torch.ones(2, 1))
+    anchor = masked[0, 16:40].reshape(6, 4)
+    assert torch.allclose(anchor[:, 3].exp() - 1.0, torch.tensor(distances), atol=1e-5)
+
+
+def test_actor_local_only_near_query_split_config(monkeypatch):
+    from isaaclab_nav_task.navigation.config.go2w.agents.rsl_rl_cfg import (
+        Go2WNavMDPORunnerPathAwareV1p6Cfg,
+    )
+    from isaaclab_nav_task.navigation.config.path_aware import ACTOR_NEAR_QUERY_POINTS_DEFAULT
+
+    monkeypatch.setenv("GO2W_ACTOR_LOCAL_ONLY", "1")
+    monkeypatch.setenv("GO2W_NEAR_QUERY_POINTS", str(ACTOR_NEAR_QUERY_POINTS_DEFAULT))
+    agent = Go2WNavMDPORunnerPathAwareV1p6Cfg()
+    assert agent.policy.near_query_points == 4
+    assert agent.policy.local_path_points == 6
+
+    monkeypatch.delenv("GO2W_NEAR_QUERY_POINTS", raising=False)
+    assert Go2WNavMDPORunnerPathAwareV1p6Cfg().policy.near_query_points == 0
+
+    monkeypatch.setenv("GO2W_NEAR_QUERY_POINTS", "6")
+    with pytest.raises(ValueError, match="must be < number of local points"):
+        Go2WNavMDPORunnerPathAwareV1p6Cfg()

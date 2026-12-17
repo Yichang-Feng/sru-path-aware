@@ -4,7 +4,7 @@
 """Cross-attention modules for fusing image features with proprioceptive info."""
 
 import math
-from typing import List, Union
+from typing import List, Optional, Union
 
 import torch
 import torch.nn as nn
@@ -293,6 +293,7 @@ class NearFarCrossAttentionFuseModule(_CrossAttentionFuseBase):
         img: Union[torch.Tensor, List[torch.Tensor]],
         info: torch.Tensor,
         near_info: torch.Tensor,
+        far_info: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Process image features with the goal query and the near-path queries.
 
@@ -300,6 +301,8 @@ class NearFarCrossAttentionFuseModule(_CrossAttentionFuseBase):
             img: image features, as in `CrossAttentionFuseModule`.
             info: `(B, info_dim)` goal-conditioned proprioceptive vector.
             near_info: `(B, K, info_dim)` one query per local path point.
+            far_info: unused here; accepted so scripted exporters can call both the split and
+                unsplit modules with the same arity.
 
         Returns:
             Tensor of shape `(B, image_dim)` = far + near.
@@ -320,3 +323,81 @@ class NearFarCrossAttentionFuseModule(_CrossAttentionFuseBase):
         near_out = self.near_attn.out_proj(pooled)
 
         return far_out + near_out
+
+class NearFarPathGroupCrossAttentionFuseModule(NearFarCrossAttentionFuseModule):
+    """Near/far image fusion with two separate local-path query groups.
+
+    The goal query remains the ``far_attn`` group (same 2 heads and naming as
+    :class:`NearFarCrossAttentionFuseModule`).  The local-path points are split into a
+    near group (first ``near_num_tokens`` points) and a far group (remaining
+    ``far_num_tokens`` points), each with its own 2-head cross-attention and learned
+    mean-initialised pool.  This keeps the far lookahead tokens from dominating or being
+    averaged together with the resolved near-field geometry.
+
+    Args:
+        image_dim, info_dim, num_heads, spatial_dims: as in
+            :class:`NearFarCrossAttentionFuseModule`.
+        near_num_tokens: Number of leading local-path query tokens in the near group.
+        far_num_tokens: Number of trailing local-path query tokens in the far group.
+    """
+
+    def __init__(
+        self,
+        image_dim: int,
+        info_dim: int,
+        num_heads: int,
+        spatial_dims: tuple,
+        near_num_tokens: int = 4,
+        far_num_tokens: int = 2,
+    ) -> None:
+        if near_num_tokens <= 0 or far_num_tokens <= 0:
+            raise ValueError("both near_num_tokens and far_num_tokens must be > 0")
+        super().__init__(
+            image_dim=image_dim,
+            info_dim=info_dim,
+            num_heads=num_heads,
+            spatial_dims=spatial_dims,
+            near_num_tokens=near_num_tokens,
+        )
+        group_heads = num_heads // 2
+        inner = group_heads * self.head_dim
+        self.far_num_tokens = int(far_num_tokens)
+        self.far_path_attn = HeadGroupCrossAttention(image_dim, group_heads, self.head_dim)
+        self.far_path_pool = nn.Linear(self.far_num_tokens * inner, inner)
+        with torch.no_grad():
+            self.far_path_pool.weight.zero_()
+            eye = torch.eye(inner)
+            for token in range(self.far_num_tokens):
+                self.far_path_pool.weight[:, token * inner : (token + 1) * inner] = eye / self.far_num_tokens
+            self.far_path_pool.bias.zero_()
+
+    def forward(
+        self,
+        img: Union[torch.Tensor, List[torch.Tensor]],
+        info: torch.Tensor,
+        near_info: torch.Tensor,
+        far_info: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Process image with the goal query, near-path group, and far-path group."""
+        x, key_mask = self._encode_tokens(img)
+        B = x.shape[0]
+
+        q_goal = self.info_proj(info).unsqueeze(1)
+        goal_heads, _ = self.far_attn.attend(q_goal, x, key_mask)
+        goal_out = self.far_attn.out_proj(goal_heads).squeeze(1)
+
+        K = near_info.shape[1]
+        q_near = self.info_proj(near_info.reshape(B * K, -1)).view(B, K, -1)
+        near_heads, _ = self.near_attn.attend(q_near, x, key_mask)
+        pooled_near = self.near_pool(near_heads.reshape(B, -1))
+        near_out = self.near_attn.out_proj(pooled_near)
+
+        far_path_out = torch.zeros_like(goal_out)
+        if far_info is not None:
+            Kf = far_info.shape[1]
+            q_far_path = self.info_proj(far_info.reshape(B * Kf, -1)).view(B, Kf, -1)
+            far_path_heads, _ = self.far_path_attn.attend(q_far_path, x, key_mask)
+            pooled_far = self.far_path_pool(far_path_heads.reshape(B, -1))
+            far_path_out = self.far_path_attn.out_proj(pooled_far)
+
+        return goal_out + near_out + far_path_out

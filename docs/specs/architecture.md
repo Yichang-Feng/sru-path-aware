@@ -642,7 +642,10 @@ v1.1 曾讨论加 2 维（1.5 m 处路径的 cos/sin），**被否决**：部署
 | 8–10 | time / height / depth | — | — | ✓ / ✓ | 同 §5 |
 | | **合计** | | **2600** | **5793** | |
 
-- actor 的 6 个局部点仍是图像 near query 的 6 个 token（`local_path_points = 6`）；
+- actor 的 6 个局部点仍是图像 query 的 6 个 token（`local_path_points = 6`）。默认
+  `near_query_points = 0` 时 6 个点全部进单个 near 组；`GO2W_NEAR_QUERY_POINTS=4` 时前 4 个点
+  （0.4/0.8/1.2/2.0 m）进 near 组，后 2 个点（3.0/4.5 m）进独立的 far path-query 组
+  （`NearFarPathGroupCrossAttentionFuseModule`，见 §7）。两种模式观测维度不变（2600）；
 - actor `PathEncoder.max_len = 6`，critic 仍为 20（`critic_path_length = 80`）；
 - path dropout 的 fallback 锚点按 `local_path_distances_m` 构造（方向 +x，`log(1+d)`）
   （Go2W V1p6 已把 path dropout 置 0，见 §7）；
@@ -727,10 +730,21 @@ path (80 = 20 点 × 4) ──► PathEncoder(d_model=32, heads=4, max_len=20) �
 ```
 
 - **图像 near/far 头组**（v1.6）：旧 4 头 `cross_attn` 拆成两个 2 头子层。far 组用完整
-  proprio（含最终目标方向与 log 距离）作 query；near 组用本地路径 5 个点作 5 个 query
+  proprio（含最终目标方向与 log 距离）作 query；near 组用本地路径点作 query
   token（槽位对齐 `[proprio 0:12 | wp 方向 xyz | wp raw log(1+d)]`），两组输出相加。
   参数是旧权重的切片，`near_pool` 初始化为 mean；**从头训练不需要手术**，`surgery_v1p6.py`
   只在续训旧 checkpoint 时可选。宽度约束见 §5.2。
+- **路径 query 近/远分组**（2026-12-17，opt-in `GO2W_NEAR_QUERY_POINTS=n`）：
+  `NearFarPathGroupCrossAttentionFuseModule` 在保留 goal query（`far_attn`）之外，把本地路径
+  点拆成 near 组（前 `n` 个点，`near_attn` + `near_pool`）和 far 组（剩余点，
+  `far_path_attn` + `far_path_pool`），三组输出相加。动机：离线探针对 `model_4000` 显示 2 m 附近
+  的深度/attention 可区分楼梯与障碍，而 3–4.5 m 处二者融合特征 cosine 0.93–0.99；原实现把
+  4.5 m token 与 2 m token 混在同一个 `near_pool`（4.5 m 贡献 16–23%）。Go2W 用 `n=4`
+  （near=0.4–2.0 m，far=3.0/4.5 m）；默认 `0` 保持旧布局和旧 checkpoint 兼容。
+  `scripts/surgery_path_query_split.py` 可把旧的 6-token 权重严格转换成新结构（初值下输出与旧
+  网络逐元素一致：`far_path_attn` 复制旧 `near_attn`，旧 `out_proj.bias` 只留在 near 组，
+  `near_pool` 列按 token 分给两组 pool）；optimizer state 丢弃。4 个 exporter 同步支持
+  `near_query_points`。见 §5.4、§11、§14。
 - **路径 dropout**（训练期、actor-only、episode 级）：在算法层把 policy 观测的全局
   路径与局部路径遮掉；局部路径换成前向固定锚点（方向 (1,0,0)、0.4–2.0 m，local-only 布局下为
   `local_path_distances_m` 的 0.4–4.5 m），本体与目标命令保持不变。被 mask 的观测就是存进
@@ -1113,10 +1127,12 @@ C1 同口径字段定义见 `docs/ops/eval_protocol.md` §4.1。
 观测      : actor 2656 = 16 + 80 + 2560 | critic 5793 = 16 + 80 + 1 + 3136 + 2560
             path 80 = 15 全局点 + 5 局部点（2 m, 0.4–2.0 m, raw log 距离）
             GO2W_ACTOR_LOCAL_ONLY=1：actor 2600 = 16 + 24 + 2560（6 点 0.4–4.5 m），critic 仍 5793
+            可选 GO2W_NEAR_QUERY_POINTS=4：近组 0.4–2.0 m（4 点）/远组 3.0–4.5 m（2 点）分别 attention+pool
 动作      : tanh → ×[1.5,1,1] → EMA(α~U(.1,.6)) → (vx,vy,ω)
 网络      : 图像 near/far 头组（2+2, 64）| 高度 跨注意力(64) | 路径 编码器(32, heads 4, max_len 20)
             | LSTM-SRU 512 | MLP [512,256,128] | 每套 3.77 M
-            B2W：near/far + 路径 dropout p=0.2；Go2W v1.6：near/far、路径 dropout 0；Go2W PathAwareV2：单 query、dropout 0
+            B2W：near/far + 路径 dropout p=0.2；Go2W v1.6：near/far（可选 path near/far 分组 2+2+2）、路径 dropout 0；
+            Go2W PathAwareV2：单 query、dropout 0
 Go2W v1.6 : runner 与 B2W 完全相同（seed 60, 6000 it）| env 与 B2W 统一（地形/奖励/事件/90 s，
             仅 robot / low-level / contact bodies / 相机位姿不同）
 深度空洞  : 仅 Go2W v1.6，actor-only，VAE 前；p_active .7、stairs .6、severe 0；5374 帧，
@@ -1153,6 +1169,7 @@ Go2W v1.6 : runner 与 B2W 完全相同（seed 60, 6000 it）| env 与 B2W 统�
 | `GO2W_STATIC_BLOCKER_PROB` / `_COUNT_MIN` / `_COUNT_MAX` | `static_terrain` 模式的静态盲区 blocker 投放概率（默认 0.5）与每块数量（默认 1–3） | 否 |
 | `GO2W_INJECT_BLOCKING_EVENT` | 旧注入事件开关（默认 `1`）；`GO2W_BLOCKER_MODE != off` 时强制关闭 | 否 |
 | `GO2W_ACTOR_LOCAL_ONLY` | actor 改用 6 点非均匀局部路径 0.4–4.5 m、删全局 15 点（2600 维）；默认 `0`。训练/Play/eval 必须一致，旧 checkpoint 不兼容 | 否 |
+| `GO2W_NEAR_QUERY_POINTS` | actor-local-only 下把 6 个局部路径 query 拆成 near/far 两组：设 `4` 时 near=0.4/0.8/1.2/2.0 m、far=3.0/4.5 m，各自 attention+pool；默认未设/`0`=旧的单 near 组（旧 checkpoint 兼容） | 否 |
 | `GO2W_WORLD_PATH` | prop + case B invalid 回合的 critic 路径观测与 progress/deviation/heading 奖励改读 `WorldPathTracker` 局部绕行 H_world 参考路径；默认 `0`（见 §4.8） | 否 |
 | `GO2W_DETOUR_PROGRESS_WEIGHT` | 可选额外 `detour_path_progress` 奖励权重（每米；仅 world-path active 回合）；默认未设=0（见 §4.8、§9.1） | 否 |
 | `GO2W_BLOCKER_SIZES` | episode_prop blocker 底面边长尺寸类（逗号分隔米），默认 `0.2,0.35,0.5,0.6,0.8,1.2,1.6,2.0`；高度按 ×4/3 比例，每局均匀抽一类（见 §3.1） | 否 |
@@ -1308,5 +1325,4 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **Two-sided local detour reference** | 本次 | case-A blocker 两侧都可通过时生成左右两条对称局部绕行并都纳入奖励参考：`prm.py` 新增 `local_world_reference_paths(..., both_sides=True)` 与带符号横向侧约束/惩罚的 `_local_detour_cells(side_preference=±1)`，两侧均纯侧且不同则返回两条（共享 nominal 前缀/后缀），单侧可通退回单条；`goal_commands.py` `select_episode_blocker_vertex(..., with_alternative=True)` 返回三元组并在投放时写 `WorldPathTracker.set_pair`；`path_generator.py` `WorldPathTracker` 保存 alt 路线/cum/mask，`update` 先选较近侧、在越过分歧点后按距离差/门限锁定侧，禁止两侧切换重复领 progress，编码/奖励自动取所选侧；`trace_episodes.py` 记录所选路线。单测新增 4 条（对称双侧、单侧退回、tracker 选边锁定/不重复支付、投放写入两条），全量 167 条通过；24 envs×10 resets 实测 2/5 次 blocker 投放得到双侧路线（0.2/0.6 m）且端点一致、无错误。见 §4.8、§5、§9 |
 | **Fix two-sided detour reference bugs** | 本次 | 2026-12-16 1024 envs×20 resets 审计修复两处：1) `prm.py` `local_world_reference_paths` 的 patch 输出从盲抽 `cells[::3]` 改为贪心 chord-safe 简化（每段直线需所有经过格在 `allowed` 内且高度差 ≤ max_dh，否则保留中间点），消除弦切角造成的 clearance < 0.31/穿 footprint/高度弦问题；2) `both_sides=True` 只对与 footprint 相交的 blocked run 做左右侧 A*，其余 invalid/noisy 段统一单侧修复，并要求 pair 两侧 patch 折线分离 ≥ 2 格（0.2 m），避免 dirty nominal 路径产生近重合伪 pair。新增 2 条回归单测（synthetic maze-like map 的 clearance/footprint/height 弦断言；wall-crossing + one-sided blocker 的 pair 拒绝断言，均在旧实现上失败），全量 169 条通过；离线复核 20 个真实样本：40 条路线全部 clearance ≥ 0.31（min 0.316）、0 footprint/非 free/oob/height；64 envs×8 resets 实际环境探针 18 对/24 单侧、无近重合 pair（Hausdorff 最小 0.65 m）、无异常。见 §4.8 |
 | **Suppress duplicate rejoin bonus after R1 settlement** | 本次 | `rewards.py` `rejoin_bonus` 在原有 `world_path_active()` 屏蔽之外，增加对 `pm.get_last_settlement_diagnostics()` 的 `jump_paid > 0` 判断：同一 rejoin 事件已由 R1 `jump_over_invalid` 按米结算时不再支付 +0.5 的 R4 bonus；无 settlement 的 rejoin 仍按原逻辑付一次。新增单测 `test_r4_rejoin_bonus_is_suppressed_when_r1_settlement_already_paid`（旧实现会返回 bonus，新实现返回 0），全量 170 条通过。见 §9.1 |
-
-
+| **Split path query tokens into near/far groups** | 工作区（未提交） | 离线探针显示 2 m 可区分楼梯/障碍而 3–4.5 m 融合特征 cosine 0.93–0.99，且旧 6-token near_pool 中 4.5 m token 占 16–23% 贡献。新增 `NearFarPathGroupCrossAttentionFuseModule`（保留 goal `far_attn`；near 组前 n 个局部点 + `near_attn`/`near_pool`；far 组剩余点 + 独立 `far_path_attn`/`far_path_pool`；三组相加）；`rl_cfg.py`/`ActorCriticSRU` 新增 `near_query_points`，Go2W runner 在 actor-local-only 下读取 `GO2W_NEAR_QUERY_POINTS`（默认 0 兼容旧 checkpoint；4 启用 4+2 分组）；4 个 JIT/ONNX exporter 与 eval `--ablate_attn` 同步支持；新增 `scripts/surgery_path_query_split.py` 将旧 model_4000 严格转换为 split4（初始输出与旧网络一致，optimizer 丢弃）。新增 3 条单测，全量 173 条通过。见 §5.4、§7、§11 |

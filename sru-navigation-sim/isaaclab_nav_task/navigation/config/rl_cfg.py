@@ -73,6 +73,15 @@ class RslRlPpoActorCriticCfg:
     """Number of trailing path waypoints that belong to the local path (and feed the near queries).
     The v1.6 B2W layout is 5; Go2W / legacy keep 0 and the single-query attention."""
 
+    near_query_points: int = 0
+    """Split the local-path query tokens into near and far groups.
+
+    ``0`` keeps the legacy layout: every local-path point is one near-group token.
+    A value ``0 < n < local_path_points`` feeds the first ``n`` local points to the near
+    path-query group and the remaining points to a separate far path-query group
+    (:class:`NearFarPathGroupCrossAttentionFuseModule`). Go2W `GO2W_NEAR_QUERY_POINTS=4`
+    gives near 0.4–2.0 m and far 3.0/4.5 m tokens."""
+
     local_path_horizon_m: float = 2.0
     """Lookahead of the local path term; used only for the fixed forward anchor that path dropout
     substitutes when it removes the path. Must match `path_aware.LOCAL_PATH_HORIZON_M`."""

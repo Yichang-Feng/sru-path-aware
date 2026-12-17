@@ -4,7 +4,11 @@
 
 """SRU memory modules including LSTM variants and attention mechanisms."""
 
-from .attention import CrossAttentionFuseModule, NearFarCrossAttentionFuseModule
+from .attention import (
+    CrossAttentionFuseModule,
+    NearFarCrossAttentionFuseModule,
+    NearFarPathGroupCrossAttentionFuseModule,
+)
 from .lstm_sru import LSTM_SRU, LSTMSRUCell
 from .path_encoder import PathEncoder
 
@@ -13,5 +17,6 @@ __all__ = [
     "LSTMSRUCell",
     "CrossAttentionFuseModule",
     "NearFarCrossAttentionFuseModule",
+    "NearFarPathGroupCrossAttentionFuseModule",
     "PathEncoder",
 ]

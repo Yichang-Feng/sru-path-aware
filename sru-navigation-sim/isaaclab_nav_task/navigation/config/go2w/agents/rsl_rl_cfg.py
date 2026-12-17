@@ -133,10 +133,32 @@ class Go2WNavMDPORunnerPathAwareV1p6Cfg(B2WNavMDPORunnerCfg):
         # env var, and `path_aware.ACTOR_LOCAL_DISTANCES_M`.
         if actor_local_only_enabled():
             self.policy.path_length = 4 * len(ACTOR_LOCAL_DISTANCES_M)  # 24 floats (6 points)
-            self.policy.local_path_points = len(ACTOR_LOCAL_DISTANCES_M)  # 6 near-query tokens
+            self.policy.local_path_points = len(ACTOR_LOCAL_DISTANCES_M)  # 6 local-path tokens
             self.policy.local_path_horizon_m = float(max(ACTOR_LOCAL_DISTANCES_M))  # 4.5 m
             self.policy.local_path_distances_m = list(ACTOR_LOCAL_DISTANCES_M)
             self.policy.critic_path_length = 80  # 15 global + 5 local, unchanged
+            # Optional near/far split of the local-path query tokens (default 0 = legacy single
+            # near group, so existing checkpoints stay loadable). With 4, near tokens query the
+            # 0.4/0.8/1.2/2.0 m points and far tokens query 3.0/4.5 m in a separate attention/pool.
+            _raw_near = os.environ.get("GO2W_NEAR_QUERY_POINTS", "0").strip()
+            try:
+                _near_query_points = int(_raw_near) if _raw_near else 0
+            except ValueError as exc:
+                raise ValueError(
+                    f"GO2W_NEAR_QUERY_POINTS must be an integer, got {_raw_near!r}."
+                ) from exc
+            if _near_query_points < 0:
+                raise ValueError(
+                    f"GO2W_NEAR_QUERY_POINTS must be >= 0, got {_near_query_points}."
+                )
+            if _near_query_points:
+                if _near_query_points >= len(ACTOR_LOCAL_DISTANCES_M):
+                    raise ValueError(
+                        "GO2W_NEAR_QUERY_POINTS must be < number of local points "
+                        f"({len(ACTOR_LOCAL_DISTANCES_M)}) to form a far group, got "
+                        f"{_near_query_points}."
+                    )
+                self.policy.near_query_points = _near_query_points
 
 
 @configclass

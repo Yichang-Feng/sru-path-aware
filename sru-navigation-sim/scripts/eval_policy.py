@@ -33,6 +33,56 @@ parser.add_argument("--episodes", type=int, default=200)
 parser.add_argument("--num_envs", type=int, default=20)
 parser.add_argument("--episode_length_s", type=float, default=None)
 parser.add_argument("--policy_idx", type=int, default=1, choices=(1, 2))
+parser.add_argument(
+    "--sample_actions",
+    action="store_true",
+    default=False,
+    help=(
+        "Sample actions from the learned Gaussian action distribution instead of using the "
+        "deterministic mean (act_inference). Mirrors training rollouts (with the checkpoint's "
+        "log_std and the log_std clamp restored for the loaded iteration), which is what reproduces "
+        "training-side time_out episodes; keep off for deterministic SR comparisons."
+    ),
+)
+parser.add_argument(
+    "--sample_seed",
+    type=int,
+    default=None,
+    help=(
+        "Optional torch CPU/CUDA seed for --sample_actions / --path_dropout_prob / "
+        "--actor_dropout_train reproducibility."
+    ),
+)
+parser.add_argument(
+    "--path_dropout_prob",
+    type=float,
+    default=0.0,
+    help=(
+        "Apply the training-time path dropout (`MDPO.path_dropout_prob`, 0.2 in this run) to the "
+        "policy observation: per-episode Bernoulli mask zeroes the global path and replaces the "
+        "local path with fixed forward anchors, resampled when an episode ends. 0 disables it."
+    ),
+)
+parser.add_argument(
+    "--actor_dropout_train",
+    action="store_true",
+    default=False,
+    help=(
+        "Keep the actor in train() mode so the feature dropout (p=0.2) is active as it is during "
+        "training rollouts, and reset its consistent dropout masks every --dropout_reset_steps "
+        "steps (training calls reset_dropout_masks once per rollout iteration, 16 steps)."
+    ),
+)
+parser.add_argument("--dropout_reset_steps", type=int, default=16)
+parser.add_argument(
+    "--reset_hidden_on_done",
+    action="store_true",
+    default=False,
+    help=(
+        "Reset the SRU hidden states of finishing environments as training's "
+        "`actor_critic.reset(dones, use_random_init=True)` does."
+    ),
+)
 parser.add_argument("--max_steps", type=int, default=20000, help="Safety cap on total steps.")
 parser.add_argument(
     "--terrain_rows",
@@ -235,6 +285,17 @@ parser.add_argument(
         "the planned path crosses it)."
     ),
 )
+parser.add_argument(
+    "--blocker_depth_blind",
+    action="store_true",
+    default=False,
+    help=(
+        "Keep the legacy RayCasterCamera (only /World/ground) for episode_prop blockers instead of "
+        "BlockerAwareRayCasterCameraCfg, i.e. make the blocker invisible to the actor depth. Use it "
+        "to evaluate checkpoints trained before the blocker-depth-visibility fix (2026-12-15) under "
+        "the same observation distribution they were trained with."
+    ),
+)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, _ = parser.parse_known_args()
 
@@ -374,6 +435,144 @@ class EpisodeTracker:
         self._pinch = None
         self._push = None
         self._seg_gate = None
+        # Detailed failure-cause diagnostics: snapshot the terminating step's state from inside
+        # `termination_manager.compute()` (before `env.step` resets sensors/robot). See
+        # `_capture_end_snapshot`.
+        self._end_snapshot = {}
+        self._term_names = list(self.unwrapped.termination_manager.active_terms)
+        self._contact_sensor = None
+        try:
+            self._contact_sensor = self.unwrapped.scene.sensors["contact_forces"]
+        except Exception:
+            pass
+        self._install_termination_hook()
+
+    def _install_termination_hook(self):
+        tm = self.unwrapped.termination_manager
+        original_compute = tm.compute
+        tracker = self
+
+        def compute_with_snapshot():
+            dones = original_compute()
+            try:
+                tracker._capture_end_snapshot(dones)
+            except Exception as exc:  # diagnostics must never break the evaluation
+                print(f"[eval] WARN termination snapshot failed: {exc}", flush=True)
+            return dones
+
+        tm.compute = compute_with_snapshot
+
+    def _capture_end_snapshot(self, dones):
+        """Snapshot per-env state on the step each env terminates, before reset zeroes sensors.
+
+        This runs inside `env.step` right after terminations are computed and before `_reset_idx`,
+        so robot pose, contact forces (`net_forces_w_history`), goal distance and blocker distance
+        are still the terminating state. The resulting dict is attached to the episode record.
+        """
+        ids = torch.where(dones)[0]
+        if ids.numel() == 0:
+            return
+        env = self.unwrapped
+        robot = env.scene["robot"]
+        cmd = self.cmd
+        root_pos = robot.data.root_pos_w
+        root_quat = robot.data.root_quat_w
+        qw, qx, qy, qz = root_quat.unbind(-1)
+        pitch = torch.asin(torch.clamp(2.0 * (qw * qy - qx * qz), -1.0, 1.0))
+        roll = torch.atan2(2.0 * (qw * qx + qy * qz), 1.0 - 2.0 * (qx * qx + qy * qy))
+        xy_err = torch.norm(cmd.goal_position_world[:, :2] - root_pos[:, :2], dim=1)
+        speed = torch.norm(robot.data.root_state_w[:, 7:9], dim=1)
+        lin_vel_b = robot.data.root_lin_vel_b
+        ang_vel_b = robot.data.root_ang_vel_b
+        nan = torch.full((env.num_envs,), float("nan"), device=env.device)
+        dist_to_path = nan
+        try:
+            dist_to_path, _ = cmd.get_path_metrics()
+        except Exception:
+            pass
+        pm = getattr(cmd, "paths_manager", None)
+        block_dist = nan
+        relax_now = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        blocker_xy = None
+        blocker_valid = None
+        if pm is not None:
+            try:
+                block_dist = pm.get_block_distance()
+            except Exception:
+                pass
+            try:
+                relax_now = pm.get_relax_at_nearest()
+            except Exception:
+                pass
+            blocker_xy = getattr(pm, "blocker_xy_world", None)
+            blocker_valid = getattr(pm, "blocker_valid", None)
+        z_rel_origin = nan
+        try:
+            terrain = env.scene.terrain
+            origins = terrain.terrain_origins[terrain.terrain_levels, terrain.terrain_types]
+            if isinstance(origins, torch.Tensor):
+                z_rel_origin = root_pos[:, 2] - origins[:, 2]
+            else:
+                z_rel_origin = root_pos[:, 2] - torch.as_tensor(origins[:, 2], dtype=root_pos.dtype, device=root_pos.device)
+        except Exception:
+            pass
+        body_names = []
+        per_body = None
+        hist = None
+        if self._contact_sensor is not None:
+            try:
+                body_names = list(getattr(self._contact_sensor, "body_names", []) or [])
+                hist = self._contact_sensor.data.net_forces_w_history
+                norms = torch.norm(hist, dim=-1)  # [N, H, B]
+                per_body = norms.amax(dim=1)  # [N, B]
+            except Exception:
+                hist = None
+                per_body = None
+        term_tensors = {name: env.termination_manager.get_term(name) for name in self._term_names}
+        for env_id in ids.tolist():
+            terms = [name for name, tensor in term_tensors.items() if bool(tensor[env_id])]
+            snap = {
+                "terms": terms,
+                "end_dist_goal_m": float(xy_err[env_id]),
+                "end_speed_mps": float(speed[env_id]),
+                "end_vx_body_mps": float(lin_vel_b[env_id, 0]),
+                "end_wz_radps": float(ang_vel_b[env_id, 2]),
+                "end_pitch_deg": float(pitch[env_id] * 180.0 / math.pi),
+                "end_roll_deg": float(roll[env_id] * 180.0 / math.pi),
+                "end_z_m": float(root_pos[env_id, 2]),
+                "end_z_rel_origin_m": (
+                    float(z_rel_origin[env_id]) if torch.isfinite(z_rel_origin[env_id]) else None
+                ),
+                "end_dist_path_m": (
+                    float(dist_to_path[env_id]) if torch.isfinite(dist_to_path[env_id]) else None
+                ),
+                "end_relax_at_nearest": bool(relax_now[env_id]),
+                "end_dist_block_m": (
+                    float(block_dist[env_id]) if torch.isfinite(block_dist[env_id]) else None
+                ),
+                "end_blocker_rel_xy_m": None,
+            }
+            if blocker_valid is not None and blocker_xy is not None and bool(blocker_valid[env_id]):
+                bx, by = blocker_xy[env_id].tolist()
+                snap["end_blocker_rel_xy_m"] = [
+                    float(root_pos[env_id, 0] - bx),
+                    float(root_pos[env_id, 1] - by),
+                ]
+            if per_body is not None and per_body.shape[1] > 0:
+                body_idx = int(per_body[env_id].argmax())
+                snap["end_contact_body"] = (
+                    body_names[body_idx] if body_idx < len(body_names) else str(body_idx)
+                )
+                snap["end_contact_force_n"] = float(per_body[env_id, body_idx])
+                if hist is not None:
+                    arg_h = torch.norm(hist[env_id, :, body_idx], dim=-1).argmax()
+                    vec = hist[env_id, arg_h, body_idx]
+                    snap["end_contact_vec_world"] = [float(v) for v in vec.tolist()]
+                over = torch.where(per_body[env_id] > 1.0)[0].tolist()
+                snap["end_contact_bodies_over_1n"] = [
+                    (body_names[i] if i < len(body_names) else str(i)) for i in over
+                ]
+            self._end_snapshot[env_id] = snap
 
     @property
     def done(self):
@@ -532,6 +731,24 @@ class EpisodeTracker:
         success = completed_dwell
         blocked_steps = int(self._blocked_steps[env_id])
         total_paid = float(self._paid_m_valid[env_id] + self._paid_m_invalid[env_id])
+        snap = self._end_snapshot.pop(env_id, {})
+        terms = snap.get("terms", [])
+        drop_mask = getattr(self, "path_drop_mask", None)
+        path_dropped = bool(drop_mask[env_id]) if drop_mask is not None else False
+        if success:
+            termination_reason = "success"
+        elif not ended_early:
+            termination_reason = "time_out"
+        elif "base_contact" in terms:
+            termination_reason = "base_contact"
+        elif "large_pitch_angle" in terms:
+            termination_reason = "large_pitch_angle"
+        elif "terrain_fall" in terms:
+            termination_reason = "terrain_fall"
+        elif "early_termination" in terms:
+            termination_reason = "early_termination"
+        else:
+            termination_reason = "unknown"
         self.records.append(
             {
                 "success": bool(success),
@@ -598,6 +815,25 @@ class EpisodeTracker:
                 if self._head_err0[env_id] == self._head_err0[env_id]
                 else float("nan"),
                 **self._path_diagnostics(env_id),
+                "termination_terms": terms,
+                "termination_reason": termination_reason,
+                "path_dropped": path_dropped,
+                "end_dist_goal_m": snap.get("end_dist_goal_m"),
+                "end_speed_mps": snap.get("end_speed_mps"),
+                "end_vx_body_mps": snap.get("end_vx_body_mps"),
+                "end_wz_radps": snap.get("end_wz_radps"),
+                "end_pitch_deg": snap.get("end_pitch_deg"),
+                "end_roll_deg": snap.get("end_roll_deg"),
+                "end_z_m": snap.get("end_z_m"),
+                "end_z_rel_origin_m": snap.get("end_z_rel_origin_m"),
+                "end_dist_path_m": snap.get("end_dist_path_m"),
+                "end_relax_at_nearest": snap.get("end_relax_at_nearest"),
+                "end_dist_block_m": snap.get("end_dist_block_m"),
+                "end_blocker_rel_xy_m": snap.get("end_blocker_rel_xy_m"),
+                "end_contact_body": snap.get("end_contact_body"),
+                "end_contact_force_n": snap.get("end_contact_force_n"),
+                "end_contact_vec_world": snap.get("end_contact_vec_world"),
+                "end_contact_bodies_over_1n": snap.get("end_contact_bodies_over_1n", []),
             }
         )
         self._d_path_samples[env_id] = []
@@ -1008,6 +1244,21 @@ def _no_termination(env):
 
 
 def main():
+    if args_cli.blocker_depth_blind:
+        import importlib  # noqa: PLC0415
+
+        _nav = importlib.import_module("isaaclab_nav_task.navigation.navigation_env_cfg")
+        _b2w = importlib.import_module("isaaclab_nav_task.navigation.config.b2w.navigation_env_cfg")
+        _noop = lambda cfg: None  # noqa: E731
+        if hasattr(_nav, "apply_multimesh_blocker_depth_camera"):
+            _nav.apply_multimesh_blocker_depth_camera = _noop
+        if hasattr(_b2w, "apply_multimesh_blocker_depth_camera"):
+            _b2w.apply_multimesh_blocker_depth_camera = _noop
+        print(
+            "[eval] blocker depth visibility disabled (legacy RayCasterCamera; "
+            "matches pre-2026-12-15 checkpoints)",
+            flush=True,
+        )
     spec = gym.spec(args_cli.task)
     env_cfg = spec.kwargs.get("env_cfg_entry_point")()
     agent_cfg = spec.kwargs.get("rsl_rl_cfg_entry_point")()
@@ -1166,7 +1417,7 @@ def main():
         import types
 
         def _make_ablated_forward(mode):
-            def forward(self, img, info, near_info):
+            def forward(self, img, info, near_info, far_info=None):
                 x, key_mask = self._encode_tokens(img)
                 B = x.shape[0]
                 if mode == "far_local":
@@ -1185,11 +1436,23 @@ def main():
                 near_heads, _ = self.near_attn.attend(q_near, x, key_mask)
                 pooled = self.near_pool(near_heads.reshape(B, -1))
                 near_out = self.near_attn.out_proj(pooled)
+                far_path_out = torch.zeros_like(far_out)
+                if far_info is not None and getattr(self, "far_path_attn", None) is not None:
+                    if mode == "near_goal":
+                        far_info = info.unsqueeze(1).expand(-1, far_info.shape[1], -1)
+                    elif mode == "near_zero":
+                        far_info = torch.zeros_like(far_info)
+                    Kf = far_info.shape[1]
+                    q_fp = self.info_proj(far_info.reshape(B * Kf, -1)).view(B, Kf, -1)
+                    fp_heads, _ = self.far_path_attn.attend(q_fp, x, key_mask)
+                    fp_pooled = self.far_path_pool(fp_heads.reshape(B, -1))
+                    far_path_out = self.far_path_attn.out_proj(fp_pooled)
                 if mode == "no_far":
                     far_out = torch.zeros_like(far_out)
                 if mode == "no_near":
                     near_out = torch.zeros_like(near_out)
-                return far_out + near_out
+                    far_path_out = torch.zeros_like(far_path_out)
+                return far_out + near_out + far_path_out
 
             return forward
 
@@ -1202,6 +1465,58 @@ def main():
         print(f"[eval] attention query ablation: {args_cli.ablate_attn}", flush=True)
 
     policy = runner.get_inference_policy(device=env.unwrapped.device, policy_index=args_cli.policy_idx)
+    _ac = (
+        (runner.alg.actor_critic_2 if args_cli.policy_idx == 2 else runner.alg.actor_critic_1)
+        if runner.is_mdpo
+        else runner.alg.actor_critic
+    )
+    if args_cli.sample_seed is not None:
+        torch.manual_seed(int(args_cli.sample_seed))
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(int(args_cli.sample_seed))
+
+    if args_cli.sample_actions:
+        # Restore the schedule ceiling that was active when the checkpoint was saved. Without this
+        # the freshly built runner still carries the initial `log_std_max` (-0.4, std 0.67) instead
+        # of the tail floor reached during training (e.g. ln(0.25)), so sampled actions would be
+        # much noisier than the policy the checkpoint was actually run with.
+        if hasattr(runner.alg, "_update_log_std_bounds"):
+            runner.alg._update_log_std_bounds(int(runner.current_learning_iteration))
+            print(
+                f"[eval] sample_actions: log_std_max restored at iter {runner.current_learning_iteration} "
+                f"-> {getattr(runner.alg, 'current_log_std_max', None)}",
+                flush=True,
+            )
+        with torch.no_grad():
+            _std = torch.clamp(
+                _ac.log_std,
+                min=float(getattr(_ac, "log_std_min", -20.0)),
+                max=float(getattr(_ac, "log_std_max", 20.0)),
+            ).exp()
+        print(f"[eval] sample_actions: learned action std = {_std.float().cpu().tolist()}", flush=True)
+        if runner.empirical_normalization:
+            policy = lambda x, _ac=_ac: _ac.act(runner.obs_normalizer(x))  # noqa: E731
+        else:
+            policy = _ac.act
+        print(f"[eval] sampling actions from policy distribution (seed={args_cli.sample_seed})", flush=True)
+
+    if args_cli.actor_dropout_train:
+        _ac.train()
+        print(
+            f"[eval] actor dropout active (train mode, masks reset every {args_cli.dropout_reset_steps} steps)",
+            flush=True,
+        )
+    path_drop_mask = None
+    if args_cli.path_dropout_prob > 0.0:
+        path_drop_mask = (
+            torch.rand(env.unwrapped.num_envs, 1, device=env.unwrapped.device)
+            < float(args_cli.path_dropout_prob)
+        ).float()
+        print(
+            f"[eval] path dropout p={args_cli.path_dropout_prob} active "
+            f"(initial dropped={int(path_drop_mask.sum())}/{env.unwrapped.num_envs})",
+            flush=True,
+        )
 
     if args_cli.ablate_path == "zero":
         _orig_policy = policy
@@ -1293,17 +1608,33 @@ def main():
             )
             query_dir["v"] = local[:, -1, :3].clone() if float(local.abs().sum()) > 0 else None
         with torch.inference_mode():
-            actions = policy(obs)
+            policy_obs = obs
+            if path_drop_mask is not None:
+                policy_obs = _ac.apply_path_dropout(obs, path_drop_mask)
+            actions = policy(policy_obs)
             entry = tracer.capture(obs, actions) if tracer is not None else None
-        obs, _, _, _ = env.step(actions)
+        obs, _, dones, _ = env.step(actions)
         if isinstance(obs, tuple):
             obs = obs[0]
         if hasattr(obs, "keys"):
             obs = obs["policy"]
         ablate_depth(obs, span, args_cli.ablate_depth)
+        tracker.path_drop_mask = path_drop_mask
         tracker.observe()
         if tracer is not None:
             tracer.after_step(entry, env)
+        if path_drop_mask is not None and dones is not None:
+            done_mask = dones.to(env.unwrapped.device).reshape(-1, 1) > 0
+            fresh = (torch.rand_like(path_drop_mask) < float(args_cli.path_dropout_prob)).float()
+            path_drop_mask = torch.where(done_mask, fresh, path_drop_mask)
+        if args_cli.actor_dropout_train:
+            if args_cli.dropout_reset_steps > 0 and (steps + 1) % args_cli.dropout_reset_steps == 0:
+                _ac.reset_dropout_masks()
+        if args_cli.reset_hidden_on_done and dones is not None:
+            # The hidden states were produced inside torch.inference_mode(), so the in-place
+            # reset must also run inside inference_mode.
+            with torch.inference_mode():
+                _ac.reset(dones.to(env.unwrapped.device))
         steps += 1
 
     summary = summarise(tracker.records)

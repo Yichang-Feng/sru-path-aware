@@ -71,6 +71,10 @@ LOCAL_PATH_NUM_POINTS = 5
 # the reward/planner); the probe on model_5999/4999/3998 found the actor used it at 0.5-31 % with no
 # behavioural benefit, while the 2 m local block dominated the action.
 ACTOR_LOCAL_DISTANCES_M = (0.4, 0.8, 1.2, 2.0, 3.0, 4.5)
+# Optional near/far path-query split (`GO2W_NEAR_QUERY_POINTS=4`): the first four points
+# (0.4-2.0 m) form the near query group and the two far points (3.0/4.5 m) get their own
+# attention/pool so ambiguous far-field depth does not dilute the near geometry.
+ACTOR_NEAR_QUERY_POINTS_DEFAULT = 4
 
 
 def actor_local_only_enabled() -> bool:
