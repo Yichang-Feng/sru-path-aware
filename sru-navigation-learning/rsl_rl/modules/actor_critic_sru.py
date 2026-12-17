@@ -23,6 +23,7 @@ from rsl_rl.networks.sru_memory import (
     CrossAttentionFuseModule,
     NearFarCrossAttentionFuseModule,
     NearFarPathGroupCrossAttentionFuseModule,
+    PathContextFiLM,
     PathEncoder,
 )
 from rsl_rl.utils import unpad_trajectories
@@ -97,6 +98,7 @@ class ActorCriticSRU(nn.Module):
         near_far_attention: bool = False,
         local_path_points: int = 0,
         near_query_points: int = 0,
+        path_context_gate: bool = False,
         local_path_horizon_m: float = 2.0,
         local_path_distances_m: Optional[list[float]] = None,
         critic_path_length: Optional[int] = None,
@@ -169,6 +171,27 @@ class ActorCriticSRU(nn.Module):
                     f"({self.local_path_points})"
                 )
             self.far_query_points = self.local_path_points - self.near_query_points
+
+        # Optional path-context FiLM (2026-12-17): condition the fused visual feature and the
+        # pre-MLP feature on the raw local-path geometry.  Probes show the path encoder carries the
+        # stair z-profile but the shared MLP barely turns it into action changes; this gives path
+        # geometry a direct multiplicative route into the decision.  Zero-initialised, so enabled
+        # models start exactly at the un-gated function.
+        self.path_context_gate = bool(path_context_gate)
+        if self.path_context_gate:
+            if self.local_path_points <= 0 or self.local_path_length <= 0:
+                raise ValueError("path_context_gate requires local_path_points > 0")
+            self.path_context_film_img = PathContextFiLM(
+                context_dim=self.local_path_length,
+                feature_dim=image_input_dims[0],
+            )
+            self.path_context_film_head = PathContextFiLM(
+                context_dim=self.local_path_length,
+                feature_dim=rnn_hidden_size + path_embed_dim,
+            )
+        else:
+            self.path_context_film_img = None
+            self.path_context_film_head = None
 
         # Fixed forward anchors used when path dropout removes the path (and its near tokens). The
         # arc lengths match `get_path_local(include_start=False)` (or the explicit `distances_m`),
@@ -344,7 +367,7 @@ class ActorCriticSRU(nn.Module):
         Normal.set_default_validate_args(False)
 
     def get_actor_parameters(self):
-        return (
+        params = (
             list(self.attn_image_net.parameters())
             + list(self.attn_path_net.parameters())
             + list(self.linear_dropout_actor.parameters())
@@ -352,6 +375,11 @@ class ActorCriticSRU(nn.Module):
             + list(self.memory_a.parameters())
             + [self.log_std]
         )
+        if self.path_context_film_img is not None:
+            params += list(self.path_context_film_img.parameters())
+        if self.path_context_film_head is not None:
+            params += list(self.path_context_film_head.parameters())
+        return params
 
     def get_critic_parameters(self):
         return (
@@ -458,6 +486,11 @@ class ActorCriticSRU(nn.Module):
         path_obs = other_obs[..., -self.path_length :]
         other_obs = other_obs[..., : -self.path_length]
         other_obs = other_obs.reshape(-1, self.actor_proprioceptive_input_dim)
+        local_context = None
+        if self.path_context_film_img is not None or self.path_context_film_head is not None:
+            local_context = path_obs.reshape(-1, self.path_length)[:, -self.local_path_length :].reshape(
+                -1, self.local_path_length
+            )
 
         # Stack images if multiple cameras, otherwise use single image
         if self.num_cameras == 2:
@@ -497,6 +530,9 @@ class ActorCriticSRU(nn.Module):
         else:
             image_features = self.attn_image_net(image_input, other_obs)
 
+        if self.path_context_film_img is not None:
+            image_features = self.path_context_film_img(image_features, local_context)
+
         # Reshape for batch mode
         if batch_mode:
             seq_len, batch_size, _ = observations.size()
@@ -512,8 +548,18 @@ class ActorCriticSRU(nn.Module):
 
         # Path encoding bypasses the RNN and is concatenated onto its output
         path_embed = self._encode_path(self.attn_path_net, path_obs, batch_mode, masks)
+        combined_features = torch.cat([combined_features, path_embed], dim=-1)
 
-        return torch.cat([combined_features, path_embed], dim=-1)
+        if self.path_context_film_head is not None:
+            if batch_mode:
+                seq_len, batch_size, _ = observations.size()
+                context = local_context.view(seq_len, batch_size, -1)
+                context = unpad_trajectories(context, masks)
+            else:
+                context = local_context
+            combined_features = self.path_context_film_head(combined_features, context)
+
+        return combined_features
 
     def apply_path_dropout(self, observations: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
         """Mask the path block of `observations` where `mask` is 1 (training-time path dropout).
@@ -732,6 +778,8 @@ class ActorCriticSRU(nn.Module):
                 near_far_attention=self.near_far_attention,
                 local_path_points=self.local_path_points,
                 near_query_points=self.near_query_points,
+                path_context_film_img=self.path_context_film_img,
+                path_context_film_head=self.path_context_film_head,
                 normalizer=normalizer,
             )
         else:
@@ -750,6 +798,8 @@ class ActorCriticSRU(nn.Module):
                 near_far_attention=self.near_far_attention,
                 local_path_points=self.local_path_points,
                 near_query_points=self.near_query_points,
+                path_context_film_img=self.path_context_film_img,
+                path_context_film_head=self.path_context_film_head,
                 normalizer=normalizer,
             )
 
@@ -809,6 +859,8 @@ class ActorCriticSRU(nn.Module):
                 near_far_attention=self.near_far_attention,
                 local_path_points=self.local_path_points,
                 near_query_points=self.near_query_points,
+                path_context_film_img=self.path_context_film_img,
+                path_context_film_head=self.path_context_film_head,
                 normalizer=normalizer,
             )
         else:
@@ -827,6 +879,8 @@ class ActorCriticSRU(nn.Module):
                 near_far_attention=self.near_far_attention,
                 local_path_points=self.local_path_points,
                 near_query_points=self.near_query_points,
+                path_context_film_img=self.path_context_film_img,
+                path_context_film_head=self.path_context_film_head,
                 normalizer=normalizer,
             )
 
@@ -897,6 +951,8 @@ class _ActorCriticSRUExporterSingleCam(nn.Module):
         near_far_attention: bool = False,
         local_path_points: int = 0,
         near_query_points: int = 0,
+        path_context_film_img=None,
+        path_context_film_head=None,
         normalizer=None,
     ):
         super().__init__()
@@ -909,6 +965,12 @@ class _ActorCriticSRUExporterSingleCam(nn.Module):
         self.activation = copy.deepcopy(linear_dropout_actor.activation)
         self.actor = copy.deepcopy(actor)
         self.normalizer = copy.deepcopy(normalizer) if normalizer else nn.Identity()
+        self.path_context_film_img = (
+            copy.deepcopy(path_context_film_img) if path_context_film_img is not None else None
+        )
+        self.path_context_film_head = (
+            copy.deepcopy(path_context_film_head) if path_context_film_head is not None else None
+        )
 
         # Store dimensions as constants (declared in __constants__ for JIT)
         self.num_image_features = num_image_features
@@ -948,6 +1010,11 @@ class _ActorCriticSRUExporterSingleCam(nn.Module):
         path_obs = other_obs[..., -self.path_length:]
         other_obs = other_obs[..., :-self.path_length]
         other_obs = other_obs.reshape(-1, self.actor_proprioceptive_input_dim)
+        local_context = None
+        if self.path_context_film_img is not None or self.path_context_film_head is not None:
+            local_context = path_obs.reshape(-1, self.path_length)[:, -self.local_path_length :].reshape(
+                -1, self.local_path_length
+            )
 
         # Extract and reshape single camera image
         image_obs = observations[..., -self.num_image_features:]
@@ -983,6 +1050,9 @@ class _ActorCriticSRUExporterSingleCam(nn.Module):
         else:
             image_features = self.attn_image_net(image_obs, other_obs)
 
+        if self.path_context_film_img is not None:
+            image_features = self.path_context_film_img(image_features, local_context)
+
         # Concatenate image features with proprioceptive observations
         combined_features = torch.cat([image_features, other_obs], dim=-1)
 
@@ -1000,6 +1070,8 @@ class _ActorCriticSRUExporterSingleCam(nn.Module):
         path_obs = path_obs.reshape(-1, self.num_waypoints, self.path_input_dim)
         path_embed = self.attn_path_net(path_obs)
         combined_features = torch.cat([combined_features, path_embed], dim=-1)
+        if self.path_context_film_head is not None:
+            combined_features = self.path_context_film_head(combined_features, local_context)
 
         # Linear + activation (no dropout during inference)
         combined_features = self.activation(self.linear(combined_features))
@@ -1039,6 +1111,8 @@ class _ActorCriticSRUExporterDualCam(nn.Module):
         near_far_attention: bool = False,
         local_path_points: int = 0,
         near_query_points: int = 0,
+        path_context_film_img=None,
+        path_context_film_head=None,
         normalizer=None,
     ):
         super().__init__()
@@ -1051,6 +1125,12 @@ class _ActorCriticSRUExporterDualCam(nn.Module):
         self.activation = copy.deepcopy(linear_dropout_actor.activation)
         self.actor = copy.deepcopy(actor)
         self.normalizer = copy.deepcopy(normalizer) if normalizer else nn.Identity()
+        self.path_context_film_img = (
+            copy.deepcopy(path_context_film_img) if path_context_film_img is not None else None
+        )
+        self.path_context_film_head = (
+            copy.deepcopy(path_context_film_head) if path_context_film_head is not None else None
+        )
 
         # Store dimensions as constants (declared in __constants__ for JIT)
         self.num_image_features = num_image_features
@@ -1090,6 +1170,11 @@ class _ActorCriticSRUExporterDualCam(nn.Module):
         path_obs = other_obs[..., -self.path_length:]
         other_obs = other_obs[..., :-self.path_length]
         other_obs = other_obs.reshape(-1, self.actor_proprioceptive_input_dim)
+        local_context = None
+        if self.path_context_film_img is not None or self.path_context_film_head is not None:
+            local_context = path_obs.reshape(-1, self.path_length)[:, -self.local_path_length :].reshape(
+                -1, self.local_path_length
+            )
 
         # Extract and reshape dual camera images
         image_obs_front = observations[..., -self.num_image_features * 2: -self.num_image_features]
@@ -1129,6 +1214,9 @@ class _ActorCriticSRUExporterDualCam(nn.Module):
         else:
             image_features = self.attn_image_net(image_list, other_obs)
 
+        if self.path_context_film_img is not None:
+            image_features = self.path_context_film_img(image_features, local_context)
+
         # Concatenate image features with proprioceptive observations
         combined_features = torch.cat([image_features, other_obs], dim=-1)
 
@@ -1146,6 +1234,8 @@ class _ActorCriticSRUExporterDualCam(nn.Module):
         path_obs = path_obs.reshape(-1, self.num_waypoints, self.path_input_dim)
         path_embed = self.attn_path_net(path_obs)
         combined_features = torch.cat([combined_features, path_embed], dim=-1)
+        if self.path_context_film_head is not None:
+            combined_features = self.path_context_film_head(combined_features, local_context)
 
         # Linear + activation (no dropout during inference)
         combined_features = self.activation(self.linear(combined_features))
@@ -1325,6 +1415,8 @@ class _ActorCriticSRUONNXExporterSingleCam(nn.Module):
         near_far_attention: bool = False,
         local_path_points: int = 0,
         near_query_points: int = 0,
+        path_context_film_img=None,
+        path_context_film_head=None,
         normalizer=None,
     ):
         super().__init__()
@@ -1337,6 +1429,12 @@ class _ActorCriticSRUONNXExporterSingleCam(nn.Module):
         self.activation = copy.deepcopy(linear_dropout_actor.activation)
         self.actor = copy.deepcopy(actor)
         self.normalizer = copy.deepcopy(normalizer) if normalizer else nn.Identity()
+        self.path_context_film_img = (
+            copy.deepcopy(path_context_film_img) if path_context_film_img is not None else None
+        )
+        self.path_context_film_head = (
+            copy.deepcopy(path_context_film_head) if path_context_film_head is not None else None
+        )
 
         # Store dimensions
         self.num_image_features = num_image_features
@@ -1364,6 +1462,11 @@ class _ActorCriticSRUONNXExporterSingleCam(nn.Module):
         path_obs = other_obs[..., -self.path_length:]
         other_obs = other_obs[..., :-self.path_length]
         other_obs = other_obs.reshape(-1, self.actor_proprioceptive_input_dim)
+        local_context = None
+        if self.path_context_film_img is not None or self.path_context_film_head is not None:
+            local_context = path_obs.reshape(-1, self.path_length)[:, -self.local_path_length :].reshape(
+                -1, self.local_path_length
+            )
 
         # Extract and reshape single camera image, add depth dimension
         image_obs = observations[..., -self.num_image_features:]
@@ -1400,6 +1503,9 @@ class _ActorCriticSRUONNXExporterSingleCam(nn.Module):
         else:
             image_features = self.attn_image_net(image_obs, other_obs)
 
+        if self.path_context_film_img is not None:
+            image_features = self.path_context_film_img(image_features, local_context)
+
         # Concatenate image features with proprioceptive observations
         combined_features = torch.cat([image_features, other_obs], dim=-1)
 
@@ -1414,6 +1520,8 @@ class _ActorCriticSRUONNXExporterSingleCam(nn.Module):
         path_obs = path_obs.reshape(-1, self.num_waypoints, self.path_input_dim)
         path_embed = self.attn_path_net(path_obs)
         combined_features = torch.cat([combined_features, path_embed], dim=-1)
+        if self.path_context_film_head is not None:
+            combined_features = self.path_context_film_head(combined_features, local_context)
 
         # Linear + activation (no dropout during inference)
         combined_features = self.activation(self.linear(combined_features))
@@ -1446,6 +1554,8 @@ class _ActorCriticSRUONNXExporterDualCam(nn.Module):
         near_far_attention: bool = False,
         local_path_points: int = 0,
         near_query_points: int = 0,
+        path_context_film_img=None,
+        path_context_film_head=None,
         normalizer=None,
     ):
         super().__init__()
@@ -1458,6 +1568,12 @@ class _ActorCriticSRUONNXExporterDualCam(nn.Module):
         self.activation = copy.deepcopy(linear_dropout_actor.activation)
         self.actor = copy.deepcopy(actor)
         self.normalizer = copy.deepcopy(normalizer) if normalizer else nn.Identity()
+        self.path_context_film_img = (
+            copy.deepcopy(path_context_film_img) if path_context_film_img is not None else None
+        )
+        self.path_context_film_head = (
+            copy.deepcopy(path_context_film_head) if path_context_film_head is not None else None
+        )
 
         # Store dimensions
         self.num_image_features = num_image_features
@@ -1485,6 +1601,11 @@ class _ActorCriticSRUONNXExporterDualCam(nn.Module):
         path_obs = other_obs[..., -self.path_length:]
         other_obs = other_obs[..., :-self.path_length]
         other_obs = other_obs.reshape(-1, self.actor_proprioceptive_input_dim)
+        local_context = None
+        if self.path_context_film_img is not None or self.path_context_film_head is not None:
+            local_context = path_obs.reshape(-1, self.path_length)[:, -self.local_path_length :].reshape(
+                -1, self.local_path_length
+            )
 
         # Extract and reshape dual camera images, then stack along depth dimension
         image_obs_front = observations[..., -self.num_image_features * 2: -self.num_image_features]
@@ -1524,6 +1645,9 @@ class _ActorCriticSRUONNXExporterDualCam(nn.Module):
         else:
             image_features = self.attn_image_net(image_stacked, other_obs)
 
+        if self.path_context_film_img is not None:
+            image_features = self.path_context_film_img(image_features, local_context)
+
         # Concatenate image features with proprioceptive observations
         combined_features = torch.cat([image_features, other_obs], dim=-1)
 
@@ -1538,6 +1662,8 @@ class _ActorCriticSRUONNXExporterDualCam(nn.Module):
         path_obs = path_obs.reshape(-1, self.num_waypoints, self.path_input_dim)
         path_embed = self.attn_path_net(path_obs)
         combined_features = torch.cat([combined_features, path_embed], dim=-1)
+        if self.path_context_film_head is not None:
+            combined_features = self.path_context_film_head(combined_features, local_context)
 
         # Linear + activation (no dropout during inference)
         combined_features = self.activation(self.linear(combined_features))

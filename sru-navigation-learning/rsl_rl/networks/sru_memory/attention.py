@@ -401,3 +401,50 @@ class NearFarPathGroupCrossAttentionFuseModule(NearFarCrossAttentionFuseModule):
             far_path_out = self.far_path_attn.out_proj(pooled_far)
 
         return goal_out + near_out + far_path_out
+
+
+class PathContextFiLM(nn.Module):
+    """FiLM conditioning of a feature vector on the raw local-path geometry.
+
+    The path-aware actor already carries six local path points, but the probe on model_3998 /
+    model_4000 shows that the 32-d ``path_embed`` encodes the path z-profile while the shared MLP
+    barely turns it into action changes (matching stair z changes the embedding by ~10-18% but
+    changes vx by <=0.03 m/s for r3 and <=0.18 m/s only at 0.8 m for model_4000).  Applying a
+    lightweight FiLM transform directly to the fused visual feature and to the pre-MLP feature
+    gives path geometry a direct, multiplicative route into the decision instead of relying on the
+    path bypass being read out by the MLP.
+
+    The last linear layer is zero-initialised, so an untrained gate is the exact identity
+    (gamma=0, beta=0) and enabling it does not perturb an existing checkpoint at step 0.
+
+    Args:
+        context_dim: Flattened size of the local path context (``local_path_points * path_input_dim``).
+        feature_dim: Width of the feature vector to modulate.
+        hidden_dim: Width of the small conditioning MLP.
+    """
+
+    def __init__(self, context_dim: int, feature_dim: int, hidden_dim: int = 64) -> None:
+        super().__init__()
+        if context_dim <= 0 or feature_dim <= 0 or hidden_dim <= 0:
+            raise ValueError(
+                f"PathContextFiLM dimensions must be positive, got context_dim={context_dim}, "
+                f"feature_dim={feature_dim}, hidden_dim={hidden_dim}"
+            )
+        self.net = nn.Sequential(
+            nn.Linear(context_dim, hidden_dim),
+            nn.ELU(inplace=True),
+            nn.Linear(hidden_dim, 2 * feature_dim),
+        )
+        with torch.no_grad():
+            self.net[-1].weight.zero_()
+            self.net[-1].bias.zero_()
+
+    def forward(self, features: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
+        """Return ``features * (1 + tanh(gamma(context))) + beta(context)``.
+
+        ``gamma`` is bounded to (-1, 1) so the scale stays in (0, 2) and a gate can never flip the
+        sign of a feature; ``beta`` is an unbounded additive offset. Both are zero at init.
+        """
+        params = self.net(context)
+        gamma, beta = params.chunk(2, dim=-1)
+        return features * (1.0 + torch.tanh(gamma)) + beta

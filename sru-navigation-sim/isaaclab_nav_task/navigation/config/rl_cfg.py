@@ -82,6 +82,11 @@ class RslRlPpoActorCriticCfg:
     (:class:`NearFarPathGroupCrossAttentionFuseModule`). Go2W `GO2W_NEAR_QUERY_POINTS=4`
     gives near 0.4–2.0 m and far 3.0/4.5 m tokens."""
 
+    path_context_gate: bool = False
+    """Condition the actor's fused visual feature and pre-MLP feature on the raw local-path
+    geometry through zero-initialised FiLM modules (`PathContextFiLM`). Requires
+    `local_path_points > 0`; intended for the Go2W `GO2W_PATH_CONTEXT_GATE=1` experiment."""
+
     local_path_horizon_m: float = 2.0
     """Lookahead of the local path term; used only for the fixed forward anchor that path dropout
     substitutes when it removes the path. Must match `path_aware.LOCAL_PATH_HORIZON_M`."""

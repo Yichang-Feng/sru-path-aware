@@ -159,6 +159,15 @@ class Go2WNavMDPORunnerPathAwareV1p6Cfg(B2WNavMDPORunnerCfg):
                         f"{_near_query_points}."
                     )
                 self.policy.near_query_points = _near_query_points
+        # 2026-12-17: opt-in path-context FiLM conditioning on the raw local-path geometry.
+        # Probes on model_3998 / model_4000 show the path encoder represents stair z but the
+        # shared MLP ignores it for action selection; the FiLM modules give path geometry a direct
+        # multiplicative route into the visual feature and pre-MLP feature. Zero-initialised, so
+        # it starts as the exact identity.
+        if os.environ.get("GO2W_PATH_CONTEXT_GATE", "0").strip().lower() in {"1", "true", "yes", "on"}:
+            if int(self.policy.local_path_points) <= 0:
+                raise ValueError("GO2W_PATH_CONTEXT_GATE requires local_path_points > 0")
+            self.policy.path_context_gate = True
 
 
 @configclass

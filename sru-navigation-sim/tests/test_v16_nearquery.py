@@ -647,3 +647,181 @@ def test_actor_local_only_near_query_split_config(monkeypatch):
     monkeypatch.setenv("GO2W_NEAR_QUERY_POINTS", "6")
     with pytest.raises(ValueError, match="must be < number of local points"):
         Go2WNavMDPORunnerPathAwareV1p6Cfg()
+
+# ---------------------------------------------------------------------------
+# Path-context FiLM gate (GO2W_PATH_CONTEXT_GATE, 2026-12-17)
+# ---------------------------------------------------------------------------
+
+
+def test_path_context_film_zero_init_is_identity_and_context_sensitive():
+    from rsl_rl.networks.sru_memory.attention import PathContextFiLM
+
+    torch.manual_seed(0)
+    film = PathContextFiLM(context_dim=24, feature_dim=64, hidden_dim=16).eval()
+    x = torch.randn(3, 64)
+    ctx_a = torch.randn(3, 24)
+    ctx_b = torch.randn(3, 24)
+    with torch.inference_mode():
+        # Zero-initialised last layer: exact identity at init.
+        assert torch.equal(film(x, ctx_a), x)
+        # Non-zero gate: same features with different path context must differ.
+        with torch.no_grad():
+            film.net[-1].weight.fill_(0.05)
+        out_a = film(x, ctx_a)
+        out_b = film(x, ctx_b)
+    assert not torch.allclose(out_a, out_b)
+    # Scale is bounded in (0, 2) per element; beta offset is finite here.
+    assert torch.isfinite(out_a).all()
+
+
+def test_actor_path_context_gate_config_and_validation(monkeypatch):
+    from isaaclab_nav_task.navigation.config.go2w.agents.rsl_rl_cfg import (
+        Go2WNavMDPORunnerPathAwareV1p6Cfg,
+    )
+    from rsl_rl.modules import ActorCriticSRU
+
+    monkeypatch.setenv("GO2W_ACTOR_LOCAL_ONLY", "1")
+    monkeypatch.delenv("GO2W_PATH_CONTEXT_GATE", raising=False)
+    assert Go2WNavMDPORunnerPathAwareV1p6Cfg().policy.path_context_gate is False
+    monkeypatch.setenv("GO2W_PATH_CONTEXT_GATE", "1")
+    cfg = Go2WNavMDPORunnerPathAwareV1p6Cfg()
+    assert cfg.policy.path_context_gate is True
+    assert cfg.policy.local_path_points == 6
+
+    # Requires local path tokens.
+    with pytest.raises(ValueError, match="path_context_gate requires local_path_points"):
+        ActorCriticSRU(
+            16 + 24 + 2560,
+            5793,
+            3,
+            actor_hidden_dims=[32, 16],
+            critic_hidden_dims=[32, 16],
+            rnn_hidden_size=32,
+            image_input_dims=(64, 5, 8),
+            height_input_dims=(64, 7, 7),
+            path_length=24,
+            near_far_attention=False,
+            local_path_points=0,
+            path_context_gate=True,
+        )
+
+
+def _make_local_actor(**extra):
+    from rsl_rl.modules import ActorCriticSRU
+
+    return ActorCriticSRU(
+        2600,
+        5793,
+        3,
+        actor_hidden_dims=[32, 16],
+        critic_hidden_dims=[32, 16],
+        activation="elu",
+        dropout=0.0,
+        rnn_hidden_size=32,
+        rnn_num_layers=1,
+        image_input_dims=(64, 5, 8),
+        height_input_dims=(64, 7, 7),
+        path_length=24,
+        near_far_attention=True,
+        local_path_points=6,
+        near_query_points=4,
+        local_path_horizon_m=4.5,
+        local_path_distances_m=[0.4, 0.8, 1.2, 2.0, 3.0, 4.5],
+        critic_path_length=80,
+        init_noise_std=1.0,
+        **extra,
+    )
+
+
+def test_actor_path_context_gate_is_identity_at_init_and_uses_path_z():
+    torch.manual_seed(0)
+    base = _make_local_actor().eval()
+    gated = _make_local_actor(path_context_gate=True).eval()
+    missing, unexpected = gated.load_state_dict(base.state_dict(), strict=False)
+    assert unexpected == []
+    assert sorted(missing) == sorted(
+        [f"path_context_film_{name}.net.{layer}.{param}" for name in ("img", "head")
+         for layer in (0, 2) for param in ("weight", "bias")]
+    )
+    assert len(gated.get_actor_parameters()) > len(base.get_actor_parameters())
+
+    obs = torch.randn(4, 2600)
+    with torch.inference_mode():
+        base.memory_a.hidden_states = None
+        gated.memory_a.hidden_states = None
+        # Zero-initialised FiLM is the exact identity in single-step and batch modes.
+        assert torch.equal(gated.act_inference(obs), base.act_inference(obs))
+    seq_len, batch = 3, 2
+    batch_obs = torch.randn(seq_len, batch, 2600)
+    masks = torch.ones(seq_len, batch, dtype=torch.bool)
+    hidden = (torch.zeros(1, batch, 32), torch.zeros(1, batch, 32))
+    with torch.no_grad():
+        assert torch.equal(
+            gated.process_actor_input(batch_obs, masks, hidden),
+            base.process_actor_input(batch_obs, masks, hidden),
+        )
+
+    # With a non-zero gate, changing only the local-path z directions must change the action
+    # while the depth and proprioceptive blocks stay identical.
+    with torch.no_grad():
+        for module in (gated.path_context_film_img, gated.path_context_film_head):
+            module.net[-1].weight.fill_(0.05)
+        obs_z = obs.clone()
+        for token in range(6):
+            obs_z[:, 16 + 4 * token + 2] = 0.4
+        gated.memory_a.hidden_states = None
+        act_a = gated.act_inference(obs)
+        gated.memory_a.hidden_states = None
+        act_b = gated.act_inference(obs_z)
+    assert not torch.allclose(act_a, act_b)
+
+
+def test_actor_path_context_gate_jit_and_onnx_exporter():
+    import os
+    import tempfile
+
+    torch.manual_seed(0)
+    actor = _make_local_actor(path_context_gate=True).eval()
+    with torch.no_grad():
+        for module in (actor.path_context_film_img, actor.path_context_film_head):
+            module.net[-1].weight.fill_(0.05)
+    obs = torch.randn(1, 2600)
+    with torch.no_grad():
+        actor.memory_a.hidden_states = None
+        reference = actor.act_inference(obs)
+        with tempfile.TemporaryDirectory() as tmp:
+            actor.export_jit(path=tmp, filename="policy.pt")
+            exported = torch.jit.load(os.path.join(tmp, "policy.pt"))
+            jit_out = exported(obs)
+    assert torch.allclose(jit_out, reference, atol=1e-5)
+
+    # The ONNX wrapper duplicates the same layout; compare it directly with eager inference
+    # (full `torch.onnx.export` hits an unrelated unsupported native-MHA symbol on this torch).
+    from rsl_rl.modules.actor_critic_sru import _ActorCriticSRUONNXExporterSingleCam
+
+    exporter = _ActorCriticSRUONNXExporterSingleCam(
+        attn_image_net=actor.attn_image_net,
+        attn_path_net=actor.attn_path_net,
+        memory_a=actor.memory_a,
+        linear_dropout_actor=actor.linear_dropout_actor,
+        actor=actor.actor,
+        image_input_dims=actor.image_input_dims,
+        num_image_features=actor.num_image_features,
+        actor_proprioceptive_input_dim=actor.actor_proprioceptive_input_dim,
+        path_length=actor.path_length,
+        num_waypoints=actor.num_waypoints,
+        path_input_dim=actor.path_input_dim,
+        near_far_attention=actor.near_far_attention,
+        local_path_points=actor.local_path_points,
+        near_query_points=actor.near_query_points,
+        path_context_film_img=actor.path_context_film_img,
+        path_context_film_head=actor.path_context_film_head,
+    ).eval()
+    rnn = actor.memory_a.rnn
+    h0 = torch.zeros(rnn.num_layers, 1, rnn.hidden_size)
+    c0 = torch.zeros(rnn.num_layers, 1, rnn.hidden_size)
+    with torch.no_grad():
+        actor.memory_a.hidden_states = None
+        reference = actor.act_inference(obs)
+        onnx_like, _, _ = exporter(obs, h0, c0)
+    assert torch.allclose(onnx_like, reference, atol=1e-5)

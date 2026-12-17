@@ -8,6 +8,7 @@ from .attention import (
     CrossAttentionFuseModule,
     NearFarCrossAttentionFuseModule,
     NearFarPathGroupCrossAttentionFuseModule,
+    PathContextFiLM,
 )
 from .lstm_sru import LSTM_SRU, LSTMSRUCell
 from .path_encoder import PathEncoder
@@ -18,5 +19,6 @@ __all__ = [
     "CrossAttentionFuseModule",
     "NearFarCrossAttentionFuseModule",
     "NearFarPathGroupCrossAttentionFuseModule",
+    "PathContextFiLM",
     "PathEncoder",
 ]
