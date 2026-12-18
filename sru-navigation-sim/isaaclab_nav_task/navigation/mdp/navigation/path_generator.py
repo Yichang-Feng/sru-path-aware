@@ -132,7 +132,8 @@ class GlobalPathConfig:
         noise_clearance_frac: float = 0.5,
         noise_reject_tries: int = 5,
         pinch_clearance_m: float = 0.45,
-        gate_normal_m: float = 0.8,
+        gate_normal_m: float = 0.5,
+        gate_world_path_m: float = 0.8,
         gate_relaxed_m: float = 1.2,
         gate_invalid_min_m: float = 1.6,
         gate_invalid_push_margin: float = 0.6,
@@ -163,6 +164,7 @@ class GlobalPathConfig:
         self.noise_reject_tries = noise_reject_tries
         self.pinch_clearance_m = pinch_clearance_m
         self.gate_normal_m = gate_normal_m
+        self.gate_world_path_m = gate_world_path_m
         self.gate_relaxed_m = gate_relaxed_m
         self.gate_invalid_min_m = gate_invalid_min_m
         self.gate_invalid_push_margin = gate_invalid_push_margin
@@ -188,6 +190,7 @@ class GlobalPathConfig:
             noise_reject_tries=self.noise_reject_tries,
             pinch_clearance_m=self.pinch_clearance_m,
             gate_normal_m=self.gate_normal_m,
+            gate_world_path_m=self.gate_world_path_m,
             gate_relaxed_m=self.gate_relaxed_m,
             gate_invalid_min_m=self.gate_invalid_min_m,
             gate_invalid_push_margin=self.gate_invalid_push_margin,
@@ -704,10 +707,17 @@ class MultiPath:
         seg_vecs = b - a
         seg_lens = torch.norm(seg_vecs, dim=-1) + 1e-9
 
-        t = (-torch.sum(a * seg_vecs, dim=-1)) / (seg_lens**2)
+        # Horizontal (body-frame xy) projection/distance: the path z is a terrain-offset height and
+        # the robot root has its own height, so a 3D distance includes the path-z mismatch on a
+        # staircase (up to ~0.5-0.9 m for 0.15-0.20 m steps). `seg_lens` stays 3D below so climbing
+        # metres keep being paid.
+        a_xy = a[..., :2]
+        seg_xy = seg_vecs[..., :2]
+        seg_xy_sq = torch.sum(seg_xy * seg_xy, dim=-1) + 1e-9
+        t = (-torch.sum(a_xy * seg_xy, dim=-1)) / seg_xy_sq
         t_clamped = torch.clamp(t, 0.0, 1.0)
-        proj = a + t_clamped.unsqueeze(-1) * seg_vecs
-        dist = torch.norm(proj, dim=-1)
+        proj_xy = a_xy + t_clamped.unsqueeze(-1) * seg_xy
+        dist = torch.norm(proj_xy, dim=-1)
         d_glob, idx_glob = torch.min(dist, dim=1)
 
         cum_end = torch.cumsum(seg_lens, dim=1)
@@ -805,10 +815,17 @@ class MultiPath:
         seg_vecs = b - a
         seg_lens = torch.norm(seg_vecs, dim=-1) + 1e-9
 
-        t = (-torch.sum(a * seg_vecs, dim=-1)) / (seg_lens**2)
+        # Horizontal (body-frame xy) projection/distance: the path z is a terrain-offset height and
+        # the robot root has its own height, so a 3D distance includes the path-z mismatch on a
+        # staircase (up to ~0.5-0.9 m for 0.15-0.20 m steps). `seg_lens` stays 3D below so climbing
+        # metres keep being paid.
+        a_xy = a[..., :2]
+        seg_xy = seg_vecs[..., :2]
+        seg_xy_sq = torch.sum(seg_xy * seg_xy, dim=-1) + 1e-9
+        t = (-torch.sum(a_xy * seg_xy, dim=-1)) / seg_xy_sq
         t_clamped = torch.clamp(t, 0.0, 1.0)
-        proj = a + t_clamped.unsqueeze(-1) * seg_vecs
-        dist = torch.norm(proj, dim=-1)
+        proj_xy = a_xy + t_clamped.unsqueeze(-1) * seg_xy
+        dist = torch.norm(proj_xy, dim=-1)
         d_glob, idx_glob = torch.min(dist, dim=1)
 
         cum_end = torch.cumsum(seg_lens, dim=1)
@@ -1219,6 +1236,12 @@ class GlobalPath:
         # 2) resample to the fixed waypoint count, endpoints still locked
         path = self.resample_path(path, num_points=self.cfg.num_smooth_points)
         path = self._lock_endpoints(path)
+        # 2b) replace the linear z chord between sparse waypoints with the height-map height at
+        # each resampled xy. LOS collapses a staircase into one chord (per-cell step rise <=
+        # max_height_diff), and `resample_path` interpolates z straight across it, so the path
+        # floated through/inside the steps on long spans and its dir_z was a shallow ramp. Snapping
+        # z here also makes the injection guard below see real stair dz values.
+        path = self.snap_path_z_to_heightfield(path)
 
         # 3) at most one structured local blocking event per episode
         self.block_event = None
@@ -1245,6 +1268,26 @@ class GlobalPath:
         path[0] = self.prm.nodes[self.prm.cfg.start_idx]
         path[-1] = self.prm.nodes[self.prm.cfg.goal_idx]
         return path
+
+    def snap_path_z_to_heightfield(self, path: np.ndarray) -> np.ndarray:
+        """Set each in-bounds waypoint's z to the height-map height under its (x, y).
+
+        `resample_path` interpolates (x, y, z) linearly between sparse waypoints, which turns a
+        staircase chord into a ramp that sits below the treads and cuts through the upper steps.
+        The waypoint xy stay where the A*/smoothing/resampling put them; only z is refreshed before
+        the blocking-event guard and the dense-path resampling consume it.
+        """
+        snapped = np.array(path, dtype=np.float64, copy=True)
+        heights = self.prm._height_np
+        rows, cols = heights.shape
+        for i in range(len(snapped)):
+            x, y = snapped[i, 0], snapped[i, 1]
+            if not self.prm.in_bounds((x, y, snapped[i, 2])):
+                continue
+            ix = int(np.clip(np.rint(x), 0, rows - 1))
+            iy = int(np.clip(np.rint(y), 0, cols - 1))
+            snapped[i, 2] = float(heights[ix, iy])
+        return snapped
 
     def _block_probability(self) -> float:
         """Ramped probability of injecting a blocking event (0.15 -> 0.30 over `block_prob_ramp_iters`)."""

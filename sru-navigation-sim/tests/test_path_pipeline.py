@@ -236,7 +236,7 @@ def test_relax_mask_is_not_wrapped():
     assert not relax[0, 11]
 
     gate = mp._compute_gates(seg_passable, relax, torch.zeros(1, 14), v2_cfg())
-    assert gate[0, 0] == pytest.approx(0.8)  # untouched normal segment
+    assert gate[0, 0] == pytest.approx(0.5)  # untouched normal segment (tightened 2026-12-18)
     assert gate[0, 12] == pytest.approx(1.2)  # dilated neighbour of an invalid segment
     assert gate[0, 13] == pytest.approx(1.6)  # genuinely infeasible segment
     assert not relax[0, 0]
@@ -812,6 +812,69 @@ def test_corridor_gate_blocks_payment_off_path():
     assert float(paid) == pytest.approx(0.0)
 
 
+def test_v2_metrics_use_horizontal_distance_not_path_z_offset():
+    """A height offset (stair chord / path z_offset) must not consume the payment gate.
+
+    The robot is 0.3 m off the path laterally inside a 0.8 m gate while the path points sit
+    0.8 m higher than the robot root (similar to the path-z mismatch on a staircase). The old 3D
+    distance was sqrt(0.3^2 + 0.8^2) = 0.854 m and blocked payment; the horizontal distance is
+    0.3 m, so the step pays in full.
+    """
+    points = straight_points(length_m=20.0)
+    mp = make_multi_path(points, gate=0.8)
+    place(mp, 0.0)
+    mp._v2_path_metrics()
+
+    place(mp, 0.5, y=0.3)
+    mp.paths_unscaled[0, :, 2] = 0.8
+    dist, paid = mp._v2_path_metrics()
+    assert float(dist) == pytest.approx(0.3, abs=1e-5)
+    assert float(paid) == pytest.approx(0.5, abs=1e-5)
+
+
+def test_v2_path_z_is_snapped_to_heightfield_on_a_step():
+    """Resampled waypoints take their z from the height map, not a linear chord across a step.
+
+    A single 0.20 m step at x=100 is LOS-passable (rise <= max_height_diff); the old linear z
+    interpolation put intermediate waypoints on a ramp (e.g. z=20 units at x=100), while snapping
+    gives every waypoint the exact height of the cell it sits on ({0, 40} + z_offset).
+    """
+    height_map = np.zeros((200, 200), dtype=np.int16)
+    height_map[100:, :] = 40  # 0.20 m step, within max_height_diff (50 units)
+    prm = make_prm(height_map)
+    free = height_map >= 0
+    prm.free_mask = torch.from_numpy(free)
+    prm._free_np = free
+    prm._padding_np = np.zeros_like(free)
+    prm.compute_clearance_map()
+    prm.world_free_mask = prm.free_mask
+    prm._world_free_np = free
+    prm._world_clearance_np = prm._clearance_np.copy()
+    index, nodes = {}, []
+    for x in range(0, 200, 10):
+        index[(x, 100)] = len(nodes)
+        nodes.append((float(x), 100.0, float(height_map[x, 100])))
+    prm.nodes = np.array(nodes, dtype=np.float64)
+    prm.free_nodes = list(range(len(nodes)))
+    prm.roadmap = {i: [] for i in range(len(nodes))}
+    for x in range(0, 190, 10):
+        i, j = index[(x, 100)], index[(x + 10, 100)]
+        prm.roadmap[i].append(j)
+        prm.roadmap[j].append(i)
+    prm.cfg.start_idx = index[(10, 100)]
+    prm.cfg.goal_idx = index[(190, 100)]
+    path = GlobalPath(v2_cfg(noise_max_m=0.0, inject_blocking_event=False), env_id=0, prm=prm)
+    path.find_path()
+    z_offset_units = 0.5 / V_SCALE
+    zs = [round(float(p[2]) - z_offset_units, 6) for p in path.path]
+    assert set(zs) <= {0.0, 40.0}, f"waypoint z fell off the height field: {zs}"
+    assert 0.0 in zs and 40.0 in zs
+    # the step is represented: some waypoints before x=100 are at 0 and some after are at 40
+    for p, z in zip(path.path, zs):
+        expected = 40.0 if p[0] >= 100.0 else 0.0
+        assert z == pytest.approx(expected, abs=1e-6)
+
+
 # ---------------------------------------------------------------------------
 # Stage A4: goal dwell semantics
 # ---------------------------------------------------------------------------
@@ -1120,6 +1183,9 @@ def test_b2w_and_go2w_get_identical_v2_layers():
         assert path_cfg.path_pipeline == "v2"
         assert path_cfg.category_weights == [0.60, 0.25, 0.05, 0.10]
         assert path_cfg.seg_padding_m == pytest.approx(0.31)
+        # 2026-12-18: tighten the normal-segment payment gate; the world-path detour gate stays 0.8.
+        assert path_cfg.gate_normal_m == pytest.approx(0.5)
+        assert path_cfg.gate_world_path_m == pytest.approx(0.8)
         assert cfg.episode_length_s == pytest.approx(90.0)
         assert cfg.terminations.time_out.params["strict_success"] is True
         assert cfg.terminations.early_termination.params["reset_on_exit"] is True
@@ -2138,13 +2204,13 @@ def test_v13_heading_potential_pays_nothing_for_a_terminal_wiggle():
     assert total == pytest.approx(0.0, abs=1e-4), f"a closed wiggle paid {total:+.4f}"
 
 
-def test_v11_deviation_corridor_leaves_room_to_walk_around_an_obstacle():
-    """The penalty dead band must be wide enough for a detour (1.5 m), not 0.5 m."""
+def test_v11_deviation_corridor_is_tightened_now_that_detours_are_rewarded():
+    """The dead band is back to 0.5 m: detours use the relax exemption + detour reward."""
     from isaaclab_nav_task.navigation.config.b2w.navigation_env_cfg import B2WRewardsCfg
     from isaaclab_nav_task.navigation.mdp.rewards import path_deviation_penalty
 
     cfg = B2WRewardsCfg()
-    assert cfg.path_deviation_penalty.params["corridor_radius"] == 1.5
+    assert cfg.path_deviation_penalty.params["corridor_radius"] == 0.5
 
     class _Goal:
         def __init__(self, d):
@@ -2162,10 +2228,10 @@ def test_v11_deviation_corridor_leaves_room_to_walk_around_an_obstacle():
         def get_reward_relax_at_nearest(self):
             return self.get_relax_at_nearest()
 
-    env = SimpleNamespace(command_manager=SimpleNamespace(get_term=lambda name: _Goal(1.0)))
-    assert float(path_deviation_penalty(env, corridor_radius=1.5, cap=2.0)) == 0.0
-    env.command_manager = SimpleNamespace(get_term=lambda name: _Goal(2.5))
-    assert float(path_deviation_penalty(env, corridor_radius=1.5, cap=2.0)) == pytest.approx(1.0)
+    env = SimpleNamespace(command_manager=SimpleNamespace(get_term=lambda name: _Goal(0.5)))
+    assert float(path_deviation_penalty(env, corridor_radius=0.5, cap=2.0)) == 0.0
+    env.command_manager = SimpleNamespace(get_term=lambda name: _Goal(1.5))
+    assert float(path_deviation_penalty(env, corridor_radius=0.5, cap=2.0)) == pytest.approx(1.0)
 
 
 def test_v11_timeout_penalty_is_what_the_budget_says():

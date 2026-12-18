@@ -1424,7 +1424,7 @@ class RobotNavigationGoalCommand(CommandTerm):
                 self.num_envs,
                 max_points=512,
                 device=self.device,
-                gate_m=float(self.cfg.path_cfg.gate_normal_m),
+                gate_m=float(getattr(self.cfg.path_cfg, "gate_world_path_m", self.cfg.path_cfg.gate_normal_m)),
             )
             if world_path_enabled()
             else None
@@ -2213,11 +2213,10 @@ class RobotNavigationGoalCommand(CommandTerm):
         seg_lens = torch.norm(seg_vecs, dim=-1)  # (num_envs, num_points - 1)
         midpoints = 0.5 * (starts + ends)
 
-        # Yaw-only orientation: each prototype cuboid's local +x is stretched along the segment.
-        # Segment z-differences are small relative to their horizontal length, so pitch is ignored.
-        yaw = torch.atan2(seg_vecs[..., 1], seg_vecs[..., 0])
-        zeros = torch.zeros_like(yaw)
-        quats = math_utils.quat_from_euler_xyz(zeros, zeros, yaw)
+        # Full 3D orientation: align the cuboid's local +x with the segment (including its z
+        # slope), otherwise stairs segments are drawn horizontally at the segment midpoint z and
+        # appear to cut through / disappear inside the step geometry.
+        quats = vec_to_quat(seg_vecs)
 
         # Degenerate segments (e.g. a not-yet-rebuilt path, or repeated resample points) get a
         # near-zero length instead of exactly zero, which the point instancer renders as nothing.

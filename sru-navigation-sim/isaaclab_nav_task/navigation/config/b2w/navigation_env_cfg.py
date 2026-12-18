@@ -105,13 +105,14 @@ class B2WRewardsCfg(RewardsCfg):
     )
     path_deviation_penalty = RewTerm(
         func=mdp.path_deviation_penalty,
-        # 1.5 m, not 0.5: a 0.5 m corridor leaves no room to walk around a newly appeared obstacle
-        # (the body is 0.52 m wide and an unseen box can be wider). The corridor is the *penalty*
-        # dead band - "strict on the line" is enforced by the payment gate (0.8 m) and by the path
-        # progress term, not by punishing lateral freedom. Cap 2.0 keeps a gradient all the way out
-        # to 3.5 m so gross shortcuts still cost something.
+        # 0.5 m (restored 2026-12-18; v1.2 had widened it to 1.5 m so the policy could leave the
+        # path to go around a new obstacle). That detour is now handled by the detour reward and
+        # the relax-mask exemption (`path_deviation_penalty` is multiplied by `(1 - relax)`), so
+        # the wide dead band only made a permanent off-path lane free. 0.5 m leaves room for normal
+        # tracking (eval median ~0.15 m, p90 ~0.32 m). Cap 2.0 keeps a gradient all the way out
+        # so gross shortcuts still cost something.
         weight=-0.15,
-        params={"command_name": "robot_goal", "corridor_radius": 1.5, "cap": 2.0},
+        params={"command_name": "robot_goal", "corridor_radius": 0.5, "cap": 2.0},
     )
 
     # --- goal ---

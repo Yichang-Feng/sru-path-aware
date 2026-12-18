@@ -300,7 +300,13 @@ Phase/Paper 等旧任务仍是 `"legacy"`，两者不要混。
    `noise_clearance_frac = 0.5`，5 次重采样拒绝），**端点锁定**。
 6. **阻塞事件（legacy）**：仅 `GO2W_BLOCKER_MODE=off` 且 `GO2W_INJECT_BLOCKING_EVENT!=0`
    时启用；`block_prob` 0.15 → 0.30 线性爬升。static/prop 模式关闭旧注入，避免混合两种机制。
-7. **稠密化**：沿平滑后折线重采样成 64 个点，供进度记账与局部路径使用。
+7. **重采样 + 高度回填 + 稠密化**：路点重采样到 `num_smooth_points = 15` 后，把每个 in-bounds
+   路点的 z 重新设为所在高度图格的地表高（`snap_path_z_to_heightfield`，2026-12-18）。此前
+   `resample_path` 在稀疏路点之间对 (x,y,z) 线性插值，而 LOS 会把整段楼梯压成一条弦
+   （逐格台阶高差 ≤ `max_height_diff = 0.25 m` 即可通），0.15–0.20 m 台阶上路径 z 会钻入
+   台阶实体、`dir_z` 退化成 ~0.06 的缓坡；回填后路点 z 与地表一致（之后再加 `z_offset =
+   0.5 m`）。随后 `build_dense_path` 重采样成 64 个点，供局部路径观测使用。步骤 6 的注入
+   判断使用回填后的 z，因此楼梯上的 `|dz|` 保护也恢复生效。
 8. **A* 失败的处理（v1.8-rev12/rev19）**：`grid_fallback` 模式下，PRM A* 失败后先在 0.1 m 自由格上跑 8 邻接 A*
    （要求 `free_mask & ~padding_mask`、到障碍的 clearance ≥ `seg_padding_m = 0.31 m`、相邻格高度差
    ≤ `max_height_diff`），把格子连通但 PRM 断连的回合救回来，`a_star_failed` 置 False，
@@ -332,9 +338,12 @@ Phase/Paper 等旧任务仍是 `"legacy"`，两者不要混。
 
 | 段类型 | 门 | 含义 |
 |---|---:|---|
-| 正常 | **0.8 m** | 偏离超过 0.8 m，这一段的位移不计进度 |
+| 正常 | **0.5 m**（2026-12-18 从 0.8 m 收紧） | 偏离超过 0.5 m，这一段的位移不计进度 |
 | relax（噪声/阻塞段） | **1.2 m** | 路径本身可疑，允许更宽 |
 | 不可行段 | `max(1.6 m, push + 0.6 m)` | 必须真的绕 |
+
+世界路径（`GO2W_WORLD_PATH=1` 的 active 回合）用单独的 `gate_world_path_m = 0.8 m`（见 §4.8），
+不随 nominal 正常段收紧。
 
 ### 4.5 弧长记账（v2 核心）
 
@@ -372,8 +381,8 @@ S1b 是否开启都会累计，`jump_over_invalid` 按累计真实位移 + 0.1 m
 
 以上门控与 S1b 封顶只适用于 nominal 路径。`GO2W_WORLD_PATH=1` 的 active 回合改用
 `WorldPathTracker` 付款（见 §4.8）：2026-12-15 工作区修复后同样施加 `gate_m`
-（`path_cfg.gate_normal_m` = 0.8 m）、`CONT_TOL` 与可选 S1b 位移封顶，但没有
-invalid/relax/settlement 分支（连续付款）。
+（`path_cfg.gate_world_path_m` = 0.8 m，2026-12-18 起与 nominal 的 `gate_normal_m` 分开）、
+`CONT_TOL` 与可选 S1b 位移封顶，但没有 invalid/relax/settlement 分支（连续付款）。
 
 **按真实位移封顶（v1.8-rev14 → rev18，S1b）**：`step_displacement` 是机器人本体在两次
 `update()` 之间的 3D 位移（含垂直分量，楼梯的竖向米数不被误伤）。路径弧长不是行走距离：在
@@ -531,7 +540,7 @@ ignores_non_blocker_blocked_runs` 锁定。见 §5、§9、§14。
      `world_paths.refresh_frame(inv_pos, inv_rot)` 只刷新编码用的机体系变换；`update` 仍只在
      `_update_command` 每步调用一次。
   2. **付款纳入支付门 / CONT_TOL / S1b**：`update` 中 `payable = active & best_d <= gate_m &
-     |s_glob - s_track_new| <= CONT_TOL`，`gate_m` 由 `path_cfg.gate_normal_m` 传入（默认 0.8）；
+     |s_glob - s_track_new| <= CONT_TOL`，`gate_m` 由 `path_cfg.gate_world_path_m` 传入（默认 0.8）；
      `GO2W_S1B_DISPLACEMENT_CAP` 开时对 `advance` 应用与 nominal 相同的比率封顶（reset 后第一步
      不封顶，重置标记 `_prev_pos_valid`）。`s_reward` 仍按 active 步棘轮、不欠账。
   3. **重试残留**：`_place_episode_blocker` 每次尝试先 `world_paths.reset(env_ids_tensor)`，
@@ -877,7 +886,7 @@ Go2W v1.6 使用同一张表。下表中标注 `/米`、`/弧度` 的项在函�
 | `goal_dwell_progress` | **1.0** | 25 按 `required_steps_at_goal` 逐步付 | 终端：刹车并停稳 | 一次性 +25 = 赌局 |
 | `velocity_at_goal` | **−1.0** | −1.0 ×（0.8 m 内线速度 + 0.5×abs(ωz)），每步再 ×dt | 别高速掠过目标 | −0.2 太弱，策略用倒车当刹车（v1p3） |
 | `standstill_penalty` | **−0.5** | −0.5 × 激活步，每步再 ×dt | 别冻住不动 | 撞 −50 立刻、超时在 450 步后 → 停住更划算；瞬时速度判据一次没触发 |
-| `path_deviation_penalty` | −0.15 | −0.15 × 超出 1.5 m 的米数（cap 2.0），每步再 ×dt | 走廊护栏 | 0.5 m 走廊挡不住绕障 |
+| `path_deviation_penalty` | −0.15 | −0.15 × 超出 0.5 m 的**水平**距离米数（cap 2.0），每步再 ×dt；relax 段乘 (1−relax)=0 | 走廊护栏（2026-12-18 从 1.5 m 收紧；绕行交给 relax 豁免 + detour 奖励，宽松死区只让常驻侧偏免费） | 旧 1.5 m 死区对 0.3–0.6 m 常驻侧偏完全免罚 |
 | `reach_goal` | **0** | 0 | （已废弃） | 目标旅馆：34.2/回合 |
 | `reach_goal_xy_soft` / `_tight` | **0** | 0 | （已废弃） | 同上 |
 | `action_rate_l1` | −0.02 | 每步再 ×dt | 动作平滑 | |
@@ -1023,7 +1032,7 @@ progress_along_path   +30      （25 m × 1.2）
 progress（直连）       +2.5
 heading_progress      +3        （180° 起步满额 π）
 goal_dwell_progress   +25
-path_deviation        ~0        （1.5 m 内不罚）
+path_deviation        ~0        （0.5 m 内不罚；relax 段豁免）
 velocity_at_goal      -(慢速入圈)
 action_rate/lateral   ~-2
 ──────────────────────────────
@@ -1341,3 +1350,4 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **Split path query tokens into near/far groups** | 工作区（未提交） | 离线探针显示 2 m 可区分楼梯/障碍而 3–4.5 m 融合特征 cosine 0.93–0.99，且旧 6-token near_pool 中 4.5 m token 占 16–23% 贡献。新增 `NearFarPathGroupCrossAttentionFuseModule`（保留 goal `far_attn`；near 组前 n 个局部点 + `near_attn`/`near_pool`；far 组剩余点 + 独立 `far_path_attn`/`far_path_pool`；三组相加）；`rl_cfg.py`/`ActorCriticSRU` 新增 `near_query_points`，Go2W runner 在 actor-local-only 下读取 `GO2W_NEAR_QUERY_POINTS`（默认 0 兼容旧 checkpoint；4 启用 4+2 分组）；4 个 JIT/ONNX exporter 与 eval `--ablate_attn` 同步支持；新增 `scripts/surgery_path_query_split.py` 将旧 model_4000 严格转换为 split4（初始输出与旧网络一致，optimizer 丢弃）。新增 3 条单测，全量 173 条通过。见 §5.4、§7、§11 |
 
 | **Path-context FiLM gate** | 分支 `exp/go2w-path-context-gate`（本次） | 针对 r3 model_3998 / model_4000 梯级与障碍混淆、path z 编码但不被 MLP 使用的探针结论，新增 `PathContextFiLM`（`attention.py`，零初始化末层、tanh 有界 gamma、恒等起步）；`ActorCriticSRU` 新增 `path_context_gate`，用局部路径 24 维（local_path_points×4）通过两个 FiLM MLP 调制融合图像特征与 `[sru_h\|path_embed]`；`rl_cfg.py` 与 Go2W V1p6 runner 读取 `GO2W_PATH_CONTEXT_GATE=1`（默认关闭，要求 local_path_points>0）；4 个 JIT/ONNX exporter 同步；`process_actor_input` 在 batch/unpad 模式同时支持 image/head 调制。新增 4 条单测（FiLM 零初始化恒等/context 敏感、env 配置与校验、FiLM 开启旧权重恒等与 path-z 改变动作、JIT/ONNX wrapper 一致），全量 177 条通过。见 §5.4、§7、§11 |
+| **Path z heightfill + horizontal reward distance + tighter deviation/gate** | 工作区（未提交，2026-12-18） | 1) `GlobalPath._find_path_v2` 在 15 点重采样后调用 `snap_path_z_to_heightfield`，用高度图重填路点 z（修复 LOS 弦插值导致的路径钻入台阶 / `dir_z` 变缓坡，注入 guard 也重新生效）；2) `_v2_path_metrics_legacy/_detour` 的投影 `t`、`d_glob` 改为机体系 xy 水平距离（3D `seg_lens` 保留，爬升仍计费），修复楼梯上 3D z 失配吃掉付款门/误罚偏离；3) `path_deviation_penalty` corridor 1.5 → 0.5 m（绕行由 relax 豁免 + detour 奖励承担）；4) `GlobalPathConfig.gate_normal_m` 0.8 → 0.5 m，新增 `gate_world_path_m = 0.8 m` 供 `WorldPathTracker` 使用；5) `_update_path_marker` 用 `vec_to_quat(seg_vecs)` 做 3D 朝向（修复楼梯段水平立方体看起来断裂/穿台阶）。单测新增 2 条（水平距离不受 z 偏移影响；台阶地形路点 z 等于高度图），更新 gate/corridor 断言，全量 179 条通过；新断言在旧实现上失败已验证。见 §4.2、§4.4、§4.5、§4.8、§9.1、§9.6 |
