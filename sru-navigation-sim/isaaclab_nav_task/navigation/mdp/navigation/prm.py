@@ -227,6 +227,7 @@ class PrmConfig:
         fpr: float = 0.0,
         fnr: float = 0.0,
         padding: int = 4,
+        seg_padding_m: float = 0.31,
         visualise: bool = False,
     ):
         self.N = N
@@ -237,6 +238,9 @@ class PrmConfig:
         self.fpr = fpr
         self.fnr = fnr
         self.padding = padding
+        # Same body-clearance contract `world_segment_passable` / `GlobalPathConfig.seg_padding_m`
+        # uses; PRM node sampling and edge checks enforce it so generated paths are valid.
+        self.seg_padding_m = float(seg_padding_m)
         self.visualise = visualise
 
     def copy(self) -> "PrmConfig":
@@ -249,6 +253,7 @@ class PrmConfig:
             fpr=self.fpr,
             fnr=self.fnr,
             padding=self.padding,
+            seg_padding_m=self.seg_padding_m,
             visualise=self.visualise,
         )
 
@@ -1373,17 +1378,32 @@ class Prm:
         return self.world_astar_path(start_xy, goal_xy, extra_obstacle_mask, clearance_m) is not None
 
     def sample_free_point(self) -> tuple[int, int, int]:
-        """Randomly sample a non-padded point from the height map, returning (x, y, height)."""
+        """Randomly sample a free, non-padded point with >= seg_padding_m clearance.
+
+        `world_segment_passable` later requires `free & clearance >= seg_padding_m`; sampling nodes
+        without the clearance check let PRM paths hug low-relief obstacles (whose boundaries are not
+        height cliffs, so `padding_mask` does not cover them), producing invalid segments even on
+        optimal paths. Keep node sampling and edge checks on the same contract.
+        """
         max_attempts = 10000
         # `x`/`y` index `height_map`/`padding_mask` directly (`height_map[x, y]`), so their ranges
         # must match those tensors' own axis sizes - not swapped, or this breaks for non-square tiles.
         rows, cols = self._height_np.shape
+        # Half-cell margin over the validity threshold: final 15-point resampling re-rasterises
+        # sub-segments and can shift a cell at the boundary (0.31 vs 0.30). Keep below 0.09 so an
+        # 0.8 m doorway (max cell clearance 0.4 m) stays passable.
+        min_clear = float(self.cfg.seg_padding_m) + 0.5 * float(self.h_scale)
         for _ in range(max_attempts):
             x = random.randint(0, rows - 1)
             y = random.randint(0, cols - 1)
-            if not self._padding_np[x, y]:
-                return (x, y, int(self._height_np[x, y]))
-        raise RuntimeError(f"Could not sample free point after {max_attempts} attempts. Check height map and padding settings.")
+            if self._padding_np[x, y]:
+                continue
+            if not self._free_np[x, y]:
+                continue
+            if float(self._clearance_np[x, y]) < min_clear:
+                continue
+            return (x, y, int(self._height_np[x, y]))
+        raise RuntimeError(f"Could not sample free point after {max_attempts} attempts. Check height map / padding settings.")
 
     def k_closest(self, points: np.ndarray, k: int) -> list[list[int]]:
         """Return the k closest neighbors (by 2D distance) for each point, excluding itself."""
@@ -1455,6 +1475,9 @@ class Prm:
         p2_padding = self._padding_np[int(p2[0]), int(p2[1])]
         points_not_padding = (not p1_padding) and (not p2_padding)
 
+        min_clear = float(getattr(self.cfg, "seg_padding_m", 0.0))
+        if min_clear > 0.0:
+            min_clear += 0.5 * float(self.h_scale)
         if rev:
             rr_rev, cc_rev = line(int(p2[1]), int(p2[0]), int(p1[1]), int(p1[0]))
             if check_padding and points_not_padding:
@@ -1463,9 +1486,18 @@ class Prm:
                 heights = self._height_np[cc_rev, rr_rev]
                 if not np.all(np.abs(np.diff(heights)) <= self.cfg.max_height_diff):
                     return False
+            if check_padding and min_clear > 0.0:
+                if not self._free_np[cc_rev, rr_rev].all():
+                    return False
+                if float(self._clearance_np[cc_rev, rr_rev].min()) < min_clear:
+                    return False
 
-        if check_padding and points_not_padding:
-            if self._padding_np[cc, rr].any():
+        if check_padding:
+            if points_not_padding and self._padding_np[cc, rr].any():
+                return False
+            if not self._free_np[cc, rr].all():
+                return False
+            if min_clear > 0.0 and float(self._clearance_np[cc, rr].min()) < min_clear:
                 return False
 
         heights = self._height_np[cc, rr]

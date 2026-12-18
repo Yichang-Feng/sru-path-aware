@@ -442,6 +442,38 @@ gym.register(
     },
 )
 
+# PPO variant of the v1.6 task: same env/observation flags, single policy on all envs. Preferred
+# algorithm for future Go2W path-aware training (2026-12-18; see architecture.md §8).
+gym.register(
+    id="Isaac-Nav-PPO-Go2W-PathAware-V1p6-v0",
+    entry_point="isaaclab_nav_task.navigation:NavigationEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": navigation_env_cfg.Go2WNavigationEnvCfg_PathAwareV1p6,
+        "rsl_rl_cfg_entry_point": agents.rsl_rl_cfg.Go2WNavPPORunnerPathAwareV1p6Cfg,
+    },
+)
+
+gym.register(
+    id="Isaac-Nav-PPO-Go2W-PathAware-V1p6-Play-v0",
+    entry_point="isaaclab_nav_task.navigation:NavigationEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": navigation_env_cfg.Go2WNavigationEnvCfg_PathAwareV1p6_PLAY,
+        "rsl_rl_cfg_entry_point": agents.rsl_rl_cfg.Go2WNavPPORunnerPathAwareV1p6Cfg,
+    },
+)
+
+gym.register(
+    id="Isaac-Nav-PPO-Go2W-PathAware-V1p6-Play-View-v0",
+    entry_point="isaaclab_nav_task.navigation:NavigationEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": navigation_env_cfg.Go2WNavigationEnvCfg_PathAwareV1p6_VIEW,
+        "rsl_rl_cfg_entry_point": agents.rsl_rl_cfg.Go2WNavPPORunnerPathAwareV1p6Cfg,
+    },
+)
+
 
 # =============================================================================
 # Paper-aligned Go2W path-aware aliases (single stage, no curriculum, ZED-X camera)

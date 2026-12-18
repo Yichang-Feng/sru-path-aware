@@ -212,6 +212,30 @@ class PerceptiveNavigationSE2Action(ActionTerm):
         self.low_level_velocity_action_term.apply_actions()
         self._counter += 1
 
+    def reset(self, env_ids=None):
+        """Clear per-episode action/filter/low-level state for the given environments.
+
+        Called by `ActionManager.reset` during `_reset_idx`. Previously the term had no reset hook
+        (`reset_low_pass_filter` was never called), so the filtered velocity command, raw/processed
+        navigation actions and the last low-level policy outputs carried over across episodes.
+        Zeroing them gives each episode a clean start (the first physics step recomputes the
+        low-level policy outputs because the 40-step env decimation is a multiple of the 4-step
+        low-level decimation).
+        """
+        if env_ids is None:
+            env_ids = slice(None)
+        elif isinstance(env_ids, (list, tuple)):
+            env_ids = torch.tensor(
+                env_ids, dtype=torch.long, device=self._raw_navigation_velocity_actions.device
+            )
+        self._raw_navigation_velocity_actions[env_ids] = 0.0
+        self._processed_navigation_velocity_actions[env_ids] = 0.0
+        self._prev_filtered_velocity_commands[env_ids] = 0.0
+        self._low_level_position_actions[env_ids] = 0.0
+        self._prev_low_level_position_actions[env_ids] = 0.0
+        self._low_level_velocity_actions[env_ids] = 0.0
+        self._prev_low_level_velocity_actions[env_ids] = 0.0
+
     def reset_low_pass_filter(self, env_ids: torch.Tensor):
         """Reset low-pass filter state for specified environments.
 

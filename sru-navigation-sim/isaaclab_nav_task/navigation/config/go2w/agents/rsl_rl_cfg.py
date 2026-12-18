@@ -168,6 +168,86 @@ class Go2WNavMDPORunnerPathAwareV1p6Cfg(B2WNavMDPORunnerCfg):
             if int(self.policy.local_path_points) <= 0:
                 raise ValueError("GO2W_PATH_CONTEXT_GATE requires local_path_points > 0")
             self.policy.path_context_gate = True
+        # 2026-12-18: explicit attention-layout override for warm starts that were converted
+        # from a single-query policy (e.g. sru-local). Default keeps the inherited B2W value.
+        _raw_nf = os.environ.get("GO2W_NEAR_FAR_ATTENTION", "").strip().lower()
+        if _raw_nf:
+            if _raw_nf in {"1", "true", "yes", "on"}:
+                self.policy.near_far_attention = True
+            elif _raw_nf in {"0", "false", "no", "off"}:
+                self.policy.near_far_attention = False
+            else:
+                raise ValueError(
+                    f"GO2W_NEAR_FAR_ATTENTION must be a boolean (0/1), got {_raw_nf!r}."
+                )
+        # Fine-tuning preset for a policy warm-started from sru-local (see
+        # scripts/surgery_srulocal_path.py): single-query attention, low LR and a fixed,
+        # moderate action-noise ceiling so the pretrained behaviour is not washed out.
+        if os.environ.get("GO2W_SRULOCAL_FINETUNE", "0").strip().lower() in {"1", "true", "yes", "on"}:
+            if int(self.policy.local_path_points) <= 0:
+                raise ValueError("GO2W_SRULOCAL_FINETUNE requires local_path_points > 0")
+            self.policy.near_far_attention = False
+            self.algorithm.learning_rate = 2.0e-4
+            self.algorithm.min_learning_rate = 2.0e-5
+            self.policy.log_std_max = math.log(0.33)
+            self.algorithm.log_std_schedule = "fixed"
+            self.algorithm.log_std_tail_start = 0
+            print(
+                "[finetune] sru-local preset: near_far_attention=False, lr=2e-4->2e-5, "
+                "log_std_max=ln(0.33) fixed",
+                flush=True,
+            )
+
+
+@configclass
+class Go2WNavPPORunnerPathAwareV1p6Cfg(Go2WNavMDPORunnerPathAwareV1p6Cfg):
+    """Go2W path-aware v1.6 with PPO: the preferred single-policy training config (2026-12-18).
+
+    The SRU paper's DML/MDPO was a regularizer for learning slow long-horizon spatial memory.
+    The current task is local path following + short-horizon obstacle avoidance with the global
+    route supplied externally as path tokens, and MDPO's two half-data critics + actor-only KL
+    coupling dilute critic credit assignment. Future Go2W path-aware training defaults to PPO.
+
+    Inherits the exact v1.6 environment/observation flags from the MDPO runner (local-only 6-point
+    path, split near/far queries, path-context FiLM, sru-local fine-tune preset/freeze, path
+    dropout off, seed 60) and replaces only the algorithm with a single policy on all envs.
+    PPO has no moving log_std wall or entropy/LR schedule besides ``adaptive``; ``policy.log_std_max``
+    stays at the v1.6 initial ceiling (-0.4, sigma 0.67) unless ``GO2W_NOISE_STD_FLOOR`` /
+    ``GO2W_SRULOCAL_FINETUNE`` overrides it.
+    """
+
+    experiment_name = "go2w_navigation_ppo_pathaware_v1p6"
+    max_iterations = 6000
+    # The runner only applies reward shifting for MDPO (`is_mdpo` guard); keep this honest.
+    reward_shifting_value = 0.0
+    algorithm = RslRlPpoAlgorithmCfg(
+        class_name="PPO",
+        value_loss_coef=0.02,
+        use_clipped_value_loss=True,
+        clip_param=0.2,
+        # Same critic freedom as the v1.6 MDPO recipe: 0.2 caps the critic's movement at 0.2 per
+        # iteration against returns of +25 / -50 (see B2WNavMDPORunnerCfg).
+        value_clip_param=5.0,
+        path_dropout_prob=0.2,  # overridden to 0.0 by the inherited Go2W __post_init__
+        entropy_coef=0.001,
+        num_learning_epochs=5,
+        num_mini_batches=4,
+        learning_rate=1.0e-3,
+        # PPO only implements `adaptive` (KL-scaled LR); other schedules silently keep the
+        # initial LR frozen (see PPO.update). Do not set `cosine` here.
+        schedule="adaptive",
+        desired_kl=0.01,
+        gamma=0.999,
+        lam=0.95,
+        max_grad_norm=1.0,
+    )
+
+    def __post_init__(self):
+        super().__post_init__()
+        if os.environ.get("GO2W_SRULOCAL_FINETUNE", "0").strip().lower() in {"1", "true", "yes", "on"}:
+            # PPO's adaptive LR can raise the LR back up to 1e-3 when KL is low; a warm-started
+            # fine-tune must keep the low 2e-4 LR fixed.
+            self.algorithm.schedule = "fixed"
 
 
 @configclass

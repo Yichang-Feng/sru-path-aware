@@ -98,6 +98,7 @@ class ActorCriticSRU(nn.Module):
         near_far_attention: bool = False,
         local_path_points: int = 0,
         near_query_points: int = 0,
+        actor_has_target_position: Optional[bool] = None,
         path_context_gate: bool = False,
         local_path_horizon_m: float = 2.0,
         local_path_distances_m: Optional[list[float]] = None,
@@ -217,22 +218,44 @@ class ActorCriticSRU(nn.Module):
         self.actor_proprioceptive_input_dim = (
             num_actor_obs - self.num_image_features * self.num_cameras - path_length
         )
-        # Observation layout contract: [vel 3, ang_vel 3, gravity 3, last_action 3,
-        # target_position 4]. The goal command is the last four proprioceptive slots, and the near
-        # query hands the attention everything before it plus one local path point:
-        # `[prefix (proprio - 4) | local point direction xyz + log(1+d)]`, which is exactly
-        # `actor_proprioceptive_input_dim` wide, like the goal query it shares `info_proj` with.
-        # (`distance_to_path` used to sit between the goal and the path block and made this token
-        # 17 wide; it was removed 2026-12-07 - see docs/specs/architecture.md section 14.)
-        self.goal_block_width = 4
-        self.near_info_prefix_dim = self.actor_proprioceptive_input_dim - self.goal_block_width
         self.critic_proprioceptive_input_dim = (
             num_critic_obs - self.num_height_features - self.num_image_features * self.num_cameras - 1 - self.critic_path_length
         )
-
-        assert self.actor_proprioceptive_input_dim == self.critic_proprioceptive_input_dim, (
-            "Actor and Critic proprioceptive input dims must match"
+        # Observation layout contract (2026-12-18): the actor proprioceptive block no longer
+        # carries `target_position` (goal dir + log distance) - it is 12 dims
+        # `[vel3, ang_vel3, gravity3, last_action3]`, while the critic keeps its 16 dims
+        # (12 + target_position 4). When actor proprio is 16 (legacy layout / heading configs) the
+        # last four slots are still the goal block. Infer this from the observation dimensions when
+        # the caller does not pass it explicitly.
+        if actor_has_target_position is None:
+            actor_has_target_position = (
+                self.actor_proprioceptive_input_dim == self.critic_proprioceptive_input_dim
+            )
+        self.actor_has_target_position = bool(actor_has_target_position)
+        self.goal_block_width = 4
+        if self.actor_has_target_position:
+            self.near_info_prefix_dim = self.actor_proprioceptive_input_dim - self.goal_block_width
+            assert self.actor_proprioceptive_input_dim == self.critic_proprioceptive_input_dim, (
+                "Actor and Critic proprioceptive input dims must match when the actor keeps the goal block"
+            )
+        else:
+            self.near_info_prefix_dim = self.actor_proprioceptive_input_dim
+            if self.near_info_prefix_dim <= 0:
+                raise ValueError(
+                    f"actor proprioceptive dim ({self.actor_proprioceptive_input_dim}) leaves no "
+                    "prefix for the path-query token"
+                )
+        # Every attention query token is `[prefix | local point 4]`; its width is what `info_proj`
+        # and the cross-attention expect. With the goal block this equals the actor proprio dim;
+        # without it the token is the full 12-dim proprio + the 4-dim path point.
+        self.attn_info_dim = self.near_info_prefix_dim + self.path_input_dim
+        self.goal_pad_width = 0 if self.actor_has_target_position else max(
+            0, self.attn_info_dim - self.actor_proprioceptive_input_dim
         )
+        if self.goal_pad_width == 0 and not self.actor_has_target_position:
+            raise ValueError(
+                "actor without target_position must have path_input_dim > 0 to build the query token"
+            )
 
         # MLP input dimensions (after attention: image_features + proprioceptive)
         self.mlp_input_dim_actor = self.actor_proprioceptive_input_dim + image_input_dims[0]
@@ -246,7 +269,7 @@ class ActorCriticSRU(nn.Module):
             if self.far_query_points > 0:
                 self.attn_image_net = NearFarPathGroupCrossAttentionFuseModule(
                     image_dim=image_input_dims[0],
-                    info_dim=self.actor_proprioceptive_input_dim,
+                    info_dim=self.attn_info_dim,
                     num_heads=4,
                     spatial_dims=(num_cameras, image_input_dims[1], image_input_dims[2]),
                     near_num_tokens=self.near_query_points,
@@ -255,7 +278,7 @@ class ActorCriticSRU(nn.Module):
             else:
                 self.attn_image_net = NearFarCrossAttentionFuseModule(
                     image_dim=image_input_dims[0],
-                    info_dim=self.actor_proprioceptive_input_dim,
+                    info_dim=self.attn_info_dim,
                     num_heads=4,
                     spatial_dims=(num_cameras, image_input_dims[1], image_input_dims[2]),
                     near_num_tokens=self.near_query_points,
@@ -263,7 +286,7 @@ class ActorCriticSRU(nn.Module):
         else:
             self.attn_image_net = CrossAttentionFuseModule(
                 image_dim=image_input_dims[0],
-                info_dim=self.actor_proprioceptive_input_dim,
+                info_dim=self.attn_info_dim,
                 num_heads=4,
                 spatial_dims=(num_cameras, image_input_dims[1], image_input_dims[2]),
             )
@@ -359,6 +382,24 @@ class ActorCriticSRU(nn.Module):
         self.goal_noise_radius = float(os.environ.get("GO2W_GOAL_NOISE_RADIUS", "0") or 0.0)
         self.goal_noise_ramp = float(os.environ.get("GO2W_GOAL_NOISE_RAMP", "1.5") or 1.5)
         self.goal_noise_min = float(os.environ.get("GO2W_GOAL_NOISE_MIN", "0.05") or 0.05)
+        # Optional fine-tuning guard (2026-12-18): freeze named actor modules so a
+        # warm-started policy's pretrained perception/memory cannot drift while the new path
+        # branch and MLP adapt. Comma-separated attribute names, e.g.
+        # `GO2W_FREEZE_ACTOR_MODULES=attn_image_net,memory_a`.
+        freeze_modules = os.environ.get("GO2W_FREEZE_ACTOR_MODULES", "").strip()
+        if freeze_modules:
+            frozen = []
+            for module_name in (x.strip() for x in freeze_modules.split(",") if x.strip()):
+                module = getattr(self, module_name, None)
+                if module is None or not hasattr(module, "parameters"):
+                    raise ValueError(
+                        f"GO2W_FREEZE_ACTOR_MODULES: {module_name!r} is not a module of ActorCriticSRU"
+                    )
+                for param in module.parameters():
+                    param.requires_grad_(False)
+                frozen.append(module_name)
+            n_frozen = sum(1 for p in self.parameters() if not p.requires_grad)
+            print(f"[finetune] frozen actor modules: {frozen} ({n_frozen} parameter tensors)", flush=True)
         print(
             f"[noise] goal-zone action noise: radius={self.goal_noise_radius} "
             f"ramp={self.goal_noise_ramp} min={self.goal_noise_min}",
@@ -486,6 +527,14 @@ class ActorCriticSRU(nn.Module):
         path_obs = other_obs[..., -self.path_length :]
         other_obs = other_obs[..., : -self.path_length]
         other_obs = other_obs.reshape(-1, self.actor_proprioceptive_input_dim)
+        if self.actor_has_target_position:
+            goal_info = other_obs
+        else:
+            # No target_position in the actor observation: the goal/state query branch gets the
+            # path-query slot layout with the last 4 slots zeroed, so every query token has the
+            # same `attn_info_dim` width and no goal-command info enters the actor.
+            goal_pad = other_obs.new_zeros((other_obs.shape[0], self.goal_pad_width))
+            goal_info = torch.cat([other_obs, goal_pad], dim=-1)
         local_context = None
         if self.path_context_film_img is not None or self.path_context_film_head is not None:
             local_context = path_obs.reshape(-1, self.path_length)[:, -self.local_path_length :].reshape(
@@ -524,11 +573,11 @@ class ActorCriticSRU(nn.Module):
                     ],
                     dim=-1,
                 )
-                image_features = self.attn_image_net(image_input, other_obs, near_info, far_info)
+                image_features = self.attn_image_net(image_input, goal_info, near_info, far_info)
             else:
-                image_features = self.attn_image_net(image_input, other_obs, near_info)
+                image_features = self.attn_image_net(image_input, goal_info, near_info)
         else:
-            image_features = self.attn_image_net(image_input, other_obs)
+            image_features = self.attn_image_net(image_input, goal_info)
 
         if self.path_context_film_img is not None:
             image_features = self.path_context_film_img(image_features, local_context)
@@ -695,7 +744,8 @@ class ActorCriticSRU(nn.Module):
         `[N_valid, A]`, so the scale must go through the same `unpad_trajectories` as the path
         embedding; otherwise `std * scale` has a padded batch dimension (measured: 130 vs 144).
         """
-        if self.goal_noise_radius <= 0.0:
+        if self.goal_noise_radius <= 0.0 or not self.actor_has_target_position:
+            # Without target_position in the actor observation there is no goal log-distance.
             return None
         log_distance = observations[..., self.actor_proprioceptive_input_dim - 1]
         scale = goal_noise_scale_from_log_distance(
@@ -778,6 +828,7 @@ class ActorCriticSRU(nn.Module):
                 near_far_attention=self.near_far_attention,
                 local_path_points=self.local_path_points,
                 near_query_points=self.near_query_points,
+                actor_has_target_position=self.actor_has_target_position,
                 path_context_film_img=self.path_context_film_img,
                 path_context_film_head=self.path_context_film_head,
                 normalizer=normalizer,
@@ -798,6 +849,7 @@ class ActorCriticSRU(nn.Module):
                 near_far_attention=self.near_far_attention,
                 local_path_points=self.local_path_points,
                 near_query_points=self.near_query_points,
+                actor_has_target_position=self.actor_has_target_position,
                 path_context_film_img=self.path_context_film_img,
                 path_context_film_head=self.path_context_film_head,
                 normalizer=normalizer,
@@ -859,6 +911,7 @@ class ActorCriticSRU(nn.Module):
                 near_far_attention=self.near_far_attention,
                 local_path_points=self.local_path_points,
                 near_query_points=self.near_query_points,
+                actor_has_target_position=self.actor_has_target_position,
                 path_context_film_img=self.path_context_film_img,
                 path_context_film_head=self.path_context_film_head,
                 normalizer=normalizer,
@@ -879,6 +932,7 @@ class ActorCriticSRU(nn.Module):
                 near_far_attention=self.near_far_attention,
                 local_path_points=self.local_path_points,
                 near_query_points=self.near_query_points,
+                actor_has_target_position=self.actor_has_target_position,
                 path_context_film_img=self.path_context_film_img,
                 path_context_film_head=self.path_context_film_head,
                 normalizer=normalizer,
@@ -933,6 +987,7 @@ class _ActorCriticSRUExporterSingleCam(nn.Module):
         'num_image_features', 'actor_proprioceptive_input_dim', 'image_c', 'image_h', 'image_w',
         'path_length', 'num_waypoints', 'path_input_dim', 'near_far_attention', 'local_path_length',
         'local_path_points', 'near_query_points', 'far_query_points',
+        'actor_has_target_position', 'near_info_prefix_dim', 'goal_pad_width',
     ]
 
     def __init__(
@@ -951,6 +1006,7 @@ class _ActorCriticSRUExporterSingleCam(nn.Module):
         near_far_attention: bool = False,
         local_path_points: int = 0,
         near_query_points: int = 0,
+        actor_has_target_position: bool = True,
         path_context_film_img=None,
         path_context_film_head=None,
         normalizer=None,
@@ -986,6 +1042,13 @@ class _ActorCriticSRUExporterSingleCam(nn.Module):
         self.near_query_points = int(near_query_points) if int(near_query_points) > 0 else local_path_points
         self.far_query_points = local_path_points - self.near_query_points
         self.local_path_length = local_path_points * path_input_dim
+        self.actor_has_target_position = bool(actor_has_target_position)
+        self.near_info_prefix_dim = (
+            actor_proprioceptive_input_dim - 4
+            if self.actor_has_target_position
+            else actor_proprioceptive_input_dim
+        )
+        self.goal_pad_width = 0 if self.actor_has_target_position else path_input_dim
 
         # Register hidden state buffers for LSTM_SRU
         self.register_buffer(
@@ -1010,6 +1073,12 @@ class _ActorCriticSRUExporterSingleCam(nn.Module):
         path_obs = other_obs[..., -self.path_length:]
         other_obs = other_obs[..., :-self.path_length]
         other_obs = other_obs.reshape(-1, self.actor_proprioceptive_input_dim)
+        if self.actor_has_target_position:
+            goal_info = other_obs
+        else:
+            goal_info = torch.cat(
+                [other_obs, torch.zeros_like(other_obs[:, : self.goal_pad_width])], dim=-1
+            )
         local_context = None
         if self.path_context_film_img is not None or self.path_context_film_head is not None:
             local_context = path_obs.reshape(-1, self.path_length)[:, -self.local_path_length :].reshape(
@@ -1026,7 +1095,7 @@ class _ActorCriticSRUExporterSingleCam(nn.Module):
             local_path = local_path.reshape(-1, self.local_path_points, self.path_input_dim)
             # Query token = [proprio before the goal block | this local point]; the token must stay
             # `actor_proprioceptive_input_dim` wide (it shares `info_proj` with the goal query).
-            prefix = other_obs[:, : self.actor_proprioceptive_input_dim - 4]
+            prefix = other_obs[:, : self.near_info_prefix_dim]
             near_local = local_path[:, : self.near_query_points]
             near_info = torch.cat(
                 [
@@ -1044,11 +1113,11 @@ class _ActorCriticSRUExporterSingleCam(nn.Module):
                     ],
                     dim=-1,
                 )
-                image_features = self.attn_image_net(image_obs, other_obs, near_info, far_info)
+                image_features = self.attn_image_net(image_obs, goal_info, near_info, far_info)
             else:
-                image_features = self.attn_image_net(image_obs, other_obs, near_info)
+                image_features = self.attn_image_net(image_obs, goal_info, near_info)
         else:
-            image_features = self.attn_image_net(image_obs, other_obs)
+            image_features = self.attn_image_net(image_obs, goal_info)
 
         if self.path_context_film_img is not None:
             image_features = self.path_context_film_img(image_features, local_context)
@@ -1093,6 +1162,7 @@ class _ActorCriticSRUExporterDualCam(nn.Module):
         'num_image_features', 'actor_proprioceptive_input_dim', 'image_c', 'image_h', 'image_w',
         'path_length', 'num_waypoints', 'path_input_dim', 'near_far_attention', 'local_path_length',
         'local_path_points', 'near_query_points', 'far_query_points',
+        'actor_has_target_position', 'near_info_prefix_dim', 'goal_pad_width',
     ]
 
     def __init__(
@@ -1111,6 +1181,7 @@ class _ActorCriticSRUExporterDualCam(nn.Module):
         near_far_attention: bool = False,
         local_path_points: int = 0,
         near_query_points: int = 0,
+        actor_has_target_position: bool = True,
         path_context_film_img=None,
         path_context_film_head=None,
         normalizer=None,
@@ -1146,6 +1217,13 @@ class _ActorCriticSRUExporterDualCam(nn.Module):
         self.near_query_points = int(near_query_points) if int(near_query_points) > 0 else local_path_points
         self.far_query_points = local_path_points - self.near_query_points
         self.local_path_length = local_path_points * path_input_dim
+        self.actor_has_target_position = bool(actor_has_target_position)
+        self.near_info_prefix_dim = (
+            actor_proprioceptive_input_dim - 4
+            if self.actor_has_target_position
+            else actor_proprioceptive_input_dim
+        )
+        self.goal_pad_width = 0 if self.actor_has_target_position else path_input_dim
 
         # Register hidden state buffers for LSTM_SRU
         self.register_buffer(
@@ -1170,6 +1248,12 @@ class _ActorCriticSRUExporterDualCam(nn.Module):
         path_obs = other_obs[..., -self.path_length:]
         other_obs = other_obs[..., :-self.path_length]
         other_obs = other_obs.reshape(-1, self.actor_proprioceptive_input_dim)
+        if self.actor_has_target_position:
+            goal_info = other_obs
+        else:
+            goal_info = torch.cat(
+                [other_obs, torch.zeros_like(other_obs[:, : self.goal_pad_width])], dim=-1
+            )
         local_context = None
         if self.path_context_film_img is not None or self.path_context_film_head is not None:
             local_context = path_obs.reshape(-1, self.path_length)[:, -self.local_path_length :].reshape(
@@ -1190,7 +1274,7 @@ class _ActorCriticSRUExporterDualCam(nn.Module):
             local_path = local_path.reshape(-1, self.local_path_points, self.path_input_dim)
             # Query token = [proprio before the goal block | this local point]; the token must stay
             # `actor_proprioceptive_input_dim` wide (it shares `info_proj` with the goal query).
-            prefix = other_obs[:, : self.actor_proprioceptive_input_dim - 4]
+            prefix = other_obs[:, : self.near_info_prefix_dim]
             near_local = local_path[:, : self.near_query_points]
             near_info = torch.cat(
                 [
@@ -1208,11 +1292,11 @@ class _ActorCriticSRUExporterDualCam(nn.Module):
                     ],
                     dim=-1,
                 )
-                image_features = self.attn_image_net(image_list, other_obs, near_info, far_info)
+                image_features = self.attn_image_net(image_list, goal_info, near_info, far_info)
             else:
-                image_features = self.attn_image_net(image_list, other_obs, near_info)
+                image_features = self.attn_image_net(image_list, goal_info, near_info)
         else:
-            image_features = self.attn_image_net(image_list, other_obs)
+            image_features = self.attn_image_net(image_list, goal_info)
 
         if self.path_context_film_img is not None:
             image_features = self.path_context_film_img(image_features, local_context)
@@ -1415,6 +1499,7 @@ class _ActorCriticSRUONNXExporterSingleCam(nn.Module):
         near_far_attention: bool = False,
         local_path_points: int = 0,
         near_query_points: int = 0,
+        actor_has_target_position: bool = True,
         path_context_film_img=None,
         path_context_film_head=None,
         normalizer=None,
@@ -1450,6 +1535,13 @@ class _ActorCriticSRUONNXExporterSingleCam(nn.Module):
         self.near_query_points = int(near_query_points) if int(near_query_points) > 0 else local_path_points
         self.far_query_points = local_path_points - self.near_query_points
         self.local_path_length = local_path_points * path_input_dim
+        self.actor_has_target_position = bool(actor_has_target_position)
+        self.near_info_prefix_dim = (
+            actor_proprioceptive_input_dim - 4
+            if self.actor_has_target_position
+            else actor_proprioceptive_input_dim
+        )
+        self.goal_pad_width = 0 if self.actor_has_target_position else path_input_dim
 
     def forward(
         self, observations: torch.Tensor, hidden_state: torch.Tensor, cell_state: torch.Tensor
@@ -1462,6 +1554,12 @@ class _ActorCriticSRUONNXExporterSingleCam(nn.Module):
         path_obs = other_obs[..., -self.path_length:]
         other_obs = other_obs[..., :-self.path_length]
         other_obs = other_obs.reshape(-1, self.actor_proprioceptive_input_dim)
+        if self.actor_has_target_position:
+            goal_info = other_obs
+        else:
+            goal_info = torch.cat(
+                [other_obs, torch.zeros_like(other_obs[:, : self.goal_pad_width])], dim=-1
+            )
         local_context = None
         if self.path_context_film_img is not None or self.path_context_film_head is not None:
             local_context = path_obs.reshape(-1, self.path_length)[:, -self.local_path_length :].reshape(
@@ -1479,7 +1577,7 @@ class _ActorCriticSRUONNXExporterSingleCam(nn.Module):
             local_path = local_path.reshape(-1, self.local_path_points, self.path_input_dim)
             # Query token = [proprio before the goal block | this local point]; the token must stay
             # `actor_proprioceptive_input_dim` wide (it shares `info_proj` with the goal query).
-            prefix = other_obs[:, : self.actor_proprioceptive_input_dim - 4]
+            prefix = other_obs[:, : self.near_info_prefix_dim]
             near_local = local_path[:, : self.near_query_points]
             near_info = torch.cat(
                 [
@@ -1497,11 +1595,11 @@ class _ActorCriticSRUONNXExporterSingleCam(nn.Module):
                     ],
                     dim=-1,
                 )
-                image_features = self.attn_image_net(image_obs, other_obs, near_info, far_info)
+                image_features = self.attn_image_net(image_obs, goal_info, near_info, far_info)
             else:
-                image_features = self.attn_image_net(image_obs, other_obs, near_info)
+                image_features = self.attn_image_net(image_obs, goal_info, near_info)
         else:
-            image_features = self.attn_image_net(image_obs, other_obs)
+            image_features = self.attn_image_net(image_obs, goal_info)
 
         if self.path_context_film_img is not None:
             image_features = self.path_context_film_img(image_features, local_context)
@@ -1554,6 +1652,7 @@ class _ActorCriticSRUONNXExporterDualCam(nn.Module):
         near_far_attention: bool = False,
         local_path_points: int = 0,
         near_query_points: int = 0,
+        actor_has_target_position: bool = True,
         path_context_film_img=None,
         path_context_film_head=None,
         normalizer=None,
@@ -1589,6 +1688,13 @@ class _ActorCriticSRUONNXExporterDualCam(nn.Module):
         self.near_query_points = int(near_query_points) if int(near_query_points) > 0 else local_path_points
         self.far_query_points = local_path_points - self.near_query_points
         self.local_path_length = local_path_points * path_input_dim
+        self.actor_has_target_position = bool(actor_has_target_position)
+        self.near_info_prefix_dim = (
+            actor_proprioceptive_input_dim - 4
+            if self.actor_has_target_position
+            else actor_proprioceptive_input_dim
+        )
+        self.goal_pad_width = 0 if self.actor_has_target_position else path_input_dim
 
     def forward(
         self, observations: torch.Tensor, hidden_state: torch.Tensor, cell_state: torch.Tensor
@@ -1601,6 +1707,12 @@ class _ActorCriticSRUONNXExporterDualCam(nn.Module):
         path_obs = other_obs[..., -self.path_length:]
         other_obs = other_obs[..., :-self.path_length]
         other_obs = other_obs.reshape(-1, self.actor_proprioceptive_input_dim)
+        if self.actor_has_target_position:
+            goal_info = other_obs
+        else:
+            goal_info = torch.cat(
+                [other_obs, torch.zeros_like(other_obs[:, : self.goal_pad_width])], dim=-1
+            )
         local_context = None
         if self.path_context_film_img is not None or self.path_context_film_head is not None:
             local_context = path_obs.reshape(-1, self.path_length)[:, -self.local_path_length :].reshape(
@@ -1621,7 +1733,7 @@ class _ActorCriticSRUONNXExporterDualCam(nn.Module):
             local_path = local_path.reshape(-1, self.local_path_points, self.path_input_dim)
             # Query token = [proprio before the goal block | this local point]; the token must stay
             # `actor_proprioceptive_input_dim` wide (it shares `info_proj` with the goal query).
-            prefix = other_obs[:, : self.actor_proprioceptive_input_dim - 4]
+            prefix = other_obs[:, : self.near_info_prefix_dim]
             near_local = local_path[:, : self.near_query_points]
             near_info = torch.cat(
                 [
@@ -1639,11 +1751,11 @@ class _ActorCriticSRUONNXExporterDualCam(nn.Module):
                     ],
                     dim=-1,
                 )
-                image_features = self.attn_image_net(image_stacked, other_obs, near_info, far_info)
+                image_features = self.attn_image_net(image_stacked, goal_info, near_info, far_info)
             else:
-                image_features = self.attn_image_net(image_stacked, other_obs, near_info)
+                image_features = self.attn_image_net(image_stacked, goal_info, near_info)
         else:
-            image_features = self.attn_image_net(image_stacked, other_obs)
+            image_features = self.attn_image_net(image_stacked, goal_info)
 
         if self.path_context_film_img is not None:
             image_features = self.path_context_film_img(image_features, local_context)

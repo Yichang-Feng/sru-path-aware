@@ -30,8 +30,11 @@ B2W 双轮足机器人的 path-aware 导航 RL 工作区（IsaacLab + rsl_rl/MDP
 ## 2. 其它约定
 
 - 改训练代码前，先用一句话写清 **why / how / risk & rollback**。
+- **新训练优先用 PPO**（2026-12-18 决定）：Go2W path-aware v1.6 用
+  `Isaac-Nav-PPO-Go2W-PathAware-V1p6-v0`（`Go2WNavPPORunnerPathAwareV1p6Cfg`），B2W 用
+  `Isaac-Nav-PPO-B2W-v0`；`*-MDPO-*` 只用于加载/续训旧 checkpoint 或明确标注的对照实验。
 - 单测：`PYTHONPATH="$PWD/sru-navigation-learning:$PWD/sru-navigation-sim" ~/miniforge3/envs/sru-pathaware/bin/python -m pytest sru-navigation-sim/tests -q`
-  （当前 179 条；改奖励/终止/势函数必须新增或更新对应断言，且要验证新断言在旧实现上会失败）。
+  （当前 186 条；改奖励/终止/势函数必须新增或更新对应断言，且要验证新断言在旧实现上会失败）。
 - 训练日志分析走 `skills/sru-training-analysis`；分析阶段不要顺手改训练配置。
 - 不要并发起第二个 Isaac 仿真（24 GB 卡，1046 envs 占 13.6 GB，先启动的会被搞死）。
 - `sru-navigation-sim` 与 `sru-navigation-learning` 的上游是 ETH 的项目；B2W 的改动集中在

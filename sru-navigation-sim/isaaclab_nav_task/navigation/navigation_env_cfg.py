@@ -194,11 +194,13 @@ class ObservationsCfg:
             func=mdp.projected_gravity_delayed, noise=Unoise(n_min=-0.1, n_max=0.1)
         )
         last_action = ObsTerm(func=mdp.last_action)
-        target_position = ObsTerm(
-            func=mdp.generated_commands_reshaped_delayed,
-            params={"command_name": "robot_goal", "flatten": True},
-            noise=DeltaTransformationNoiseCfg(rotation=0.1, translation=0.5, noise_prob=0.1, remove_dist=False),
-        )
+        # 2026-12-18: the actor observation no longer carries `target_position` (goal direction +
+        # log distance). The policy is a local planner follower: its route information comes from
+        # the path terms (global/local path points, whose endpoint compression still supplies the
+        # distance to the goal near the end), and target_position leaked the A* endpoint into both
+        # the cross-attention goal query and the SRU input. The critic keeps target_position (it is
+        # a privileged full-state value estimator). Actor proprio is therefore 12 dims
+        # (vel3 + angvel3 + gravity3 + last_action3).
         target_path = ObsTerm(
             func=mdp.generated_path_reshaped,
             params={"command_name": "robot_goal", "flatten": True},

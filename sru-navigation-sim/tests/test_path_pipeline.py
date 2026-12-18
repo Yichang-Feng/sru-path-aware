@@ -1181,7 +1181,7 @@ def test_b2w_and_go2w_get_identical_v2_layers():
     for cfg in (b2w, go2w):
         path_cfg = cfg.commands.robot_goal.path_cfg
         assert path_cfg.path_pipeline == "v2"
-        assert path_cfg.category_weights == [0.60, 0.25, 0.05, 0.10]
+        assert path_cfg.category_weights == [0.70, 0.30, 0.00, 0.00]
         assert path_cfg.seg_padding_m == pytest.approx(0.31)
         # 2026-12-18: tighten the normal-segment payment gate; the world-path detour gate stays 0.8.
         assert path_cfg.gate_normal_m == pytest.approx(0.5)
@@ -1199,11 +1199,14 @@ def test_b2w_and_go2w_get_identical_v2_layers():
         assert cfg.scene.terrain.max_init_terrain_level == 10
 
         # Observation layout: no `distance_to_path` (removed 2026-12-07); target_path_local
-        # extends the path block (right after target_path).
+        # extends the path block (right after target_path). 2026-12-18: `target_position` is also
+        # removed from the policy group (actor follows the path), kept on the critic.
         for group in (cfg.observations.policy, cfg.observations.critic):
             names = _obs_term_names(group)
             assert "distance_to_path" not in names
             assert names.index("target_path_local") == names.index("target_path") + 1
+        assert "target_position" not in _obs_term_names(cfg.observations.policy)
+        assert "target_position" in _obs_term_names(cfg.observations.critic)
 
         # The path-aware reward set, not each robot's legacy one.
         weights = {n: t.weight for n, t in cfg.rewards.__dict__.items() if hasattr(t, "weight")}
@@ -1396,6 +1399,67 @@ def test_go2w_v1p6_task_is_registered():
     # Viewing helper used for GUI inspection: maze / long stairs / doors only.
     view = gym.spec("Isaac-Nav-MDPO-Go2W-PathAware-V1p6-Play-View-v0")
     assert view.kwargs["env_cfg_entry_point"].__name__ == "Go2WNavigationEnvCfg_PathAwareV1p6_VIEW"
+
+
+def test_go2w_v1p6_ppo_runner_is_registered_and_matches_v1p6_features(monkeypatch):
+    """PPO is the preferred v1.6 runner (2026-12-18); it must keep the MDPO v1.6 env/obs flags."""
+    for var in (
+        "GO2W_NEAR_QUERY_POINTS",
+        "GO2W_PATH_CONTEXT_GATE",
+        "GO2W_NEAR_FAR_ATTENTION",
+        "GO2W_SRULOCAL_FINETUNE",
+        "GO2W_NOISE_STD_FLOOR",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("GO2W_ACTOR_LOCAL_ONLY", "1")
+    import gymnasium as gym
+
+    from isaaclab_nav_task.navigation.config import go2w  # noqa: F401  (registers the tasks)
+    from isaaclab_nav_task.navigation.config.go2w.agents.rsl_rl_cfg import (
+        Go2WNavMDPORunnerPathAwareV1p6Cfg,
+        Go2WNavPPORunnerPathAwareV1p6Cfg,
+    )
+
+    mdpo, ppo = Go2WNavMDPORunnerPathAwareV1p6Cfg(), Go2WNavPPORunnerPathAwareV1p6Cfg()
+    assert ppo.algorithm.class_name == "PPO"
+    assert mdpo.algorithm.class_name == "MDPO"
+    assert ppo.algorithm.schedule == "adaptive", "PPO only implements the adaptive LR schedule"
+    assert ppo.algorithm.value_clip_param == pytest.approx(5.0)
+    assert ppo.algorithm.path_dropout_prob == 0.0
+    assert ppo.algorithm.gamma == pytest.approx(0.999)
+    assert ppo.reward_shifting_value == 0.0
+    assert ppo.policy.to_dict() == mdpo.policy.to_dict()
+
+    for tid in (
+        "Isaac-Nav-PPO-Go2W-PathAware-V1p6-v0",
+        "Isaac-Nav-PPO-Go2W-PathAware-V1p6-Play-v0",
+        "Isaac-Nav-PPO-Go2W-PathAware-V1p6-Play-View-v0",
+    ):
+        spec = gym.spec(tid)
+        assert spec.kwargs["rsl_rl_cfg_entry_point"].__name__ == "Go2WNavPPORunnerPathAwareV1p6Cfg"
+    assert (
+        gym.spec("Isaac-Nav-PPO-Go2W-PathAware-V1p6-v0").kwargs["env_cfg_entry_point"].__name__
+        == "Go2WNavigationEnvCfg_PathAwareV1p6"
+    )
+    assert (
+        gym.spec("Isaac-Nav-PPO-Go2W-PathAware-V1p6-Play-v0").kwargs["env_cfg_entry_point"].__name__
+        == "Go2WNavigationEnvCfg_PathAwareV1p6_PLAY"
+    )
+
+
+def test_go2w_v1p6_ppo_finetune_preset_keeps_fixed_low_lr(monkeypatch):
+    monkeypatch.setenv("GO2W_ACTOR_LOCAL_ONLY", "1")
+    monkeypatch.setenv("GO2W_SRULOCAL_FINETUNE", "1")
+    monkeypatch.delenv("GO2W_NEAR_FAR_ATTENTION", raising=False)
+    from isaaclab_nav_task.navigation.config.go2w.agents.rsl_rl_cfg import (
+        Go2WNavPPORunnerPathAwareV1p6Cfg,
+    )
+
+    cfg = Go2WNavPPORunnerPathAwareV1p6Cfg()
+    assert cfg.algorithm.schedule == "fixed", "adaptive LR could raise a warm-started fine-tune LR"
+    assert cfg.algorithm.learning_rate == pytest.approx(2.0e-4)
+    assert cfg.policy.near_far_attention is False
+    assert cfg.policy.log_std_max == pytest.approx(math.log(0.33))
 
 
 def test_go2w_v1p6_view_task_columns_and_descent():

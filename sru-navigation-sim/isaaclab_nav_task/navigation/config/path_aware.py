@@ -47,15 +47,15 @@ from isaaclab_nav_task.navigation.mdp.navigation.detour_reward import (
 )
 
 # `optimal / mildly_non_optimal / highly_non_optimal / infeasible`.
-# v1.5-F (2026-11-30): `[0.45, 0.25, 0.20, 0.10]` -> `[0.60, 0.25, 0.05, 0.10]`. The deployment
-# contract is "every segment is the globally planned optimum", and `highly_non_optimal` is the one
-# category that is *deliberately* meandering: it runs GBFS with the per-waypoint LOS variant, so the
-# path keeps most of the raw roadmap nodes and reads as a zigzag in playback. 0.20 -> 0.05 keeps a
-# little of that robustness. `infeasible` stays at 0.10: it is the only source of "the path is drawn
-# into a wall", which is what teaches the robot not to trust a blocked segment
-# (`docs/archive/2026-12-07/v1p5_obstacle_plan.md` section 0.3). `mildly_non_optimal` is unchanged - smooth but
-# still longer than optimal.
-DEFAULT_PATH_CATEGORY_WEIGHTS = [0.60, 0.25, 0.05, 0.10]
+# v1.5-F (2026-11-30): `[0.45, 0.25, 0.20, 0.10]` -> `[0.60, 0.25, 0.05, 0.10]`.
+# 2026-12-18 (v1.8-rev22): `[0.60, 0.25, 0.05, 0.10]` -> `[0.70, 0.30, 0.00, 0.00]`. The unseen-blocker
+# curriculum now comes from the physical `episode_prop` blocker (case A + world-path teacher), and the
+# old `infeasible`/`highly_non_optimal` categories were not the only source of invalid paths: an oracle
+# audit measured `world_segment_passable` failures in ALL categories (optimal 46%, mildly 49%, highly
+# 47%, infeasible 45%) because PRM edges did not enforce the 0.31 m clearance checked later. Training
+# now samples only optimal (0.70) and mildly non-optimal (0.30) paths, and PRM sampling/edges enforce
+# `seg_padding_m` clearance so a nominal path is `world_segment_passable` end to end.
+DEFAULT_PATH_CATEGORY_WEIGHTS = [0.70, 0.30, 0.00, 0.00]
 DEFAULT_SEG_PADDING_M = 0.31
 DEFAULT_EPISODE_LENGTH_S = 90.0
 # v1.6: the local path is the *near-field* observation and the source of the image cross-attention
@@ -243,6 +243,9 @@ def apply_path_aware_v2(
     path_cfg.path_pipeline = "v2"
     path_cfg.category_weights = list(category_weights or DEFAULT_PATH_CATEGORY_WEIGHTS)
     path_cfg.seg_padding_m = float(seg_padding_m)
+    # Keep the PRM's node/edge clearance contract in sync with the path-validity check.
+    env_cfg.commands.robot_goal.prm_cfg = copy.deepcopy(env_cfg.commands.robot_goal.prm_cfg)
+    env_cfg.commands.robot_goal.prm_cfg.seg_padding_m = float(seg_padding_m)
     apply_blocker_probability_env(path_cfg)
 
     # --- goal placement (v1.5-F) ------------------------------------------------------
@@ -285,10 +288,13 @@ def apply_path_aware_v2(
     # v1.8 rev 9 (2026-12-07): `distance_to_path` is **not** an observation any more. It is the 3D
     # offset of the base from the planned polyline, and on the robot that number is only as good as
     # the map<->odom alignment (a frame offset showed up as a ~3 m "off path" verdict right after
-    # latching a path). Everything the policy needs about the route is in the 15 global + 5 local
-    # points, which are already expressed in the body frame. The reward and the path gating still
-    # compute the distance internally (`Metrics/robot_goal/distance_to_path` is still logged) -
-    # only its 1-dim observation slot is gone. Proprioceptive block: 3+3+3+3+4 = 16.
+    # latching a path). Everything the policy needs about the route is in the path points, which
+    # are already expressed in the body frame. The reward and the path gating still compute the
+    # distance internally (`Metrics/robot_goal/distance_to_path` is still logged) - only its 1-dim
+    # observation slot is gone.
+    # 2026-12-18: the actor's `target_position` term is removed from the policy group (the critic
+    # keeps it). Actor proprioceptive block is now 3+3+3+3 = 12; the path tokens become the only
+    # cross-attention queries (prefix = full 12-dim proprio, token = prefix + local point 4).
     for group in (env_cfg.observations.policy, env_cfg.observations.critic):
         insert_obs_terms(group, after={"target_path_local": local_path_term()})
 
@@ -356,7 +362,7 @@ def apply_actor_local_only(env_cfg) -> None:
         policy,
         "target_path_local",
         make_local_path_term(with_noise=True, distances_m=ACTOR_LOCAL_DISTANCES_M),
-        after="target_position",
+        after="last_action",
     )
     _set_term(
         critic,

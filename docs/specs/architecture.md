@@ -44,7 +44,7 @@ PYTHONPATH="$PWD/sru-navigation-learning:$PWD/sru-navigation-sim" \
                                             │ 15 个全局点 + 5 个局部点（机体系）
 ┌───────────────────────────────────────────▼───────────────────────────────────────┐
 │ 跟踪层（本仓库训练的 RL 策略，5 Hz）                                               │
-│  观测 [proprio 16 | path 80 | depth 2560] → ActorCriticSRU → 动作 (vx, vy, ω)      │
+│  观测 actor [proprio 12 | path 24/80 | depth 2560] → ActorCriticSRU → 动作 (vx,vy,ω) │
 └───────────────────────────────────────────┬───────────────────────────────────────┘
                                             │ 速度指令（tanh、缩放、一阶低通）
 ┌───────────────────────────────────────────▼───────────────────────────────────────┐
@@ -249,7 +249,7 @@ Mesh，depth 数值与旧相机一致。
 |---|---|---|
 | 出生朝向 | **yaw ∈ (−π, π)** | 故意不做朝向对齐：部署时给不了 |
 | 出生位置 | 0 | 由地形采样决定 |
-| 关节初值 | 默认值 × [0.5, 1.5] | Go2W Paper 关闭（低层需要固定站姿） |
+| 关节复位 | B2W：默认值 × [0.5, 1.5]；Go2W：固定默认站姿（×1.0）+ 关节速度 0（不随机化） | Go2W（DreamWaQ/rl_sar）需要固定站姿；每回合 reset 写回（2026-12-18 修复：此前 `events.reset_robot_joints=None` 会让关节位姿/速度跨回合残留并可能在下一局第 1 步翻倒） |
 | 相机安装误差 | 高度 0.1 m、roll/pitch/yaw ±5° | 每回合 reset |
 | 摩擦 | 静 0.8–1.2，动 0.7–1.0，恢复 0–0.1 | |
 | 外力推 | 每 0.2–5 s，Δv ∈ ±0.5 m/s (x,y) | 训练有、Play 无 |
@@ -275,13 +275,16 @@ Phase/Paper 等旧任务仍是 `"legacy"`，两者不要混。
 
 | 类别 | 权重 | 含义 |
 |---|---:|---|
-| `optimal` | **0.60** | A* 最优 |
-| `mildly_non_optimal` | **0.25** | 轻度绕远（GBFS + 逐点视线平滑） |
-| `highly_non_optimal` | **0.05** | 明显绕远（GBFS + 保守平滑，保留锯齿） |
-| `infeasible` | **0.10** | 路径本身不可行（训练“不要盲从路径”） |
+| `optimal` | **0.70** | A* 最优 |
+| `mildly_non_optimal` | **0.30** | 轻度绕远（GBFS + 逐点视线平滑） |
+| `highly_non_optimal` | **0.00** | 已关闭（2026-12-18，v1.8-rev22） |
+| `infeasible` | **0.00** | 已关闭（2026-12-18，v1.8-rev22） |
 
-`infeasible` 是“路径拐进墙”的唯一训练来源；`highly_non_optimal` 在 v1.5-F 从 0.20 降到
-0.05，因为部署契约是每段全局规划都最优，锯齿只作兜底。
+2026-12-18：`[0.60, 0.25, 0.05, 0.10]` → `[0.70, 0.30, 0.00, 0.00]`，训练只用最优/次优路径。
+原因：unseen-obstacle 课程现在由物理 `episode_prop` blocker（case A + world-path teacher）承担；
+同时 oracle 审计发现 invalid 段并非只来自 `infeasible`（optimal 46% / mildly 49% / highly 47% /
+infeasible 45% 都有 `world_segment_passable` 失败），根因是 PRM/重采样没有遵守 0.31 m 净空口径
+（见 §4.2/§4.3）。
 
 ### 4.2 生成
 
@@ -291,22 +294,30 @@ Phase/Paper 等旧任务仍是 `"legacy"`，两者不要混。
    无掩码的旧环境仍用 `[0, PLATFORM_MAX]` 兜底。掩码在任何 padding 之前快照。
 2. **PRM**：每瓦片 `N = 3000` 个自由样本，`k = 11` 近邻，`padding = 4` 格（0.4 m），
    边的高度差上限 50 单位 = **0.25 m**；门瓦片额外加入门中心线节点并强制配对。
+   **净空口径统一（2026-12-18）**：`sample_free_point` 只采样 `free_mask & ~padding & clearance≥
+   seg_padding_m + 0.5 格` 的节点，`is_traversable(..., check_padding=True)` 额外要求整条线逐格
+   `free` 且 `clearance ≥ seg_padding_m + 0.5 格`（`PrmConfig.seg_padding_m` 由
+   `apply_path_aware_v2` 从 `GlobalPathConfig.seg_padding_m` 同步）。0.5 格（0.05 m）是给后续
+   15 点重采样 Bresenham 重新栅格化的余量，同时保持 0.8 m 门洞（中心 clearance 0.4 m）可通。
 3. **A***（optimal 类）或 **GBFS**（其它类）。PRM 是**稀疏随机图**：窄走廊（1.35 m 楼梯井、
    maze 缝）里可能断连。`GO2W_ASTAR_MODE=prm_only`（默认）禁止网格兜底，只允许 PRM 可搜索的
    episode 启动，用于隔离路径分布实验；`GO2W_ASTAR_MODE=grid_fallback`（显式开启）在 PRM A*
    失败后先跑一次**网格 A* 兜底**（见第 8 条），再决定是否直线兜底。
-4. **视线平滑**：反复用直线替换子段，只要直线仍然 `segment_passable`。
+4. **视线平滑**：反复用直线替换子段，只要直线仍然 `segment_passable`（规划用
+   `seg_padding_m + 0.5 格`）。
 5. **v2 噪声**：在**稀疏点**上加与间隙自适应的高斯噪声（`noise_max_m = 0.35`，
-   `noise_clearance_frac = 0.5`，5 次重采样拒绝），**端点锁定**。
+   `noise_clearance_frac = 0.5`，5 次重采样拒绝），**端点锁定**；候选点对
+   **已更新的左邻点 `noisy[i-1]`** 和右邻点做 `segment_passable` 拒绝采样（2026-12-18 修复：
+   此前对原 `path[i-1]` 校验，相邻两个被移动的路点可形成未校验弦切角）。
 6. **阻塞事件（legacy）**：仅 `GO2W_BLOCKER_MODE=off` 且 `GO2W_INJECT_BLOCKING_EVENT!=0`
    时启用；`block_prob` 0.15 → 0.30 线性爬升。static/prop 模式关闭旧注入，避免混合两种机制。
-7. **重采样 + 高度回填 + 稠密化**：路点重采样到 `num_smooth_points = 15` 后，把每个 in-bounds
-   路点的 z 重新设为所在高度图格的地表高（`snap_path_z_to_heightfield`，2026-12-18）。此前
-   `resample_path` 在稀疏路点之间对 (x,y,z) 线性插值，而 LOS 会把整段楼梯压成一条弦
-   （逐格台阶高差 ≤ `max_height_diff = 0.25 m` 即可通），0.15–0.20 m 台阶上路径 z 会钻入
-   台阶实体、`dir_z` 退化成 ~0.06 的缓坡；回填后路点 z 与地表一致（之后再加 `z_offset =
-   0.5 m`）。随后 `build_dense_path` 重采样成 64 个点，供局部路径观测使用。步骤 6 的注入
-   判断使用回填后的 z，因此楼梯上的 `|dz|` 保护也恢复生效。
+7. **重采样 + 高度回填 + 稠密化**：路点用 `resample_path_preserving_vertices` 重采样到
+   `num_smooth_points = 15`（2026-12-18：保留折线拐点，只按长度细分各段；此前等弧长采样会连接
+   来自不同路段的采样点，把拐角切掉导致 15 点路径出现 clearance <0.31 的 invalid 段；顶点 >
+   15 时才按 `segment_passable` 贪心删点），随后把每个 in-bounds 路点的 z 重新设为所在地表高
+   （`snap_path_z_to_heightfield`，2026-12-18）。`build_dense_path` 也使用顶点保持重采样生成
+   64 点密路径供局部路径观测，避免 64 点弦再切一次拐角。步骤 6 的注入判断使用回填后的 z，
+   因此楼梯上的 `|dz|` 保护也恢复生效。
 8. **A* 失败的处理（v1.8-rev12/rev19）**：`grid_fallback` 模式下，PRM A* 失败后先在 0.1 m 自由格上跑 8 邻接 A*
    （要求 `free_mask & ~padding_mask`、到障碍的 clearance ≥ `seg_padding_m = 0.31 m`、相邻格高度差
    ≤ `max_height_diff`），把格子连通但 PRM 断连的回合救回来，`a_star_failed` 置 False，
@@ -321,8 +332,10 @@ Phase/Paper 等旧任务仍是 `"legacy"`，两者不要混。
 
 ### 4.3 可通行性判定
 
-路径生成/噪声/A* 使用 H_plan 的 `segment_passable`；最终 `compute_segment_masks` 使用 H_world 的
-`world_segment_passable`。因此路径可能是在干净地图上规划、随后穿过物理障碍。
+路径生成/噪声/A* 使用 H_plan 的 `segment_passable`（规划阈值 = `seg_padding_m + 0.5 格`）；最终
+`compute_segment_masks` 使用 H_world 的 `world_segment_passable`（阈值 `seg_padding_m = 0.31`）。
+因此路径可能是在干净地图上规划、随后穿过物理障碍（也有约 2–5% 的规划路径因 15 点重采样仍留
+单个略低于 0.31 的段，由 case-B teacher 局部修复或 `prm_only` 重抽处理）。
 
 `world_segment_passable` 对每一小段：
 
@@ -415,7 +428,7 @@ rev18 把封顶改成两条：
 - **全局路径**：`num_smooth_points = 15` 个点 × 4（机体系单位方向 xyz + **归一化** log 距离）
   = 60 维；
 - **局部路径**：从 `s_track` 起 2 m 内 5 个点（0.4, 0.8, 1.2, 1.6, 2.0 m，不含起点）× 4 = 20 维；
-  距离用 **raw `log(1+d)`**，与 `target_position` 的距离槽位同语义，同时作为图像
+  距离用 **raw `log(1+d)`**，与（critic 保留的）`target_position` 距离槽位同语义，同时作为图像
   cross-attention 的 near query。
 
 ### 4.7 目标落点
@@ -563,16 +576,23 @@ policy 与 critic 两组都用 `concatenate_terms = True`，**顺序即拼接顺
 | 2 | `base_ang_vel` | 3 | ✓ | ✓ | U ±0.1 |
 | 3 | `projected_gravity` | 3 | ✓ | ✓ | U ±0.1 |
 | 4 | `last_action` | 3 | ✓ | ✓ | — |
-| 5 | `target_position`（方向 xyz + log 距离） | 4 | ✓ | ✓ | Δtransform 0.1 rad / 0.5 m / p 0.1 |
+| 5 | `target_position`（方向 xyz + log 距离） | 4 | **✗** | ✓ | Δtransform 0.1 rad / 0.5 m / p 0.1（仅 critic 保留） |
 | 6 | **`target_path`**（15 点全局） | **60** | ✓ | ✓ | Δtransform-path 0.1 rad / 0.5 m / p 0.1 |
 | 7 | **`target_path_local`**（5 点局部 2 m，0.4–2.0 m，不含起点） | **20** | ✓ | ✓ | Δtransform-path 0.05 rad / 0.15 m / p 0.1 |
 | 8 | `time_normalized` | 1 | — | ✓ | — |
 | 9 | `height_scan_critic` | 3136 | — | ✓ | — |
 | 10 | `depth_image` | 2560 | ✓ | ✓ | 深度噪声（仅 policy） |
-| | **合计** | | **2656** | **5793** | |
+| | **合计** | | **2652** | **5793** | |
 
 局部路径同时承担两个职责：PathEncoder 输入（5 个 token）与图像 cross-attention 的 near
-query（每个点一个 query token）。`include_start=False` 避开机器人在零距离处的退化方向。
+query（每个点一个 query token，见 §5.2 的宽度说明）。`include_start=False` 避开机器人在零距离
+处的退化方向。
+
+**2026-12-18：`target_position` 从 actor 观测中移除**（critic 保留）。actor 的 proprio 块从
+16 维变为 **12 维**（`base_lin_vel/ang_vel/projected_gravity/last_action` 各 3）：路径为局部
+跟随任务提供路线信息，而 `target_position` 是 A* 的终点——它此前同时进入 actor 的 goal query
+（`far_attn`）与 SRU 输入（探针：path-aware 模型在 d_goal<1 m 时 goal query 的扰动可达
+Δcmd 0.4–1.3，>2 m 时 ≤0.08）。移除后 actor 观测 2656→2652，SRU 输入 80→76；critic 不变。
 
 > **`distance_to_path` 不再是观测**（v1.8 rev 9，2026-12-07）。它是机器人到折线的 3D 偏移，
 > 实机上只和 map↔odom 对齐一样好（一次 frame 错位让它在刚锁存路径时报了 ~3 m 偏航），
@@ -602,21 +622,25 @@ policy 的 `depth_image` 在立体噪声之后、VAE 编码之前叠加**实机�
 `ActorCriticSRU` 是**按位置切片**的：
 
 ```
-actor  = [proprio 16] [path 80] [image 2560]
-critic = [proprio 16] [path 80] [time 1] [height 3136] [image 2560]
+actor  = [proprio 12] [path 80] [image 2560]        # 2652
+critic = [proprio 16] [path 80] [time 1] [height 3136] [image 2560]   # 5793
 ```
 
-`GO2W_ACTOR_LOCAL_ONLY=1` 时 actor 的布局变成 `[proprio 16] [local path 24] [image 2560]`
-（总数 2600），critic 不变（5793）。`ActorCriticSRU` 用 `path_length`（actor）与
+`GO2W_ACTOR_LOCAL_ONLY=1` 时 actor 的布局变成 `[proprio 12] [local path 24] [image 2560]`
+（总数 2596），critic 不变（5793）。`ActorCriticSRU` 用 `path_length`（actor）与
 `critic_path_length` 两个长度分别切片；PathEncoder 的 `max_len` 也随之不同（6 vs 20）。
+actor 与 critic 的 proprio 现在**故意不等宽**（actor 无 `target_position`，critic 保留 16 维）；
+`ActorCriticSRU` 在构造时按 `actor_proprioceptive_input_dim == critic_proprioceptive_input_dim`
+自动判断 actor 是否保留 goal block（也可显式传 `actor_has_target_position`），不再要求两者相等。
 
-actor proprio 索引：
+actor proprio 索引（非 local-only 布局）：
 
 ```
 0–2 base_lin_vel | 3–5 base_ang_vel | 6–8 projected_gravity | 9–11 last_action
-12–15 target_position
-16–75 target_path (15×4) | 76–95 target_path_local (5×4) | 96–2655 depth_image
+12–71 target_path (15×4) | 72–91 target_path_local (5×4) | 92–2651 depth_image
 ```
+
+`GO2W_ACTOR_LOCAL_ONLY=1` 时：`0–11 proprio | 12–35 local path (6×4) | 36–2595 depth_image`。
 
 - `target_path_local` 必须紧跟 `target_path`（扩展 path 块，最后 5 个点 = 20 维）；
 - 新观测项**不能**直接用 `group.__dict__[...] = ...` 追加——那会落到 `depth_image` 之后，
@@ -624,13 +648,16 @@ actor proprio 索引：
 - 任何维度变化都要同步 `rsl_rl_cfg.py` 的 `path_length`（= 80）、`local_path_points`（= 5）
   与 `image_input_dims` / `height_input_dims`，否则网络断言会报维度不一致。
 
-> **near query 的宽度约束**：near token 与 goal query 共用 `info_proj`，宽度必须等于
-> `actor_proprioceptive_input_dim`（16）。构造方式是
-> `[proprio 前 12 维 | 该局部点的 4 维]`——前缀 = proprio 减去最后 4 个 goal 槽
-> （`ActorCriticSRU.near_info_prefix_dim`）。**不能**把整个 proprio 当前缀，也不要再引入
-> “goal 之前还有一个标量槽”的假设：v1.8 rev 9 之前正是这个假设让 near query 把
-> `target_position.x` 当成了 `distance_to_path`（见 §14）。exporter 里有 4 份独立实现，
-> `test_v16_jit_exporter_reproduces_the_near_query` 用数值对齐把它们钉住。
+> **query token 的宽度约束**（2026-12-18 更新）：所有图像 cross-attention 的 query token
+> 共用 `info_proj`，宽度 = `attn_info_dim = near_info_prefix_dim + path_input_dim`（=16）。
+> - actor 无 `target_position`（当前 path-aware 任务）：`near_info_prefix_dim = proprio 12`，
+>   token = `[proprio 12 | 该局部点的 4 维]`；goal/state query 分支拿同一个 token 布局但后 4 槽
+>   填零（`goal_pad_width = 4`），因此不再有任何目标点信息进入 query 或 SRU 输入；
+> - actor 保留 goal block（旧 checkpoint / 15+5 布局 / Heading 任务，proprio 16）：
+>   `near_info_prefix_dim = proprio - 4 = 12`，goal query = 完整 `proprio 16`，与历史行为逐位一致；
+> - 宽度由 `attn_info_dim` 决定，**不再等于 actor_proprioceptive_input_dim**（后者现在 12）。
+> - 4 个 exporter 里有独立实现，`test_v16_jit_exporter_reproduces_the_near_query` 与
+>   `test_actor_obs_without_target_position_feeds_no_goal_info_to_query_or_sru` 钉住两边一致。
 
 ### 5.3 为什么没有“路径朝向”观测
 
@@ -645,26 +672,31 @@ v1.1 曾讨论加 2 维（1.5 m 处路径的 cos/sin），**被否决**：部署
 
 | # | term | 维度 | policy | critic | 噪声 |
 |---|---|---:|---:|---:|---|
-| 1–5 | proprio（同 §5 表 1–5） | 16 | ✓ | ✓ | 同 §5 |
-| 6 | `target_path`（15 点全局） | 60 | **✗** | ✓ | 仅 policy 侧原本有噪声 |
+| 1–4 | proprio（base_lin_vel/ang_vel/projected_gravity/last_action） | 12（policy）/ 12+4（critic，含 `target_position`） | ✓ | ✓ | 同 §5 |
+| 5 | `target_position` | 4 | **✗** | ✓ | 仅 critic 保留 |
+| 6 | `target_path`（15 点全局） | 60 | **✗** | ✓ | 仅 critic；无噪声 |
 | 7 | `target_path_local` | 24（policy）/ 20（critic） | ✓ | ✓ | policy：6 点非均匀 `[0.4,0.8,1.2,2.0,3.0,4.5] m`，0.05 rad / 0.15 m / p 0.1；**critic：5 点 2 m，无噪声** |
 | 8–10 | time / height / depth | — | — | ✓ / ✓ | 同 §5 |
-| | **合计** | | **2600** | **5793** | |
+| | **合计** | | **2596** | **5793** | |
 
+- actor proprio 索引：`0–11` 本体状态（**无 target_position**）；`12–35` 6 个局部路径点；
+  `36–2595` depth。critic 布局完全不变（5793，含 `target_position`）。
 - actor 的 6 个局部点仍是图像 query 的 6 个 token（`local_path_points = 6`）。默认
   `near_query_points = 0` 时 6 个点全部进单个 near 组；`GO2W_NEAR_QUERY_POINTS=4` 时前 4 个点
   （0.4/0.8/1.2/2.0 m）进 near 组，后 2 个点（3.0/4.5 m）进独立的 far path-query 组
-  （`NearFarPathGroupCrossAttentionFuseModule`，见 §7）。两种模式观测维度不变（2600）；
+  （`NearFarPathGroupCrossAttentionFuseModule`，见 §7）。两种模式观测维度不变（2596）；
   `GO2W_PATH_CONTEXT_GATE=1` 则在 actor 内对 `img_feat` 与 `[sru_h|path_embed]` 施加来自这 6 个
   局部点的零初始化 FiLM 条件化（同样不改变观测维度，见 §7）；默认关闭；
 - actor `PathEncoder.max_len = 6`，critic 仍为 20（`critic_path_length = 80`）；
 - path dropout 的 fallback 锚点按 `local_path_distances_m` 构造（方向 +x，`log(1+d)`）
   （Go2W V1p6 已把 path dropout 置 0，见 §7）；
-- 旧 checkpoint 不兼容（actor 路径切片 80→24、PathEncoder 20→6）；`ActorCriticSRU.export_onnx`
-  的内部 JIT exporter 从模块读取 `path_length`/`num_waypoints`/`local_path_points`，无需额外分支。
+- 旧 checkpoint 不兼容（actor 路径切片 80→24、PathEncoder 20→6；且 2026-12-18 起 actor
+  proprio 16→12 / SRU 输入 80→76）；`ActorCriticSRU.export_onnx` 的内部 JIT/ONNX exporter 从
+  模块读取 `path_length`/`num_waypoints`/`local_path_points` 与 `actor_has_target_position`，
+  无需额外分支。
   **部署侧尚未同步**：`sru-pathaware-deploy/export/export_policy.py` 仍硬编码 `NUM_ACTOR_OBS=2656`、
   `PATH_LENGTH=80`、`LOCAL_PATH_POINTS=5`，`path_obs.py` 固定 2656 维，`ros2/` 与
-  `models/policy_meta.json` 也是旧布局；2600 维的 local-only checkpoint 目前不能直接走该部署链路。
+  `models/policy_meta.json` 也是旧布局；2596 维的 local-only checkpoint 目前不能直接走该部署链路。
 - `GO2W_WORLD_PATH=1`（默认关闭）时 **critic** 的 `target_path` / `target_path_local` 改读
   投放时生成的局部绕行 H_world 参考路径（`WorldPathTracker`，无噪声；非 active 回合回退 nominal）；actor 不变。
 - 依据：离线探针（`docs/reports/go2w_sru_architecture_diagnosis_2026-12-14.md`）显示 actor 的
@@ -718,6 +750,12 @@ B2W 一直是 `[1.5, 1.0, 1.0]`。
 `use_raw_actions = True` 跳过 `scale * a + offset`；`policy_distr_type = "gaussian"`，动作是
 **高斯采样再 squash**，不是 Beta。
 
+**动作状态每回合 reset（2026-12-18）**：`PerceptiveNavigationSE2Action.reset(env_ids)` 由
+`ActionManager.reset` 调用，清零被 reset env 的 raw/processed 导航动作、低通滤波状态
+`_prev_filtered_velocity_commands`、以及低层策略上一拍的 `_low_level_{position,velocity}_actions`
+与其 prev 缓冲（此前 `reset_low_pass_filter` 从未被调用，缓冲跨回合残留）。环境 step 的
+40 个物理步是低层 decimation=4 的整数倍，每步首个物理子步都会重算低层输出。
+
 ---
 
 ## 7. 网络
@@ -726,25 +764,38 @@ B2W 一直是 `[1.5, 1.0, 1.0]`。
 
 ```
                         ┌── depth (64,5,8) ──► NearFarCrossAttentionFuseModule  [actor]
-proprio (16) ───────────┤                        far: 2 头, query = MLP(proprio 16)
-local path (5×4) ───────┤                        near: 2 头, query = MLP([proprio12, wp])
-                        ├── height (64,7,7) ─► CrossAttentionFuseModule(64→64, heads=4, info=proprio)  [critic]
-                        └── 融合后: actor 16+64=80 / critic 16+64+64=144
+proprio (actor 12) ─────┤                        far: 2 头, query = MLP([proprio12, 0×4])（无目标点；旧布局为 proprio16）
+local path (6×4) ───────┤                        near: 2 头, query = MLP([proprio12, wp])
+                        ├── height (64,7,7) ─► CrossAttentionFuseModule(64→64, heads=4, info=critic proprio16)  [critic]
+                        └── 融合后: actor 12+64=76 / critic 16+64+64=144
                                        │
                                   MemorySRU (LSTM-SRU, hidden 512, 1 层)      ← 时序记忆
                                        │ 512
 path (80 = 20 点 × 4) ──► PathEncoder(d_model=32, heads=4, max_len=20) ──► 32 dims
                                        │
               actor : [512 | 32]        = 544 → LinearDropout → MLP [512, 256, 128] → 3
+   （actor proprio 无 target_position：2026-12-18 起 actor proprio=12，SRU 输入=76）
               critic: [512 | 32 | 8]    = 552 → LinearDropout → MLP [512, 256, 128] → 1
                                                               （8 = time 的嵌入）
 ```
 
-- **图像 near/far 头组**（v1.6）：旧 4 头 `cross_attn` 拆成两个 2 头子层。far 组用完整
-  proprio（含最终目标方向与 log 距离）作 query；near 组用本地路径点作 query
-  token（槽位对齐 `[proprio 0:12 | wp 方向 xyz | wp raw log(1+d)]`），两组输出相加。
+- **图像 near/far 头组**（v1.6）：旧 4 头 `cross_attn` 拆成两个 2 头子层。far 组（goal/state
+  query）在有 `target_position` 的旧布局里用完整 proprio 16（含目标方向与 log 距离）作 query；
+  当前 path-aware actor 观测已删掉 `target_position`，该组改喂 `[proprio 12 | 0×4]` 的
+  状态-only token（宽 16，与 near token 同槽位，后 4 槽为零）。near 组用本地路径点作 query
+  token（槽位对齐 `[proprio12 | wp 方向 xyz | wp raw log(1+d)]`），两组输出相加。
   参数是旧权重的切片，`near_pool` 初始化为 mean；**从头训练不需要手术**，`surgery_v1p6.py`
   只在续训旧 checkpoint 时可选。宽度约束见 §5.2。
+- **sru-local 暖启动移植**（2026-12-18，`scripts/surgery_srulocal_path.py`）：把部署版
+  sru-local ONNX（`~sru-local/.../deployment_policies/nav_policy.onnx`，16 proprio + depth，单 4 头
+  `CrossAttentionFuseModule`，无 path）转成当前 local-only actor（`near_far_attention=False`，
+  单 query，actor 2596 维）。因为 actor 观测已删除 `target_position`（4 维），移植时把旧 query/SRU
+  对 `target_position` 的线性依赖折叠成常量伪目标 `t = [dir_xyz, log(1+d)]`（默认正前方 25 m）：
+  `info_proj.0.bias += W[:,12:16] @ t`，SRU `linear_all`/`transform_gate` 丢掉最后 4 列并
+  `bias += W[:,76:80] @ t`；Actor MLP 首层 512→544，32 列 `path_embed` 零初始化；PathEncoder
+  与 critic 从 r3 `model_3998` 拷贝（pe 截成 6 行）。验证：在伪目标下与 sru-local 前向 logits
+  最大差 ~1e-6。搭配 `GO2W_SRULOCAL_FINETUNE=1`（强制单 query、lr 2e-4→2e-5、`log_std` 固定
+  σ=0.33）与 `GO2W_FREEZE_ACTOR_MODULES=attn_image_net,memory_a` 可在低风险下微调。
 - **路径 query 近/远分组**（2026-12-17，opt-in `GO2W_NEAR_QUERY_POINTS=n`）：
   `NearFarPathGroupCrossAttentionFuseModule` 在保留 goal query（`far_attn`）之外，把本地路径
   点拆成 near 组（前 `n` 个点，`near_attn` + `near_pool`）和 far 组（剩余点，
@@ -763,11 +814,11 @@ path (80 = 20 点 × 4) ──► PathEncoder(d_model=32, heads=4, max_len=20) �
   动机：离线探针显示 PathEncoder 编码了 path z（`path_embed` 变化 10–18%）但策略几乎不把
   楼梯高度转化为速度决策（r3 path z 对 vx 贡献 ≤0.03 m/s，model_4000 最多 0.17% 级），而
   depth 视觉又难区分楼梯与障碍；FiLM 给 path 几何直接调制视觉/决策的通路。末层零初始化使
-  开启时与未开启网络在初始化逐位一致；不改变观测维度（仍 2600），旧 checkpoint 不兼容仅
+  开启时与未开启网络在初始化逐位一致；不改变观测维度（仍 2596），旧 checkpoint 不兼容仅
   因新增 FiLM 参数（关闭时无新增参数）。4 个 JIT/ONNX exporter 同步支持。见 §5.4、§11、§14。
 - **路径 dropout**（训练期、actor-only、episode 级）：在算法层把 policy 观测的全局
   路径与局部路径遮掉；局部路径换成前向固定锚点（方向 (1,0,0)、0.4–2.0 m，local-only 布局下为
-  `local_path_distances_m` 的 0.4–4.5 m），本体与目标命令保持不变。被 mask 的观测就是存进
+  `local_path_distances_m` 的 0.4–4.5 m），本体块（12 维）保持不变。被 mask 的观测就是存进
   rollout 的观测，所以 PPO 重算无需额外的 mask 状态。**B2W** 保留 p=0.2；**Go2W PathAwareV2**
   把概率置 0 并保持单 query 模块；**Go2W v1.6 自 2026-12-15 起把概率置 0**（此前继承 B2W
   的 0.2）：dropout 回合整局看不到真实路径而奖励仍按真实路径支付，策略只学到了“没路径→站住”
@@ -784,7 +835,8 @@ path (80 = 20 点 × 4) ──► PathEncoder(d_model=32, heads=4, max_len=20) �
   上界由 §8.3 的日程移动。
 - **目标圈内噪声抑制（v1.8-rev16，rev20 起默认关闭）**：`GO2W_GOAL_NOISE_RADIUS` / `_RAMP` /
   `_MIN`（默认 `0` / `1.5` / `0.05`；设 `_RADIUS=0.8` 开启）在 `act()` 里按观测中的**目标 log
-  距离**缩放 exploration std：半径内 ×`_MIN`，`_RAMP` 外 ×1，中间线性；`act_inference` 完全不改。
+  距离**缩放 exploration std（**2026-12-18 起 actor 观测无 target_position，该特征自动禁用、
+  `_goal_noise_scale` 返回 None**）：半径内 ×`_MIN`，`_RAMP` 外 ×1，中间线性；`act_inference` 完全不改。
   缩放是观测的确定性函数，rollout 与 PPO 更新重建同一分布，log-prob 比值一致。动机：dwell
   要求 3 步 < 0.25 m/s，而训练噪声约 0.55 m/s/步（std 0.37 × 1.5 m/s），连续慢速几乎采不到，
   策略会学出周期均值来对冲；到点抑制噪声让"停住"可学。A/B（500 轮，同起点同 seed，见
@@ -800,13 +852,40 @@ path (80 = 20 点 × 4) ──► PathEncoder(d_model=32, heads=4, max_len=20) �
   是 ~12%），因为它读的是带采样噪声的 rollout。需要时用 `GO2W_GOAL_NOISE_RADIUS=0.8` 显式开启
   （续训实验）。
 
-参数规模（实测，16 维 proprio）：每套 **3.77 M**（3,774,423），MDPO 两套共约 **7.55 M**。
+参数规模（当前 local-only split4、12 维 actor proprio 实测）：每套 **3.78 M**（3,778,807），MDPO 两套共约 **7.56 M**（旧的 16 维 proprio 布局为 3.77 M）。
 其中 LSTM-SRU 约 2.68 M、MLP（两个首层投影 + actor/critic 输出头）约 0.89 M、跨注意力约 0.18 M、
 路径编码器约 0.026 M。
 
 ---
 
 ## 8. 算法
+
+### 8.0 算法选择（2026-12-18 起：优先 PPO）
+
+**今后 Go2W path-aware 新训练优先使用 PPO**（`Isaac-Nav-PPO-Go2W-PathAware-V1p6-v0`，
+`Go2WNavPPORunnerPathAwareV1p6Cfg`，以及对应的 `*-Play-v0` / `*-Play-View-v0`）。MDPO 保留用于
+兼容旧 run/checkpoint 或明确标注的对照实验，不再作为默认训练方式。
+
+依据：SRU 原作加 DML/MDPO 的正则是为了"逼"网络学习较慢的长时程空间记忆（论文 Table 4：SRU 加
+DML 78.9% vs 不加 63.5%）；当前任务的全局路线由外部规划并以 path token 提供，策略只做局部路径
+跟随 + 短时程障碍避让，不需要该正则。MDPO 的结构性代价反而更直接：两个独立 critic 各只看一半
+env 的 rollout（每个 mini-batch 样本减半）、actor 的 KL 互蒸馏梯度绕过 critic 且会把退化的策略
+一起拖住、checkpoint 只保存 `actor_critic_1`、日志指标混合两套策略。
+
+`Go2WNavPPORunnerPathAwareV1p6Cfg` 继承 `Go2WNavMDPORunnerPathAwareV1p6Cfg` 的全部 v1.6 环境/
+观测开关（local-only 6 点路径、near/far 分组、`GO2W_PATH_CONTEXT_GATE`、`GO2W_NEAR_FAR_ATTENTION`、
+`GO2W_SRULOCAL_FINETUNE`、`GO2W_FREEZE_ACTOR_MODULES`、path dropout 0、seed 60、6000 it），只把算法
+换成单 `ActorCriticSRU` 吃全部 env：
+
+| 参数 | PPO v1.6 值 | 说明 |
+|---|---:|---|
+| `value_loss_coef` / `clip_param` / `value_clip_param` | 0.02 / 0.2 / **5.0** | 与 v1.6 MDPO 相同的 critic 自由度 |
+| `gamma` / `lam` / `max_grad_norm` | 0.999 / 0.95 / 1.0 | |
+| `learning_rate` / `schedule` | 1e-3 / **adaptive**（`desired_kl` 0.01） | PPO 只实现 adaptive；其它 schedule 会静默冻结 LR |
+| `entropy_coef` | 0.001（固定） | PPO 无熵退火实现 |
+| `policy.log_std_max` | −0.4（静态，σ 0.67） | PPO 无移动墙面日程；`GO2W_NOISE_STD_FLOOR`/`GO2W_SRULOCAL_FINETUNE` 可覆盖 |
+| `reward_shifting_value` | 0.0 | runner 的 +0.05 平移只在 MDPO 生效 |
+| `GO2W_SRULOCAL_FINETUNE=1` | `schedule="fixed"`，LR 2e-4，σ 0.33 | 防止 adaptive LR 把暖启动微调 LR 抬回 1e-3 |
 
 ### 8.1 MDPO（Meta Distilled Policy Optimization）
 
@@ -819,6 +898,8 @@ loss_i = PPO_loss_i + distill_coef · KL(π_i || π_j)
 - `distill_coef = 0.02`（默认值，B2W 配置未覆盖）；
 - **优化器**：默认 `use_muon=True`，隐藏层权重走 Muon（`SingleDeviceMuonWithAuxAdam`），
   偏置/最后一层/1 维参数走 AdamW；Muon 不可用时自动退回 Adam。学习率日程对两组都生效；
+  2026-12-18 起 `_separate_parameters` / Adam fallback（MDPO 与 PPO 同样）跳过
+  `requires_grad=False` 的参数，供 `GO2W_FREEZE_ACTOR_MODULES` 冻结模块微调使用；
 - 两套策略的 rollout 各自存 `RolloutStorage`，mini-batch 生成器按序列配对；
 - 训练完用 `policy_idx` 选一套做部署/评测。两套之间**不共享参数**，谁更强要自己挑
   （`eval_policy.py --policy_idx`）。
@@ -1144,9 +1225,10 @@ C1 同口径字段定义见 `docs/ops/eval_protocol.md` §4.1。
 相机      : B2W 与 Go2W v1.6 共用 RealSense D435 deploy，64×40，~89.5°×58.6°，16° 下俯 + 3.5° 横滚，
             离地 0.498 m，深度 0.15–10 m（B2W offset z −0.252，Go2W +0.098）
 高度扫描  : 10×10 m @ 0.2 m (51×51) → 64×7×7，仅 critic
-观测      : actor 2656 = 16 + 80 + 2560 | critic 5793 = 16 + 80 + 1 + 3136 + 2560
+观测      : actor 2652 = 12 + 80 + 2560（无 target_position）| critic 5793 = 16 + 80 + 1 + 3136 + 2560
             path 80 = 15 全局点 + 5 局部点（2 m, 0.4–2.0 m, raw log 距离）
-            GO2W_ACTOR_LOCAL_ONLY=1：actor 2600 = 16 + 24 + 2560（6 点 0.4–4.5 m），critic 仍 5793
+            GO2W_ACTOR_LOCAL_ONLY=1：actor 2596 = 12 + 24 + 2560（6 点 0.4–4.5 m），critic 仍 5793
+            actor query 宽 16 = [proprio12 | local point4]；far/goal query = [proprio12 | 0×4]
             可选 GO2W_NEAR_QUERY_POINTS=4：近组 0.4–2.0 m（4 点）/远组 3.0–4.5 m（2 点）分别 attention+pool
             可选 GO2W_PATH_CONTEXT_GATE=1：local path 几何经零初始化 FiLM 调制 img_feat 与 544 维 head 输入
 动作      : tanh → ×[1.5,1,1] → EMA(α~U(.1,.6)) → (vx,vy,ω)
@@ -1160,11 +1242,13 @@ Go2W v1.6 : runner 与 B2W 完全相同（seed 60, 6000 it）| env 与 B2W 统�
             door 组按 0°→16° 重投影；1 帧/秒 = advance_every_steps 5
 低层      : Go2W = rl_sar robot_lab（Kp 20 / Kd 0.5，0.5/0.8/−1.5 @0.38 m）
             B2W = policy_b2w_new_2.pt（腿 scale 0.5 / 轮 5.0）
-算法      : MDPO ×2, distill 0.02 | PPO clip .2 / value clip 5.0 | γ .999 / λ .95
+算法      : 优先 PPO（Go2W v1.6：单 ActorCriticSRU，clip .2 / value clip 5.0 / γ .999 / λ .95 /
+            LR 1e-3 adaptive desired_kl .01 / σ 上界 −0.4 静态 / entropy .001 固定 / 无 reward shift）
+            MDPO（保留兼容旧 checkpoint）：×2, distill 0.02 | clip .2 / value clip 5.0 | γ .999 / λ .95
             LR 1e-3→1e-4 (cosine) | entropy .001→0 (hold 400, span 2600)
             σ 上界 −0.4（保持到 300）→ −0.6 @2200 → −1.0 @3600 → −1.386 @5500（续训尾段）
-路径      : 类别 [.60,.25,.05,.10] | PRM N=3000, k=11, padding 4 格 | seg padding 0.31 m
-            门 0.8 / 1.2 / max(1.6,·) | 记账 SYNC 1.0 m/步, CONT_TOL 0.5, PAY_CAP 1.5,
+路径      : 类别 [.70,.30,0,0]（仅 optimal/mildly）| PRM N=3000, k=11, padding 4 格；节点/边 clearance ≥ seg_padding+0.05 m | seg padding 0.31 m
+            门 0.5 / 1.2 / max(1.6,·)（world-path 0.8）| 记账 SYNC 1.0 m/步, CONT_TOL 0.5, PAY_CAP 1.5,
             付款：投影>2×本体位移时封顶 1.5×位移+0.02 | jump≤累计绕行位移+0.1（rev18）
 驻留门槛  : B2W 8 步 | Go2W v1.6 训练 GO2W_DWELL_STEPS（当前 3），Play 固定 3
 训练规模  : 1046 envs ≈ 13.6 GB 显存（phase4 含相机实测约 16.8 GiB；24 GB 卡上不要并发第二个 sim）
@@ -1189,27 +1273,51 @@ Go2W v1.6 : runner 与 B2W 完全相同（seed 60, 6000 it）| env 与 B2W 统�
 | `GO2W_BLOCKER_PROB_START` / `_END` / `_CURRICULUM_ITERS` | 覆盖 path cfg 的 `block_prob_start/end/ramp_iters`（旧注入 + episode_prop 共用；强制评测常设 `1/1/1`） | 否 |
 | `GO2W_STATIC_BLOCKER_PROB` / `_COUNT_MIN` / `_COUNT_MAX` | `static_terrain` 模式的静态盲区 blocker 投放概率（默认 0.5）与每块数量（默认 1–3） | 否 |
 | `GO2W_INJECT_BLOCKING_EVENT` | 旧注入事件开关（默认 `1`）；`GO2W_BLOCKER_MODE != off` 时强制关闭 | 否 |
-| `GO2W_ACTOR_LOCAL_ONLY` | actor 改用 6 点非均匀局部路径 0.4–4.5 m、删全局 15 点（2600 维）；默认 `0`。训练/Play/eval 必须一致，旧 checkpoint 不兼容 | 否 |
+| `GO2W_ACTOR_LOCAL_ONLY` | actor 改用 6 点非均匀局部路径 0.4–4.5 m、删全局 15 点（2596 维，proprio 12）；默认 `0`。训练/Play/eval 必须一致，旧 checkpoint 不兼容 | 否 |
 | `GO2W_NEAR_QUERY_POINTS` | actor-local-only 下把 6 个局部路径 query 拆成 near/far 两组：设 `4` 时 near=0.4/0.8/1.2/2.0 m、far=3.0/4.5 m，各自 attention+pool；默认未设/`0`=旧的单 near 组（旧 checkpoint 兼容） | 否 |
 | `GO2W_PATH_CONTEXT_GATE` | 启用 `PathContextFiLM`（`path_context_gate=True`）：local path 原始几何分别 FiLM 调制 `img_feat`（64）与 pre-MLP `[sru_h\|path_embed]`（544），零初始化恒等；默认未设/`0` 关闭（旧 checkpoint 兼容），要求 `local_path_points > 0` | 否 |
+| `GO2W_NEAR_FAR_ATTENTION` | 显式覆盖 V1p6 actor 是否使用 near/far 2+2 头组（`0/1`）；默认继承 B2W 的 `true`；sru-local 移植 checkpoint（单 4 头）必须设 `0` | 否 |
+| `GO2W_SRULOCAL_FINETUNE` | V1p6 的 sru-local 暖启动预设：强制 `near_far_attention=False`、LR `2e-4→2e-5`、`log_std` 固定 σ=0.33（`log_std_schedule=fixed`、关闭尾段）；用于 `surgery_srulocal_path.py` 产出的 checkpoint | 否 |
+| `GO2W_FREEZE_ACTOR_MODULES` | 逗号分隔的 `ActorCriticSRU` actor 模块名（如 `attn_image_net,memory_a`），初始化后把这些模块所有参数 `requires_grad=False`；优化器不再更新它们；用于保留 sru-local 视觉/SRU 避障表征 | 否 |
 | `GO2W_WORLD_PATH` | prop + case B invalid 回合的 critic 路径观测与 progress/deviation/heading 奖励改读 `WorldPathTracker` 局部绕行 H_world 参考路径；默认 `0`（见 §4.8） | 否 |
 | `GO2W_DETOUR_PROGRESS_WEIGHT` | 可选额外 `detour_path_progress` 奖励权重（每米；仅 world-path active 回合）；默认未设=0（见 §4.8、§9.1） | 否 |
 | `GO2W_BLOCKER_SIZES` | episode_prop blocker 底面边长尺寸类（逗号分隔米），默认 `0.2,0.35,0.5,0.6,0.8,1.2,1.6,2.0`；高度按 ×4/3 比例，每局均匀抽一类（见 §3.1） | 否 |
 
 ### 11.1 训练与评测命令
 
+> 2026-12-18 起新训练优先使用 **PPO**（§8.0）。Go2W v1.6 用
+> `Isaac-Nav-PPO-Go2W-PathAware-V1p6-v0` / `*-Play-v0` / `*-Play-View-v0`；B2W 用
+> `Isaac-Nav-PPO-B2W-v0` / `*-Play-v0`。`*-MDPO-*` 任务保留用于加载/续训旧 checkpoint 或对照实验。
+
 ```bash
-cd /home/yichangfeng/sru-path-aware && ./train_b2w_pathaware.sh --task Isaac-Nav-MDPO-B2W-v0 --num_envs 1046 --max_iterations 4000 --seed 60 --run_name b2w_pathfix_v1p3 --headless --no_debug_vis
+cd /home/yichangfeng/sru-path-aware && ./train_b2w_pathaware.sh --task Isaac-Nav-PPO-B2W-v0 --num_envs 1046 --max_iterations 4000 --seed 60 --run_name b2w_pathfix_v1p3 --headless --no_debug_vis
 ```
 
 ```bash
-cd /home/yichangfeng/sru-path-aware && PYTHONPATH="$PWD/sru-navigation-learning:$PWD/sru-navigation-sim" ~/miniforge3/envs/sru-pathaware/bin/python sru-navigation-sim/scripts/eval_policy.py --task Isaac-Nav-MDPO-B2W-Play-v0 --checkpoint <run>/model_3999.pt --episodes 200 --out docs/evals/<name>.md
+cd /home/yichangfeng/sru-path-aware && PYTHONPATH="$PWD/sru-navigation-learning:$PWD/sru-navigation-sim" ~/miniforge3/envs/sru-pathaware/bin/python sru-navigation-sim/scripts/eval_policy.py --task Isaac-Nav-PPO-B2W-Play-v0 --checkpoint <run>/model_3999.pt --episodes 200 --out docs/evals/<name>.md
 ```
 
 日志分析：
 
 ```bash
 python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> --windows 0-150,150-300,300-600
+```
+
+sru-local 暖启动 + path encoder 微调（2026-12-18 新增；优先 PPO task）：
+
+```bash
+# 1) 生成 warm-start checkpoint（需 ~/sru-local 的 nav_policy.onnx 与 r3 model_3998.pt）
+PYTHONPATH="$PWD/sru-navigation-learning:$PWD/sru-navigation-sim" \
+  ~/miniforge3/envs/sru-pathaware/bin/python scripts/surgery_srulocal_path.py \
+  --output IsaacLab/logs/rsl_rl/go2w_navigation_mdpo_pathaware_v1p6/srulocal_path_init/model_0.pt
+# 2) 冻结视觉 attention/SRU 微调 path encoder + MLP（PPO；预设自动把 schedule 固定为固定 LR）
+GO2W_ACTOR_LOCAL_ONLY=1 GO2W_SRULOCAL_FINETUNE=1 \
+GO2W_FREEZE_ACTOR_MODULES=attn_image_net,memory_a \
+GO2W_DWELL_STEPS=3 GO2W_STAIR_STEP_MIN=0.10 GO2W_STAIR_STEP_MAX=0.12 WANDB_MODE=offline \
+./train_go2w_pathaware.sh --task Isaac-Nav-PPO-Go2W-PathAware-V1p6-v0 \
+  --num_envs 1046 --max_iterations 4000 --seed 60 --run_name srulocal_path_ft_freeze_4000 \
+  --headless --no_debug_vis --warm_start \
+  --load_run '.*srulocal_path_init' --load_checkpoint 'model_0.pt'
 ```
 
 ---
@@ -1350,4 +1458,9 @@ python3 skills/sru-training-analysis/scripts/analyze_rsl_rl_events.py <run_dir> 
 | **Split path query tokens into near/far groups** | 工作区（未提交） | 离线探针显示 2 m 可区分楼梯/障碍而 3–4.5 m 融合特征 cosine 0.93–0.99，且旧 6-token near_pool 中 4.5 m token 占 16–23% 贡献。新增 `NearFarPathGroupCrossAttentionFuseModule`（保留 goal `far_attn`；near 组前 n 个局部点 + `near_attn`/`near_pool`；far 组剩余点 + 独立 `far_path_attn`/`far_path_pool`；三组相加）；`rl_cfg.py`/`ActorCriticSRU` 新增 `near_query_points`，Go2W runner 在 actor-local-only 下读取 `GO2W_NEAR_QUERY_POINTS`（默认 0 兼容旧 checkpoint；4 启用 4+2 分组）；4 个 JIT/ONNX exporter 与 eval `--ablate_attn` 同步支持；新增 `scripts/surgery_path_query_split.py` 将旧 model_4000 严格转换为 split4（初始输出与旧网络一致，optimizer 丢弃）。新增 3 条单测，全量 173 条通过。见 §5.4、§7、§11 |
 
 | **Path-context FiLM gate** | 分支 `exp/go2w-path-context-gate`（本次） | 针对 r3 model_3998 / model_4000 梯级与障碍混淆、path z 编码但不被 MLP 使用的探针结论，新增 `PathContextFiLM`（`attention.py`，零初始化末层、tanh 有界 gamma、恒等起步）；`ActorCriticSRU` 新增 `path_context_gate`，用局部路径 24 维（local_path_points×4）通过两个 FiLM MLP 调制融合图像特征与 `[sru_h\|path_embed]`；`rl_cfg.py` 与 Go2W V1p6 runner 读取 `GO2W_PATH_CONTEXT_GATE=1`（默认关闭，要求 local_path_points>0）；4 个 JIT/ONNX exporter 同步；`process_actor_input` 在 batch/unpad 模式同时支持 image/head 调制。新增 4 条单测（FiLM 零初始化恒等/context 敏感、env 配置与校验、FiLM 开启旧权重恒等与 path-z 改变动作、JIT/ONNX wrapper 一致），全量 177 条通过。见 §5.4、§7、§11 |
-| **Path z heightfill + horizontal reward distance + tighter deviation/gate** | 工作区（未提交，2026-12-18） | 1) `GlobalPath._find_path_v2` 在 15 点重采样后调用 `snap_path_z_to_heightfield`，用高度图重填路点 z（修复 LOS 弦插值导致的路径钻入台阶 / `dir_z` 变缓坡，注入 guard 也重新生效）；2) `_v2_path_metrics_legacy/_detour` 的投影 `t`、`d_glob` 改为机体系 xy 水平距离（3D `seg_lens` 保留，爬升仍计费），修复楼梯上 3D z 失配吃掉付款门/误罚偏离；3) `path_deviation_penalty` corridor 1.5 → 0.5 m（绕行由 relax 豁免 + detour 奖励承担）；4) `GlobalPathConfig.gate_normal_m` 0.8 → 0.5 m，新增 `gate_world_path_m = 0.8 m` 供 `WorldPathTracker` 使用；5) `_update_path_marker` 用 `vec_to_quat(seg_vecs)` 做 3D 朝向（修复楼梯段水平立方体看起来断裂/穿台阶）。单测新增 2 条（水平距离不受 z 偏移影响；台阶地形路点 z 等于高度图），更新 gate/corridor 断言，全量 179 条通过；新断言在旧实现上失败已验证。见 §4.2、§4.4、§4.5、§4.8、§9.1、§9.6 |
+| **Path z heightfill + horizontal reward distance + tighter deviation/gate** | `6d05536` | 1) `GlobalPath._find_path_v2` 在 15 点重采样后调用 `snap_path_z_to_heightfield`，用高度图重填路点 z（修复 LOS 弦插值导致的路径钻入台阶 / `dir_z` 变缓坡，注入 guard 也重新生效）；2) `_v2_path_metrics_legacy/_detour` 的投影 `t`、`d_glob` 改为机体系 xy 水平距离（3D `seg_lens` 保留，爬升仍计费），修复楼梯上 3D z 失配吃掉付款门/误罚偏离；3) `path_deviation_penalty` corridor 1.5 → 0.5 m（绕行由 relax 豁免 + detour 奖励承担）；4) `GlobalPathConfig.gate_normal_m` 0.8 → 0.5 m，新增 `gate_world_path_m = 0.8 m` 供 `WorldPathTracker` 使用；5) `_update_path_marker` 用 `vec_to_quat(seg_vecs)` 做 3D 朝向（修复楼梯段水平立方体看起来断裂/穿台阶）。单测新增 2 条（水平距离不受 z 偏移影响；台阶地形路点 z 等于高度图），更新 gate/corridor 断言，全量 179 条通过；新断言在旧实现上失败已验证。见 §4.2、§4.4、§4.5、§4.8、§9.1、§9.6 |
+| **Actor observation drops target_position** | 工作区（未提交，2026-12-18） | `navigation_env_cfg.py::ObservationsCfg.PolicyCfg` 删除 `target_position`（critic 保留）；actor proprio 16→12（vel/angvel/gravity/last_action 各 3），`apply_actor_local_only` 把局部路径锚点改到 `last_action` 之后。`ActorCriticSRU`：按 actor/critic proprio 维度自动判定 `actor_has_target_position`（或显式传入），不再断言两者相等；`near_info_prefix_dim` = actor 全部 12 维、`attn_info_dim` = prefix + 4 = 16；无目标点时 goal query 分支用 `[proprio12 \| 0×4]` 零填充同宽 token；SRU 输入 80→76；actor 观测 2656→2652、local-only 2600→2596；`_goal_noise_scale` 在无目标点时禁用；4 个 JIT/ONNX exporter 同步 `actor_has_target_position`/prefix/pad。单测更新 B2W/Go2W 观测项与 2652/2596/12 维度，新增 `test_actor_obs_without_target_position_feeds_no_goal_info_to_query_or_sru`（验证 query 第 4 槽为零、SRU 输入 76 维），全量 180 条通过；新断言在旧实现上失败已验证。见 §5、§5.2、§5.4、§7、§11 |
+| **sru-local → path-aware warm-start & fine-tune guards** | 工作区（未提交，2026-12-18） | 新增 `scripts/surgery_srulocal_path.py`：从 sru-local ONNX（16 proprio+depth、单 4-head cross-attn）构造 `near_far_attention=False` 的 2596 维 path-aware actor；把删除的 `target_position` 4 维折叠成常量伪目标 bias（默认正前方 25 m），SRU 输入权重丢 4 列 + bias 折叠，MLP 首层 512→544 且 32 维 path 列零初始化，PathEncoder/critic 从 `model_3998.pt` 拷贝（pe 截 6 行），初始前向与 sru-local（固定伪目标）最大 logits 差 ~1e-6。`ActorCriticSRU` 读取 `GO2W_FREEZE_ACTOR_MODULES` 冻结指定 actor 模块；MDPO/PPO 优化器分割/Adam 跳过 `requires_grad=False` 参数；`Go2WNavMDPORunnerPathAwareV1p6Cfg` 增加 `GO2W_NEAR_FAR_ATTENTION` 覆盖与 `GO2W_SRULOCAL_FINETUNE` 预设（单 query、lr 2e-4→2e-5、固定 σ=0.33）。新增 `test_srulocal_finetune.py` 4 条单测（冻结标记/优化器排除/非法模块、preset、attention 覆盖），全量 184 条通过；32 envs 2 iter smoke 与冻结参数逐位不变验证通过。见 §5、§7、§8.1、§11 |
+| **今后优先 PPO（Go2W v1.6 PPO runner/tasks）** | 工作区（未提交，2026-12-18） | 新增 `Go2WNavPPORunnerPathAwareV1p6Cfg`（继承 V1p6 MDPO cfg 的环境/观测开关：local-only 6 点、split near/far、`GO2W_PATH_CONTEXT_GATE`、`GO2W_NEAR_FAR_ATTENTION`、`GO2W_SRULOCAL_FINETUNE`、`GO2W_FREEZE_ACTOR_MODULES`、path dropout 0；算法换成单策略 PPO：value_clip 5.0 / clip 0.2 / γ 0.999 / λ 0.95 / LR 1e-3 adaptive desired_kl 0.01 / log_std 静态上界 −0.4 / entropy 0.001 固定 / reward shift 0；finetune 预设把 schedule 固定为 fixed 保持 LR 2e-4）并注册 `Isaac-Nav-PPO-Go2W-PathAware-V1p6-{v0,Play-v0,Play-View-v0}`。`*-MDPO-*` 任务保留兼容旧 checkpoint/对照；同步 §8.0、§11、§11.1、README、CLAUDE.md。新增 2 条单测（PPO v1.6 cfg/任务注册且 policy 特征与 MDPO v1.6 相同；finetune 预设固定 LR），全量 186 条通过。见 §8.0、§11 |
+| **Go2W 回合 reset 恢复关节与动作状态** | 工作区（未提交，2026-12-18） | `go2w/navigation_env_cfg.py` 新增 `_set_fixed_stance_joint_reset`：Go2W 基类 / Paper / Heading 三个配置不再把 `events.reset_robot_joints` 置 None，而是保留 `reset_joints_by_scale` 并固定 `position_range=(1.0, 1.0)`、`velocity_range=(0.0, 0.0)`（每回合恢复默认站姿+零速、不随机化）；`navigation_se2_actions.py` 新增 `reset(env_ids)`，在 `ActionManager.reset` 时清零 raw/processed 导航动作、低通滤波状态和低层动作缓冲（替代此前从未调用的 `reset_low_pass_filter`）。动机：IsaacLab `Articulation.reset` 只重置 actuator/wrench，Go2W 之前关节状态跨回合残留，实测 env 创建后首回合部分环境关节带 ~10–20 rad/s、零指令第 1 步翻倒（roll 84°），12-env 零指令对照修前 3 局 step-1 翻倒 → 修后 0 局；maze 100 局 oracle 对照 SR 0.79→0.82、step-1 翻倒 1→0。新增 `tests/test_go2w_reset.py` 2 条单测（Go2W 配置固定站姿 reset；action reset 清零缓冲），全量 188 条通过。见 §3.3、§6 |
+| **取消 invalid/highly 路径类别 + PRM/重采样净空口径统一** | 工作区（未提交，2026-12-18） | `config/path_aware.py`：`DEFAULT_PATH_CATEGORY_WEIGHTS` `[0.60,0.25,0.05,0.10]` → `[0.70,0.30,0.00,0.00]`（训练只用 optimal + mildly_non_optimal；unseen obstacle 由 episode_prop blocker 承担）；`apply_path_aware_v2` 把 `seg_padding_m` 同步到 `robot_goal.prm_cfg`。`prm.py`：`PrmConfig` 新增 `seg_padding_m`；`sample_free_point` 与 `is_traversable(check_padding=True)` 要求逐格 free 且 clearance ≥ `seg_padding_m + 0.5 格`（给 15 点重采样栅格化留 0.05 m 余量，同时 0.8 m 门洞仍可通）。`path_generator.py`：`add_shaped_noise_to_path` 改为对已更新的 `noisy[i-1]` 校验（修相邻移动点未校验弦）；新增 `resample_path_preserving_vertices`（保留拐点、按长度细分）用于 v2 15 点路径与 64 点 dense path，消除等弧长重采样切角导致的 clearance 失效。探针（`scripts/probe_case_b_repair.py`，blockers 关闭，24 envs×10 rounds=240 局）：invalid nominal 131→30（12.5%），其中 14 为 PRM A* 失败（training `prm_only` 会重抽），其余 16 全部被 case-B 修复；`prm_only` 实测 192 局 invalid 10 局全部 case-B 修复、0 未修复、0 A* 失败进 rollout。单测更新权重断言，全量 188 条通过。见 §4.1、§4.2、§4.3、§11 |

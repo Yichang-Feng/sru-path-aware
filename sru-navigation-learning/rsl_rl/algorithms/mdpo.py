@@ -227,7 +227,11 @@ class MDPO:
         else:
             if use_muon and not MUON_AVAILABLE:
                 print("[MDPO] Warning: Muon requested but not available. Falling back to Adam.")
-            optimizer = torch.optim.Adam(actor_critic.parameters(), lr=learning_rate, weight_decay=self.weight_decay)
+            optimizer = torch.optim.Adam(
+                [p for p in actor_critic.parameters() if p.requires_grad],
+                lr=learning_rate,
+                weight_decay=self.weight_decay,
+            )
             print("[MDPO] Using Adam optimizer")
         return optimizer
 
@@ -244,8 +248,11 @@ class MDPO:
         last_actor_layer = self._find_last_linear_layer(actor_critic, "actor")
         last_critic_layer = self._find_last_linear_layer(actor_critic, "critic")
 
-        # Separate parameters
+        # Separate parameters (frozen parameters are excluded: the Muon step calls
+        # `muon_update(p.grad)` which cannot take None).
         for param in actor_critic.parameters():
+            if not param.requires_grad:
+                continue
             if param.ndim >= 2:
                 is_last_layer = (
                     (last_actor_layer is not None and param is last_actor_layer.weight)

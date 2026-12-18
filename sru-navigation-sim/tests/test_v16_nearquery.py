@@ -80,31 +80,42 @@ def test_v16_b2w_observation_term_is_2m5_points():
     from isaaclab_nav_task.navigation.config.b2w.navigation_env_cfg import B2WNavigationEnvCfg
 
     # The proprioceptive block, in concatenation order, with the dimension each term emits.
-    # v1.8 rev 9 (2026-12-07): `distance_to_path` is no longer an observation - the neural
-    # inputs are the path points, the goal and the body state, nothing else.
-    proprio_terms = {
+    # v1.8 rev 9 (2026-12-07): `distance_to_path` is no longer an observation.
+    # 2026-12-18: the policy (actor) no longer carries `target_position`; the critic keeps it.
+    policy_proprio_terms = {
         "base_lin_vel": 3,
         "base_ang_vel": 3,
         "projected_gravity": 3,
         "last_action": 3,
+    }
+    critic_proprio_terms = {
+        **policy_proprio_terms,
         "target_position": 4,
     }
     env_cfg = B2WNavigationEnvCfg()
-    for group in (env_cfg.observations.policy, env_cfg.observations.critic):
+    for group, expected_terms in (
+        (env_cfg.observations.policy, policy_proprio_terms),
+        (env_cfg.observations.critic, critic_proprio_terms),
+    ):
         # `ObservationManager` enumerates `group.__dict__`, which also holds the group flags; keep
         # only the term entries, whose order is the concatenation order.
         names = [n for n, v in group.__dict__.items() if hasattr(v, "func")]
         assert "distance_to_path" not in names
         assert names.index("target_path_local") == names.index("target_path") + 1
-        # The proprio terms must be exactly this prefix, in this order, so the model can slice the
-        # goal block off the end and hand the rest to the near query.
-        assert names[: len(proprio_terms)] == list(proprio_terms)
+        # The proprio terms must be exactly this prefix, in this order.
+        assert names[: len(expected_terms)] == list(expected_terms)
         term = group.__dict__["target_path_local"]
         assert term.params["horizon_m"] == pytest.approx(2.0)
         assert term.params["num_points"] == 5
         assert term.params["include_start"] is False
         assert term.params["raw_log_distance"] is True
         assert term.noise.translation == pytest.approx(0.15)
+    assert "target_position" not in [
+        n for n, v in env_cfg.observations.policy.__dict__.items() if hasattr(v, "func")
+    ]
+    assert "target_position" in [
+        n for n, v in env_cfg.observations.critic.__dict__.items() if hasattr(v, "func")
+    ]
 
     agent_cfg = B2WNavMDPORunnerCfg()
     assert agent_cfg.policy.path_length == 80
@@ -112,16 +123,16 @@ def test_v16_b2w_observation_term_is_2m5_points():
     assert agent_cfg.policy.local_path_points == 5
     assert agent_cfg.algorithm.path_dropout_prob == pytest.approx(0.2)
 
-    # The model's near-query slice must be derived from that same order: its prefix is the proprio
-    # block minus the four goal slots, and prefix + one local point is the token width the shared
-    # `info_proj` expects. This is the assertion whose absence let the old `proprio - 5` index
-    # silently read `target_position.x` as `distance_to_path`.
+    # Actor and critic proprioceptive dims now differ: actor 12, critic 16. The actor query token
+    # is the full 12-dim proprio plus one local path point (16 wide, matching `info_proj`), and the
+    # goal query branch gets the same 16-wide token with the 4 path-point slots zeroed.
     from rsl_rl.modules import ActorCriticSRU
 
-    proprio_dim = sum(proprio_terms.values())
+    actor_proprio_dim = sum(policy_proprio_terms.values())
+    critic_proprio_dim = sum(critic_proprio_terms.values())
     model = ActorCriticSRU(
-        num_actor_obs=proprio_dim + 80 + 2560,
-        num_critic_obs=proprio_dim + 80 + 1 + 3136 + 2560,
+        num_actor_obs=actor_proprio_dim + 80 + 2560,
+        num_critic_obs=critic_proprio_dim + 80 + 1 + 3136 + 2560,
         num_actions=3,
         actor_hidden_dims=[64, 32],
         critic_hidden_dims=[64, 32],
@@ -136,9 +147,12 @@ def test_v16_b2w_observation_term_is_2m5_points():
         log_std_min=-2.5,
         log_std_max=0.1,
     )
-    assert model.actor_proprioceptive_input_dim == proprio_dim == 16
-    assert model.near_info_prefix_dim == proprio_dim - 4 == 12
-    assert model.near_info_prefix_dim + model.path_input_dim == proprio_dim
+    assert model.actor_proprioceptive_input_dim == actor_proprio_dim == 12
+    assert model.critic_proprioceptive_input_dim == critic_proprio_dim == 16
+    assert model.actor_has_target_position is False
+    assert model.near_info_prefix_dim == actor_proprio_dim == 12
+    assert model.attn_info_dim == model.near_info_prefix_dim + model.path_input_dim == 16
+    assert model.goal_pad_width == 4
 
 
 # ---------------------------------------------------------------------------
@@ -206,7 +220,7 @@ def make_actor(near_far: bool = True):
     from rsl_rl.modules.actor_critic_sru import ActorCriticSRU
 
     return ActorCriticSRU(
-        num_actor_obs=2656,
+        num_actor_obs=2652,
         num_critic_obs=5793,
         num_actions=3,
         actor_hidden_dims=[64, 32],
@@ -228,7 +242,7 @@ def make_actor(near_far: bool = True):
 
 def test_v16_actor_forward_and_batch_shapes():
     actor = make_actor().eval()
-    obs = torch.randn(4, 2656)
+    obs = torch.randn(4, 2652)
     critic_obs = torch.randn(4, 5793)
     with torch.inference_mode():
         assert actor.act_inference(obs).shape == (4, 3)
@@ -237,7 +251,7 @@ def test_v16_actor_forward_and_batch_shapes():
     # Batch mode reshapes path observations to (-1, path_length); the near tokens must survive it.
     actor.train()
     seq_len, batch = 3, 2
-    batch_obs = torch.randn(seq_len, batch, 2656)
+    batch_obs = torch.randn(seq_len, batch, 2652)
     batch_critic_obs = torch.randn(seq_len, batch, 5793)
     masks = torch.ones(seq_len, batch, dtype=torch.bool)
     hidden = (torch.zeros(1, batch, 32), torch.zeros(1, batch, 32))
@@ -256,7 +270,7 @@ def test_v16_jit_exporter_reproduces_the_near_query():
     import tempfile
 
     actor = make_actor().eval()
-    obs = torch.randn(1, 2656)
+    obs = torch.randn(1, 2652)
     with torch.no_grad():
         reference = actor.act_inference(obs)
         with tempfile.TemporaryDirectory() as tmp:
@@ -268,22 +282,22 @@ def test_v16_jit_exporter_reproduces_the_near_query():
 
 def test_v16_path_dropout_mask_semantics():
     actor = make_actor().eval()
-    obs = torch.randn(4, 2656)
+    obs = torch.randn(4, 2652)
     mask = torch.tensor([[1.0], [0.0], [1.0], [0.0]])
     masked = actor.apply_path_dropout(obs, mask)
 
     dropped = masked[[0, 2]]
     kept = masked[[1, 3]]
-    # proprio [0:16], global path [16:76], local path [76:96], image [96:]
-    assert torch.count_nonzero(dropped[:, 16:76]) == 0
-    assert torch.allclose(kept[:, 16:96], obs[[1, 3], 16:96])
+    # proprio [0:12], global path [12:72], local path [72:92], image [92:]
+    assert torch.count_nonzero(dropped[:, 12:72]) == 0
+    assert torch.allclose(kept[:, 12:92], obs[[1, 3], 12:92])
     # The local block is the forward anchor, not zeros: direction (1,0,0) + log(1+d).
-    anchor = dropped[0, 76:96].reshape(5, 4)
+    anchor = dropped[0, 72:92].reshape(5, 4)
     assert torch.allclose(anchor[:, 0], torch.ones(5))
     assert torch.allclose(anchor[:, 1:3], torch.zeros(5, 2))
     assert torch.allclose(anchor[:, 3].exp() - 1.0, torch.tensor([0.4, 0.8, 1.2, 1.6, 2.0]), atol=1e-5)
-    # The proprioceptive block is untouched: dropout removes the path, not the goal.
-    assert torch.allclose(dropped[:, :16], obs[[0, 2], :16])
+    # The proprioceptive block is untouched: dropout removes the path, not the body state.
+    assert torch.allclose(dropped[:, :12], obs[[0, 2], :12])
 
 
 def test_v16_ppo_sets_and_resamples_the_mask():
@@ -291,9 +305,9 @@ def test_v16_ppo_sets_and_resamples_the_mask():
 
     actor = make_actor().eval()
     algo = PPO(actor, path_dropout_prob=1.0, device="cpu")
-    obs = torch.randn(3, 2656)
+    obs = torch.randn(3, 2652)
     masked = algo._apply_path_dropout(obs)
-    assert torch.count_nonzero(masked[:, 16:76]) == 0
+    assert torch.count_nonzero(masked[:, 12:72]) == 0
     assert (algo._path_dropout_mask == 1).all()
 
     algo._path_dropout_mask = torch.zeros(3, 1)
@@ -307,7 +321,7 @@ def test_v16_ppo_sets_and_resamples_the_mask():
 
 def test_v16_legacy_single_query_actor_still_runs_with_the_80_float_path():
     actor = make_actor(near_far=False).eval()
-    obs = torch.randn(3, 2656)
+    obs = torch.randn(3, 2652)
     with torch.inference_mode():
         assert actor.act_inference(obs).shape == (3, 3)
     assert not hasattr(actor.attn_image_net, "far_attn")
@@ -350,14 +364,16 @@ def test_actor_local_only_config_layout(monkeypatch):
 
     policy_terms = terms(cfg.observations.policy)
     critic_terms = terms(cfg.observations.critic)
-    # Actor: no global path; the local block sits directly after the goal command.
+    # Actor: no global path, no target_position; the local block sits directly after last_action.
     assert "target_path" not in policy_terms
-    assert policy_terms.index("target_path_local") == policy_terms.index("target_position") + 1
+    assert "target_position" not in policy_terms
+    assert policy_terms.index("target_path_local") == policy_terms.index("last_action") + 1
     local = cfg.observations.policy.target_path_local
     assert local.params["distances_m"] == [0.4, 0.8, 1.2, 2.0, 3.0, 4.5]
     assert local.noise is not None
-    # Critic: keeps the global path, and its local block is noise-free.
+    # Critic: keeps the global path, target_position, and its local block is noise-free.
     assert "target_path" in critic_terms
+    assert "target_position" in critic_terms
     critic_local = cfg.observations.critic.target_path_local
     assert critic_local.noise is None
     assert critic_local.params["num_points"] == 5
@@ -395,7 +411,7 @@ def test_actor_local_only_network_slices_and_forward(monkeypatch):
 
     distances = [0.4, 0.8, 1.2, 2.0, 3.0, 4.5]
     actor_critic = ActorCriticSRU(
-        2600,
+        2596,
         5793,
         3,
         actor_hidden_dims=[32, 16],
@@ -417,12 +433,12 @@ def test_actor_local_only_network_slices_and_forward(monkeypatch):
         init_noise_std=1.0,
     )
     actor_critic.eval()
-    assert actor_critic.actor_proprioceptive_input_dim == 16
+    assert actor_critic.actor_proprioceptive_input_dim == 12
     assert actor_critic.critic_proprioceptive_input_dim == 16
     assert actor_critic.num_waypoints == 6
     assert actor_critic.critic_num_waypoints == 20
 
-    obs = torch.randn(2, 2600)
+    obs = torch.randn(2, 2596)
     with torch.inference_mode():
         actor_critic.memory_a.hidden_states = None
         assert actor_critic.act_inference(obs).shape == (2, 3)
@@ -431,11 +447,81 @@ def test_actor_local_only_network_slices_and_forward(monkeypatch):
 
     # Path dropout replaces the 24-float local block with the explicit-distance anchors.
     masked = actor_critic.apply_path_dropout(obs, torch.ones(2, 1))
-    anchor = masked[0, 16:40].reshape(6, 4)
+    anchor = masked[0, 12:36].reshape(6, 4)
     assert torch.allclose(anchor[:, 0], torch.ones(6))
     assert torch.allclose(
         anchor[:, 3].exp() - 1.0, torch.tensor(distances), atol=1e-5
     )
+
+
+def test_actor_obs_without_target_position_feeds_no_goal_info_to_query_or_sru():
+    """2026-12-18: actor proprio is 12 dims; no target_position reaches query or SRU.
+
+    With target_position removed from the policy observation group, every cross-attention query
+    token is `[proprio 12 | local point 4]` (16 wide). The state/goal query branch receives the
+    same 12-dim proprio padded with four zeros (the path-point slots), and the SRU input is
+    `img_feat 64 + proprio 12 = 76` (was 80 with target_position).
+    """
+    from rsl_rl.modules import ActorCriticSRU
+
+    actor = ActorCriticSRU(
+        12 + 24 + 2560,
+        5793,
+        3,
+        actor_hidden_dims=[32, 16],
+        critic_hidden_dims=[32, 16],
+        activation="elu",
+        dropout=0.0,
+        rnn_hidden_size=32,
+        rnn_num_layers=1,
+        image_input_dims=(64, 5, 8),
+        height_input_dims=(64, 7, 7),
+        path_length=24,
+        near_far_attention=True,
+        local_path_points=6,
+        near_query_points=4,
+        local_path_horizon_m=4.5,
+        local_path_distances_m=[0.4, 0.8, 1.2, 2.0, 3.0, 4.5],
+        critic_path_length=80,
+        init_noise_std=1.0,
+    ).eval()
+    assert actor.actor_proprioceptive_input_dim == 12
+    assert actor.critic_proprioceptive_input_dim == 16
+    assert actor.actor_has_target_position is False
+    assert actor.near_info_prefix_dim == 12
+    assert actor.attn_info_dim == 16
+    assert actor.mlp_input_dim_actor == 64 + 12
+    cell = actor.memory_a.rnn.cells[0]
+    assert cell.linear_all.in_features == 76 + 32
+    assert cell.transform_gate.in_features == 76
+
+    captured = {}
+    hook = actor.attn_image_net.register_forward_pre_hook(
+        lambda mod, args: captured.setdefault("attn", args)
+    )
+    rnn_cap = {}
+    hook_rnn = cell.transform_gate.register_forward_pre_hook(
+        lambda mod, args: rnn_cap.setdefault("x", args[0])
+    )
+    obs = torch.randn(2, 12 + 24 + 2560)
+    with torch.inference_mode():
+        actor.memory_a.hidden_states = None
+        actor.act_inference(obs)
+    hook.remove()
+    hook_rnn.remove()
+
+    img, info, near_info, far_info = captured["attn"]
+    assert img.shape[1:] == (64, 5, 8)
+    assert info.shape == (2, 16)
+    torch.testing.assert_close(info[:, :12], obs[:, :12])
+    assert torch.count_nonzero(info[:, 12:]) == 0
+    assert near_info.shape == (2, 4, 16)
+    assert far_info.shape == (2, 2, 16)
+    torch.testing.assert_close(near_info[:, :, :12], obs[:, None, :12].expand(-1, 4, -1))
+    local = obs[:, 12:36].reshape(2, 6, 4)
+    torch.testing.assert_close(near_info[:, :, 12:], local[:, :4])
+    torch.testing.assert_close(far_info[:, :, 12:], local[:, 4:])
+    assert rnn_cap["x"].shape == (2, 76)
 
 
 def test_world_path_switch_points_critic_terms_at_the_world_route(monkeypatch):
@@ -589,7 +675,7 @@ def test_actor_near_far_path_query_split_and_jit_exporter():
 
     distances = [0.4, 0.8, 1.2, 2.0, 3.0, 4.5]
     actor_critic = ActorCriticSRU(
-        2600,
+        2596,
         5793,
         3,
         actor_hidden_dims=[32, 16],
@@ -613,7 +699,7 @@ def test_actor_near_far_path_query_split_and_jit_exporter():
     assert actor_critic.near_query_points == 4
     assert actor_critic.far_query_points == 2
     assert hasattr(actor_critic.attn_image_net, "far_path_attn")
-    obs = torch.randn(1, 2600)
+    obs = torch.randn(1, 2596)
     with torch.inference_mode():
         assert actor_critic.act_inference(obs).shape == (1, 3)
         with tempfile.TemporaryDirectory() as tmp:
@@ -624,8 +710,8 @@ def test_actor_near_far_path_query_split_and_jit_exporter():
             assert torch.allclose(exported(obs), reference, atol=1e-5)
 
     # Path dropout still replaces all six local anchors, independent of the query split.
-    masked = actor_critic.apply_path_dropout(torch.randn(2, 2600), torch.ones(2, 1))
-    anchor = masked[0, 16:40].reshape(6, 4)
+    masked = actor_critic.apply_path_dropout(torch.randn(2, 2596), torch.ones(2, 1))
+    anchor = masked[0, 12:36].reshape(6, 4)
     assert torch.allclose(anchor[:, 3].exp() - 1.0, torch.tensor(distances), atol=1e-5)
 
 
@@ -691,7 +777,7 @@ def test_actor_path_context_gate_config_and_validation(monkeypatch):
     # Requires local path tokens.
     with pytest.raises(ValueError, match="path_context_gate requires local_path_points"):
         ActorCriticSRU(
-            16 + 24 + 2560,
+            12 + 24 + 2560,
             5793,
             3,
             actor_hidden_dims=[32, 16],
@@ -710,7 +796,7 @@ def _make_local_actor(**extra):
     from rsl_rl.modules import ActorCriticSRU
 
     return ActorCriticSRU(
-        2600,
+        2596,
         5793,
         3,
         actor_hidden_dims=[32, 16],
@@ -745,14 +831,14 @@ def test_actor_path_context_gate_is_identity_at_init_and_uses_path_z():
     )
     assert len(gated.get_actor_parameters()) > len(base.get_actor_parameters())
 
-    obs = torch.randn(4, 2600)
+    obs = torch.randn(4, 2596)
     with torch.inference_mode():
         base.memory_a.hidden_states = None
         gated.memory_a.hidden_states = None
         # Zero-initialised FiLM is the exact identity in single-step and batch modes.
         assert torch.equal(gated.act_inference(obs), base.act_inference(obs))
     seq_len, batch = 3, 2
-    batch_obs = torch.randn(seq_len, batch, 2600)
+    batch_obs = torch.randn(seq_len, batch, 2596)
     masks = torch.ones(seq_len, batch, dtype=torch.bool)
     hidden = (torch.zeros(1, batch, 32), torch.zeros(1, batch, 32))
     with torch.no_grad():
@@ -768,7 +854,7 @@ def test_actor_path_context_gate_is_identity_at_init_and_uses_path_z():
             module.net[-1].weight.fill_(0.05)
         obs_z = obs.clone()
         for token in range(6):
-            obs_z[:, 16 + 4 * token + 2] = 0.4
+            obs_z[:, 12 + 4 * token + 2] = 0.4
         gated.memory_a.hidden_states = None
         act_a = gated.act_inference(obs)
         gated.memory_a.hidden_states = None
@@ -785,7 +871,7 @@ def test_actor_path_context_gate_jit_and_onnx_exporter():
     with torch.no_grad():
         for module in (actor.path_context_film_img, actor.path_context_film_head):
             module.net[-1].weight.fill_(0.05)
-    obs = torch.randn(1, 2600)
+    obs = torch.randn(1, 2596)
     with torch.no_grad():
         actor.memory_a.hidden_states = None
         reference = actor.act_inference(obs)
@@ -814,6 +900,7 @@ def test_actor_path_context_gate_jit_and_onnx_exporter():
         near_far_attention=actor.near_far_attention,
         local_path_points=actor.local_path_points,
         near_query_points=actor.near_query_points,
+        actor_has_target_position=actor.actor_has_target_position,
         path_context_film_img=actor.path_context_film_img,
         path_context_film_head=actor.path_context_film_head,
     ).eval()

@@ -53,6 +53,25 @@ def _get_velocity_scale(default_vx: float = 1.5) -> list[float]:
     return [vx, vy, wz]
 
 
+def _set_fixed_stance_joint_reset(env_cfg) -> None:
+    """Reset joints to the exact default stance (and zero joint velocity) every episode.
+
+    Go2W's low-level controllers (DreamWaQ / rl_sar) require a fixed stance, so the B2W
+    ``reset_joints_by_scale`` randomization must not run; setting the event to ``None`` (the
+    previous behaviour) skipped joint resets altogether and let poses/velocities carry over from
+    the previous episode's terminal state (including falls), which can make the robot tip over on
+    the first step of the next episode. Scale 1.0 + velocity 0 restores the default stance.
+    """
+    event = env_cfg.events.reset_robot_joints
+    if event is None:
+        raise RuntimeError(
+            "Go2W fixed-stance reset requires the inherited events.reset_robot_joints term; "
+            "got None. Do not disable it — set position_range=(1.0, 1.0) instead."
+        )
+    event.params["position_range"] = (1.0, 1.0)
+    event.params["velocity_range"] = (0.0, 0.0)
+
+
 def _apply_paper_depth_camera(env_cfg) -> None:
     """Apply the paper's ZED-X depth camera model to a Go2W environment config.
 
@@ -235,8 +254,8 @@ class Go2WNavigationEnvCfg(NavigationEnvCfg):
         self.observations.low_level_policy.base_lin_vel = None
         self.observations.low_level_policy.enable_corruption = False
 
-        # 禁用大范围关节缩放随机化，防止 DreamWaQ 启动时趴地/反折关节
-        self.events.reset_robot_joints = None
+        # 固定站姿复位（不随机缩放）；禁用随机化但保留每回合回到默认站姿，避免关节状态跨回合残留
+        _set_fixed_stance_joint_reset(self)
 
         # 动作滤波范围对齐 SRU-Odin 原版 (0.4, 0.9)
         self.events.randomize_low_pass_filter_alpha.params = {
@@ -340,7 +359,8 @@ class Go2WNavigationEnvCfg_Paper(B2WNavigationEnvCfg):
 
         self.observations.low_level_policy.base_lin_vel = None
         self.observations.low_level_policy.enable_corruption = False
-        self.events.reset_robot_joints = None
+        # 固定站姿复位（position_scale=1.0，速度 0）；此前设为 None 会让关节状态跨回合残留
+        _set_fixed_stance_joint_reset(self)
 
 
 @configclass
@@ -997,7 +1017,7 @@ class Go2WNavigationEnvCfg_Heading(Go2WNavigationEnvCfg):
         # CRITICAL: DreamWaQ requires 57-dim low-level observations (no base_lin_vel)
         self.observations.low_level_policy.base_lin_vel = None
         self.observations.low_level_policy.enable_corruption = False
-        self.events.reset_robot_joints = None
+        _set_fixed_stance_joint_reset(self)
         # Use heading-aware arrival termination (distance < 0.4m, heading error < 10 deg, settled)
         self.terminations.early_termination.func = mdp.at_goal_with_heading_navigation
         self.terminations.early_termination.params = {

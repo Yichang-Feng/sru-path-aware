@@ -71,7 +71,11 @@ Go2W（本工作区新增的 path-aware 任务）：
 ./train_go2w_pathaware.sh --num_envs 32 --max_iterations 10 --headless --no_debug_vis
 ./play_go2w_pathaware.sh --checkpoint <model.pt> --num_envs 1 --headless
 
-# 全量：与 B2W 完全相同的 MDPO 超参 / 20 cm 台阶地形 / 90 s horizon / 4000 iter
+# 全量（推荐，2026-12-18 起优先 PPO）：v1.6 RealSense + local-only path / 20 cm 台阶地形 / 90 s horizon
+./train_go2w_pathaware.sh --task Isaac-Nav-PPO-Go2W-PathAware-V1p6-v0 --num_envs 1046 \
+  --max_iterations 6000 --seed 60 --run_name go2w_pathaware_ppo_v1p6 --headless --no_debug_vis
+
+# 旧 MDPO v2（保留兼容历史 run/checkpoint；新训练不再默认使用）
 ./train_go2w_pathaware.sh --task Isaac-Nav-MDPO-Go2W-PathAware-v0 --num_envs 1046 \
   --max_iterations 4000 --seed 42 --run_name go2w_pathfix_v1 --headless --no_debug_vis
 
@@ -86,6 +90,9 @@ Go2W（本工作区新增的 path-aware 任务）：
 - `Isaac-Nav-PPO-Go2W-PathAware-v0`、`Isaac-Nav-MDPO-Go2W-PathAware-v0` 及对应 `*-Play-v0` / `*-Dev-v0`
   —— **2026-11-25 起这两个 ID 指向 path-aware v2**（与 B2W 同一层：v2 路径管线、米数进度、驻留判定
   （B2W 8 步 / Go2W 3 步）、90 s horizon、actor 2656 / critic 5793 维观测）。旧的 60 维任务仍可通过 Phase/NoCurriculum ID 访问，行为不变
+- `Isaac-Nav-PPO-Go2W-PathAware-V1p6-v0` 与 `Isaac-Nav-PPO-Go2W-PathAware-V1p6-Play-v0` /
+  `Isaac-Nav-PPO-Go2W-PathAware-V1p6-Play-View-v0` —— **2026-12-18 起 Go2W v1.6 新训练的首选**
+  （单策略 PPO；环境/观测开关与 `Isaac-Nav-MDPO-Go2W-PathAware-V1p6-*` 相同，旧 MDPO 任务保留兼容）
 - `Isaac-Nav-PPO-Go2W-PathAware-NoCurriculum-v0` 与 `Isaac-Nav-PPO-Go2W-PathAware-NoCurriculum-Play-v0`（论文对齐）
 
 GUI 回放时的坐标系（`robot_goal` 的 debug 可视化，`*-Play-*` 任务默认开启）：

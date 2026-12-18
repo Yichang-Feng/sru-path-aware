@@ -1213,6 +1213,9 @@ class GlobalPath:
             # The PRM is a sparse random graph; a narrow corridor it failed to thread can still be
             # connected on the free grid. Try the deterministic cell-level A* before the straight
             # fallback (which is only for genuinely unreachable spawn/goal pairs).
+            # Grid fallback is a rescue for PRM disconnects: keep it on the validity threshold
+            # itself (0.31) so tight-but-valid 0.6-0.8 m gaps that the margin-filtered PRM missed
+            # are still recovered; final compute_segment_masks enforces the same 0.31 contract.
             grid_path = self.prm.grid_astar(start_node, goal_node, clearance_m=self.cfg.seg_padding_m)
             if grid_path is not None and grid_path.shape[0] >= 2:
                 path_segment = grid_path
@@ -1233,8 +1236,9 @@ class GlobalPath:
         # 1) clearance-adaptive noise on the sparse waypoints (endpoints stay locked)
         path = self.add_shaped_noise_to_path(path)
 
-        # 2) resample to the fixed waypoint count, endpoints still locked
-        path = self.resample_path(path, num_points=self.cfg.num_smooth_points)
+        # 2) resample to the fixed waypoint count, endpoints still locked; preserve corner
+        # vertices so the 15-point chords stay on validated edges instead of cutting corners
+        path = self.resample_path_preserving_vertices(path, num_points=self.cfg.num_smooth_points)
         path = self._lock_endpoints(path)
         # 2b) replace the linear z chord between sparse waypoints with the height-map height at
         # each resampled xy. LOS collapses a staircase into one chord (per-cell step rise <=
@@ -1309,7 +1313,7 @@ class GlobalPath:
         while i < len(path) - 1:
             j = len(path) - 1
             while j > i + 1:
-                if self.prm.segment_passable(path[i], path[j], self.cfg.seg_padding_m):
+                if self.prm.segment_passable(path[i], path[j], self._plan_padding_m):
                     break
                 j -= 1
             smoothed.append(path[j])
@@ -1334,7 +1338,7 @@ class GlobalPath:
                 out.append(path[k + 1])
                 continue
             p1, p2 = path[k], path[k + 1]
-            impassable = not self.prm.segment_passable(p1, p2, self.cfg.seg_padding_m)
+            impassable = not self.prm.segment_passable(p1, p2, self._plan_padding_m)
             is_pinch = self.prm.segment_min_clearance(p1, p2) < self.cfg.pinch_clearance_m
             if impassable and not is_pinch and random.random() < 0.5:
                 out.extend(raw[a + 1 : b + 1])
@@ -1383,8 +1387,11 @@ class GlobalPath:
                 candidate = path[i].copy()
                 candidate[0] += r * np.cos(theta)
                 candidate[1] += r * np.sin(theta)
-                if self.prm.segment_passable(path[i - 1], candidate, self.cfg.seg_padding_m) and self.prm.segment_passable(
-                    candidate, path[i + 1], self.cfg.seg_padding_m
+                # Validate against the already-updated left neighbour (`noisy[i-1]`), not the
+                # original `path[i-1]`: checking against originals let adjacent moved waypoints
+                # form an unvalidated chord that clips corners / clearance < seg_padding_m.
+                if self.prm.segment_passable(noisy[i - 1], candidate, self._plan_padding_m) and self.prm.segment_passable(
+                    candidate, path[i + 1], self._plan_padding_m
                 ):
                     noisy[i] = candidate
                     break
@@ -1503,8 +1510,14 @@ class GlobalPath:
         self.blocker_anchor_h = blocker_anchor_h
 
     def build_dense_path(self, path: np.ndarray) -> None:
-        """Equal-arc-length dense path in height-map coordinates, with `z_offset` already applied."""
-        dense = self.resample_path(np.array(path, dtype=np.float64), self.cfg.num_dense_points)
+        """Dense path in height-map coordinates, with `z_offset` already applied.
+
+        Vertex-preserving so the 64-point local-path observation follows the same polyline as the
+        15-point global path instead of cutting its corners.
+        """
+        dense = self.resample_path_preserving_vertices(
+            np.array(path, dtype=np.float64), self.cfg.num_dense_points
+        )
         dense[:, 2] += self.cfg.z_offset / self.prm.v_scale
         self.path_dense = dense
 
@@ -1635,6 +1648,73 @@ class GlobalPath:
             i = j - 1
         smoothed_path.append(path[-1])
         return np.array(smoothed_path)
+
+    @property
+    def _plan_padding_m(self) -> float:
+        """Planning clearance: the validity threshold plus a half-cell rasterisation margin."""
+        return float(self.cfg.seg_padding_m) + 0.5 * float(self.prm.h_scale)
+
+    def resample_path_preserving_vertices(self, path: np.ndarray, num_points: int) -> np.ndarray:
+        """Resample a polyline to `num_points` while keeping its corner vertices.
+
+        Equal-arc resampling without vertices cuts every corner (the 15-point output is built by
+        connecting samples on different legs), which routinely clips wall/pit clearance even when
+        the pre-resample path is `segment_passable` end to end. Keeping the vertices and
+        subdividing the segments proportional to their lengths keeps every output segment on a
+        validated edge of the input polyline.
+        """
+        pts = np.asarray(path, dtype=np.float64)
+        # Drop consecutive duplicate xy points.
+        dedup = [pts[0]]
+        for p in pts[1:]:
+            if np.linalg.norm(p[:2] - dedup[-1][:2]) > 1e-9:
+                dedup.append(p)
+        pts = np.asarray(dedup, dtype=np.float64)
+        if len(pts) == 1:
+            return np.repeat(pts, num_points, axis=0)
+        # Too many vertices: greedily drop the smallest-deviation vertex whose shortcut is still
+        # passable on the same clearance/height contract.
+        while len(pts) > num_points:
+            best_i = None
+            best_dev = None
+            for i in range(1, len(pts) - 1):
+                if not self.prm.segment_passable(pts[i - 1], pts[i + 1], self._plan_padding_m):
+                    continue
+                ab = pts[i + 1, :2] - pts[i - 1, :2]
+                l2 = float(ab @ ab)
+                if l2 < 1e-12:
+                    dev = float(np.linalg.norm(pts[i, :2] - pts[i - 1, :2]))
+                else:
+                    t = float(np.clip((pts[i, :2] - pts[i - 1, :2]) @ ab / l2, 0.0, 1.0))
+                    dev = float(np.linalg.norm(pts[i, :2] - (pts[i - 1, :2] + t * ab)))
+                if best_dev is None or dev < best_dev:
+                    best_dev = dev
+                    best_i = i
+            if best_i is None:
+                return self.resample_path(pts, num_points)
+            pts = np.delete(pts, best_i, axis=0)
+        n_extra = num_points - len(pts)
+        seg_len = np.linalg.norm(np.diff(pts[:, :2], axis=0), axis=1)
+        counts = np.ones(len(seg_len), dtype=np.int64)
+        if n_extra > 0 and len(seg_len) > 0 and seg_len.sum() > 0:
+            add = n_extra * seg_len / seg_len.sum()
+            base = np.floor(add).astype(np.int64)
+            rem = int(n_extra - base.sum())
+            if rem > 0:
+                order = np.argsort(-(add - base))
+                base[order[:rem]] += 1
+            counts += base
+        out = [pts[0]]
+        for seg_i, n_sub in enumerate(counts.tolist()):
+            a = pts[seg_i]
+            b = pts[seg_i + 1]
+            for k in range(1, n_sub + 1):
+                t = k / float(n_sub)
+                out.append((1.0 - t) * a + t * b)
+        out = np.asarray(out, dtype=np.float64)
+        if out.shape[0] != num_points:
+            return self.resample_path(pts, num_points)
+        return out
 
     def resample_path(self, path: np.ndarray, num_points: int) -> np.ndarray:
         """Resample a path to a fixed number of points, evenly spaced by arc length (straight-line interpolation)."""
