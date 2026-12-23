@@ -234,7 +234,7 @@ class OnPolicyRunner:
 
             # Update returns different values based on algorithm type
             update_result = self.alg.update(it, tot_iter)
-            if self.is_mdpo:
+            if len(update_result) == 3:
                 mean_value_loss, mean_surrogate_loss, mean_kl_divergence = update_result
             else:
                 mean_value_loss, mean_surrogate_loss = update_result
@@ -333,8 +333,12 @@ class OnPolicyRunner:
 
         self.writer.add_scalar("Loss/value_function", locs["mean_value_loss"], locs["it"])
         self.writer.add_scalar("Loss/surrogate", locs["mean_surrogate_loss"], locs["it"])
-        if self.is_mdpo and locs["mean_kl_divergence"] is not None:
+        if locs["mean_kl_divergence"] is not None:
             self.writer.add_scalar("Loss/kl_divergence", locs["mean_kl_divergence"], locs["it"])
+        if getattr(self.alg, "last_clip_fraction", None) is not None:
+            self.writer.add_scalar("Loss/clip_fraction", self.alg.last_clip_fraction, locs["it"])
+        if getattr(self.alg, "last_update_count", None) is not None:
+            self.writer.add_scalar("Loss/ppo_update_count", self.alg.last_update_count, locs["it"])
         self.writer.add_scalar("Loss/learning_rate", self.alg.learning_rate, locs["it"])
         # Annealed coefficients, so a run can be checked against what its agent.yaml asks for
         # instead of trusting that the configuration took effect.
@@ -376,7 +380,7 @@ class OnPolicyRunner:
                 f"""{'Value function loss:':>{pad}} {locs['mean_value_loss']:.4f}\n"""
                 f"""{'Surrogate loss:':>{pad}} {locs['mean_surrogate_loss']:.4f}\n"""
             )
-            if self.is_mdpo and locs["mean_kl_divergence"] is not None:
+            if locs["mean_kl_divergence"] is not None:
                 log_string += f"""{'KL divergence:':>{pad}} {locs['mean_kl_divergence']:.4f}\n"""
             log_string += (
                 f"""{'Mean action noise std:':>{pad}} {mean_std.item():.2f}\n"""

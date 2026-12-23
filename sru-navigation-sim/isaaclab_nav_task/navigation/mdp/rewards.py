@@ -593,24 +593,24 @@ def rejoin_bonus(
     state["entry_s"] = entry_s
     state["block_steps"] = block_steps
     state["paid"] = paid + event * float(bonus)
-    # The world-path episodes pay the detour continuously (changes 2/3); the nominal-path rejoin
-    # bonus would be a second, smaller payment for the same event, so it is suppressed there.
+    # The world-path active episodes use WorldPathTracker's continuous progress along the
+    # privileged detour route; the nominal-path tracker is diagnostic there and its R1
+    # settlement is NOT paid as reward. Keep R4 on those episodes as a one-per-episode completion
+    # signal (the detector still reads the nominal invalid->valid transition). Only suppress R4
+    # on non-world-path episodes when the same rejoin event was already paid by R1 settlement.
     active_fn = getattr(goal_cmd, "world_path_active", None)
-    active = (
-        active_fn()
+    world_active = (
+        active_fn().to(device=env.device, dtype=torch.bool)
         if active_fn is not None
         else torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
     )
-    # R1 (`jump_over_invalid`) already pays the rejoin metres as path progress on the nominal
-    # path; suppress the one-time R4 bonus for the same rejoin event so the two terms cannot
-    # double-count. The cached settlement diagnostic uses the same one-step timing as the
-    # reward terms (computed before the command update).
+    settlement_paid = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
     settlement_fn = getattr(pm, "get_last_settlement_diagnostics", None)
     if settlement_fn is not None:
         _, jump_paid, _ = settlement_fn()
         if torch.is_tensor(jump_paid):
-            active = active | (jump_paid.to(device=active.device) > 0.0)
-    return event * float(bonus) / env.step_dt * (~active).float()
+            settlement_paid = (jump_paid.to(device=env.device) > 0.0) & ~world_active
+    return event * float(bonus) / env.step_dt * (~settlement_paid).float()
 
 
 def reach_goal_direct(

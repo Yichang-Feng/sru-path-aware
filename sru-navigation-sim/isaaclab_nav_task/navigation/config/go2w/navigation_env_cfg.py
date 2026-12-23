@@ -702,6 +702,18 @@ class Go2WNavigationEnvCfg_PathAwareV1p6(Go2WNavigationEnvCfg_Paper):
         # (unit-tested) in case a future run wants it back.
         self.curriculum.dwell_steps_curriculum = None
 
+        # 2026-12-21: forward-only vx parameterization `vx = v_max * max(tanh(a), 0)`.
+        # The path-aware V1p6 reward set inherits B2W's `backward_movement_penalty` weight of -0.0,
+        # and recent phase4/PPO/MDPO checkpoints learned to back away from blockers or staircase
+        # entrances when they could not detour. ReLU on tanh(a_vx) makes every raw action <= 0 an
+        # exact stop (no reverse blind zone, no residual bias creep). Setting
+        # `GO2W_MIN_FORWARD_VELOCITY` to a negative value (e.g. -1.5) disables the non-negative
+        # parameterization and restores the old reverse-capable action space for A/B runs.
+        _min_forward_velocity = os.environ.get("GO2W_MIN_FORWARD_VELOCITY", "").strip()
+        _min_vx = float(_min_forward_velocity) if _min_forward_velocity else 0.0
+        self.actions.velocity_command.min_forward_velocity = _min_vx
+        self.actions.velocity_command.nonnegative_vx = _min_vx >= 0.0
+
         # 2026-12-14, opt-in (`GO2W_ACTOR_LOCAL_ONLY=1`): actor sees only six non-uniform local
         # points (0.4-4.5 m) and no global path; the critic keeps the global path and loses the
         # observation noise on its local block. See `path_aware.apply_actor_local_only`.
@@ -711,6 +723,32 @@ class Go2WNavigationEnvCfg_PathAwareV1p6(Go2WNavigationEnvCfg_Paper):
         # privileged full H_world route; the reward terms switch to the same reference.
         if world_path_enabled():
             apply_world_path_observations(self)
+
+
+def apply_stair_step_height_override(env_cfg, step_min=None, step_max=None):
+    """Explicit Play/Eval override of the dedicated `stairs` sub-terrain step height.
+
+    Play configs pin the deployment staircase (0.15-0.20 m) so a staged training shell cannot
+    leak an easier staircase into evaluation. `play.py --stair_step_min/--stair_step_max` calls
+    this to opt in explicitly, e.g. 0.10/0.12 m to view a policy trained on the low band.
+    """
+    terrain = getattr(getattr(env_cfg, "scene", None), "terrain", None)
+    generator = getattr(terrain, "terrain_generator", None) if terrain is not None else None
+    stairs = generator.sub_terrains.get("stairs") if generator is not None else None
+    if stairs is None:
+        raise ValueError(
+            "stair step height override requires a terrain generator with a 'stairs' sub-terrain"
+        )
+    if step_min is not None:
+        stairs.stair_step_height_min = float(step_min)
+    if step_max is not None:
+        stairs.stair_step_height_max = float(step_max)
+    if stairs.stair_step_height_min > stairs.stair_step_height_max:
+        raise ValueError(
+            f"stair step height range is empty: min {stairs.stair_step_height_min} "
+            f"> max {stairs.stair_step_height_max}"
+        )
+    return stairs
 
 
 @configclass

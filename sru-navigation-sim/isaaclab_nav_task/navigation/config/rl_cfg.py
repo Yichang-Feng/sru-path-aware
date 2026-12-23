@@ -231,7 +231,16 @@ class RslRlPpoAlgorithmCfg:
     """The lambda parameter for Generalized Advantage Estimation (GAE)."""
 
     desired_kl: float = MISSING
-    """The desired KL divergence."""
+    """The desired KL divergence (adaptive LR schedule only)."""
+
+    target_kl: float = 0.0
+    """Optional PPO early-stop threshold on mean approximate KL per mini-batch (0 = disabled).
+
+    When > 0 and the mean `approx_kl = E[ratio - 1 - log(ratio)]` of a mini-batch exceeds this
+    value, PPO closes the update (remaining epochs/mini-batches of the iteration are skipped).
+    This guards against a single large policy step destabilising the recurrent policy; the
+    effective update count is logged as `Loss/ppo_update_count`.
+    """
 
     max_grad_norm: float = MISSING
     """The maximum gradient norm."""

@@ -875,6 +875,114 @@ def test_v2_path_z_is_snapped_to_heightfield_on_a_step():
         assert z == pytest.approx(expected, abs=1e-6)
 
 
+def _stair_hill_prm():
+    """Ground -> 10-step up flight -> 2 m platform -> 10-step down flight -> ground map."""
+    h = np.zeros((160, 160), dtype=np.int16)
+    h[:, :20] = WALL
+    h[:, 140:] = WALL
+    for i in range(10):
+        h[30 + 3 * i : 33 + 3 * i, 20:140] = 40 * (i + 1)
+    h[60:90, 20:140] = 400
+    for i in range(10):
+        h[90 + 3 * i : 93 + 3 * i, 20:140] = 400 - 40 * (i + 1)
+    prm = make_prm_with_obstacle_mask(h, obstacle_mask=(h == WALL))
+    # World maps (needed by compute_segment_masks / world_segment_passable).
+    prm.world_height_map = prm.height_map.clone()
+    prm._world_height_np = prm._height_np.copy()
+    prm.world_free_mask = prm.free_mask
+    prm._world_free_np = prm._free_np.copy()
+    prm._world_clearance_np = prm._clearance_np.copy()
+    return prm, h
+
+
+def test_v2_path_and_dense_z_follow_stair_hill():
+    """A long LOS chord over a stair/platform hill must not stay at ground height through it.
+
+    Regression for the Play screenshots: `segment_passable` accepts a straight line over a
+    staircase (each tread rise 0.2 m <= max_height_diff 0.25 m), but sparse 15-point z snapping
+    left the line at ground z inside the 2 m platform; the dense local-path observation inherited
+    the same interpolated z, corrupting dir_z/FiLM context on stairs.
+    """
+    prm, h = _stair_hill_prm()
+    node_xs = list(range(10, 151, 5))
+    nodes = [(float(x), 80.0, float(h[x, 80])) for x in node_xs]
+    prm.nodes = np.array(nodes, dtype=np.float64)
+    prm.free_nodes = list(range(len(nodes)))
+    prm.roadmap = {i: [] for i in range(len(nodes))}
+    for i in range(len(nodes) - 1):
+        prm.roadmap[i].append(i + 1)
+        prm.roadmap[i + 1].append(i)
+    prm.cfg.start_idx = node_xs.index(20)
+    prm.cfg.goal_idx = node_xs.index(130)
+    path = GlobalPath(v2_cfg(noise_max_m=0.0, inject_blocking_event=False), env_id=0, prm=prm)
+    path.find_path()
+
+    # The 15-point path must represent the hill top (400 units = 2.0 m), not only ground endpoints.
+    zs = np.array([p[2] for p in path.path]) - 0.5 / V_SCALE
+    assert zs.max() >= 300.0, f"path z never reaches the stair/platform hill: max={zs.max()}"
+
+    # The dense path must follow the terrain cell-by-cell: every dense z is snapped to the height
+    # map, and the 3D polyline stays on/above the terrain (not cutting through the stairs).
+    dense = path.path_dense
+    assert dense.shape[0] == 64
+    offset_units = 0.5 / V_SCALE
+    dense_h = dense[:, 2] - offset_units
+    for (x, y, _z), z_hm in zip(dense[:, :3], dense_h):
+        ix = int(np.clip(np.rint(x), 0, h.shape[0] - 1))
+        iy = int(np.clip(np.rint(y), 0, h.shape[1] - 1))
+        assert z_hm == pytest.approx(float(h[ix, iy]), abs=1e-6)
+    # Interpolate each dense segment and compare against the terrain height under it.
+    from skimage.draw import line as skline
+
+    max_penetration_units = 0.0
+    for i in range(len(dense) - 1):
+        x0, y0, z0 = dense[i]
+        x1, y1, z1 = dense[i + 1]
+        rr, cc = skline(int(round(y0)), int(round(x0)), int(round(y1)), int(round(x1)))
+        ok = (cc >= 0) & (rr >= 0) & (cc < h.shape[0]) & (rr < h.shape[1])
+        xx, yy = cc[ok], rr[ok]
+        dx, dy = x1 - x0, y1 - y0
+        d2 = dx * dx + dy * dy
+        for x, y in zip(xx, yy):
+            t = 0.0 if d2 < 1e-12 else max(0.0, min(1.0, ((x - x0) * dx + (y - y0) * dy) / d2))
+            zline = z0 + t * (z1 - z0)
+            # zline includes z_offset; subtract it before comparing with terrain height units.
+            max_penetration_units = max(max_penetration_units, float(h[x, y]) - zline)
+    assert max_penetration_units * V_SCALE < 0.10, (
+        f"dense path still cuts through the stair hill by {max_penetration_units * V_SCALE:.2f} m"
+    )
+
+
+def test_v2_terrain_refinement_inserts_a_hill_waypoint_without_breaking_passes():
+    """A 15-point path with one ground->ground chord over a stair hill must gain a hill point.
+
+    The extra flat collinear waypoints are removable; the refinement spends one slot on the hill
+    peak while keeping every chord passable and within the terrain-cut tolerance.
+    """
+    prm, h = _stair_hill_prm()
+    gp = GlobalPath(v2_cfg(noise_max_m=0.0, inject_blocking_event=False), env_id=0, prm=prm)
+    # 14 collinear ground waypoints before the hill + one ground point on the far side: the
+    # last segment is a 101-cell LOS chord over the full stair/platform/stair hill.
+    flat = [(float(x), 80.0, 0.0) for x in range(15, 29)]
+    base = np.array(flat + [(130.0, 80.0, 0.0)], dtype=np.float64)
+    assert len(base) == 15
+    before_excess, _, _ = gp._segment_worst_cut(base[-2], base[-1])
+    assert before_excess * V_SCALE > 0.5, "the constructed chord must cut the hill"
+    refined = gp._refine_terrain_waypoints(base)
+    assert refined.shape == base.shape
+    # Endpoints kept, hill peak inserted (z at least the top platform minus one step).
+    assert refined[0, :2] == pytest.approx(base[0, :2])
+    assert refined[-1, :2] == pytest.approx(base[-1, :2])
+    assert refined[:, 2].max() >= 300.0
+    in_hill = (refined[:, 0] >= 30) & (refined[:, 0] <= 120)
+    assert bool(in_hill.any()), "no waypoint landed on the hill"
+    # Every chord stays passable and within 0.10 m of the terrain profile.
+    for i in range(len(refined) - 1):
+        assert prm.segment_passable(refined[i], refined[i + 1], gp._plan_padding_m)
+        excess, _, _ = gp._segment_worst_cut(refined[i], refined[i + 1])
+        assert excess * V_SCALE <= 0.10 + 1e-6
+
+
 # ---------------------------------------------------------------------------
 # Stage A4: goal dwell semantics
 # ---------------------------------------------------------------------------
@@ -1423,8 +1531,30 @@ def test_go2w_v1p6_ppo_runner_is_registered_and_matches_v1p6_features(monkeypatc
     mdpo, ppo = Go2WNavMDPORunnerPathAwareV1p6Cfg(), Go2WNavPPORunnerPathAwareV1p6Cfg()
     assert ppo.algorithm.class_name == "PPO"
     assert mdpo.algorithm.class_name == "MDPO"
-    assert ppo.algorithm.schedule == "adaptive", "PPO only implements the adaptive LR schedule"
+    # 2026-12-22: the 3e-4 / sigma-0.67-to-iter-300 recipe still suffered an early global
+    # conservative collapse (iter ~140-200) and the recovered policy never regained blocker
+    # detour (>0.10). The new PPO recipe lowers LR and the initial noise ceiling and anneals
+    # earlier: LR 2.5e-4 -> 2.5e-5, log_std wall -0.6 @100 -> -0.7 @1800 -> -1.0 @3200,
+    # tail -1.386 @4000-5500 and entropy annealing unchanged.
+    assert ppo.algorithm.schedule == "cosine"
+    assert ppo.algorithm.learning_rate == pytest.approx(2.5e-4)
+    assert ppo.algorithm.min_learning_rate == pytest.approx(2.5e-5)
+    assert ppo.algorithm.log_std_schedule == "cosine"
+    assert ppo.algorithm.log_std_max_initial == pytest.approx(-0.6)
+    assert ppo.algorithm.log_std_anneal_start == 100
+    assert ppo.algorithm.log_std_anneal_mid == 1800
+    assert ppo.algorithm.log_std_anneal_end == 3200
+    assert ppo.algorithm.log_std_max_mid == pytest.approx(-0.7)
+    assert ppo.algorithm.log_std_max_final == pytest.approx(-1.0)
+    assert ppo.algorithm.log_std_tail_start == 4000
+    assert ppo.algorithm.log_std_tail_end == 5500
+    assert ppo.algorithm.log_std_tail_max == pytest.approx(-1.3862943611198906)
+    assert ppo.algorithm.entropy_schedule == "cosine"
+    assert ppo.algorithm.entropy_hold_iters == 400
+    assert ppo.algorithm.entropy_decay_span == 2600
+    assert ppo.algorithm.min_entropy_coef == pytest.approx(0.0)
     assert ppo.algorithm.value_clip_param == pytest.approx(5.0)
+    assert ppo.algorithm.target_kl == pytest.approx(0.03)
     assert ppo.algorithm.path_dropout_prob == 0.0
     assert ppo.algorithm.gamma == pytest.approx(0.999)
     assert ppo.reward_shifting_value == 0.0
@@ -1447,6 +1577,160 @@ def test_go2w_v1p6_ppo_runner_is_registered_and_matches_v1p6_features(monkeypatc
     )
 
 
+def test_ppo_iteration_schedules_match_mdpo_semantics():
+    """PPO's cosine LR / entropy / log_std wall advance exactly like MDPO's (2026-12-21)."""
+    from types import SimpleNamespace as NS
+
+    import torch
+
+    from rsl_rl.algorithms.ppo import PPO
+
+    param = torch.nn.Parameter(torch.zeros(1))
+    opt = torch.optim.SGD([param], lr=1e-3)
+    fake = NS(
+        schedule="cosine",
+        max_learning_rate=3e-4,
+        min_learning_rate=3e-5,
+        learning_rate=3e-4,
+        optimizer=opt,
+        entropy_schedule="cosine",
+        initial_entropy_coef=0.001,
+        min_entropy_coef=0.0,
+        entropy_hold_iters=400,
+        entropy_decay_span=2600,
+        entropy_coef=0.001,
+        log_std_schedule="cosine",
+        log_std_anneal_start=300,
+        log_std_anneal_mid=2200,
+        log_std_anneal_end=3600,
+        log_std_max_initial=-0.4,
+        log_std_max_mid=-0.6,
+        log_std_max_final=-1.0,
+        log_std_tail_start=4000,
+        log_std_tail_end=5500,
+        log_std_tail_max=-1.3862943611198906,
+        actor_critic=NS(log_std_max=-0.4),
+    )
+
+    PPO._update_learning_rate(fake, 0, 6000)
+    assert fake.learning_rate == pytest.approx(3e-4)
+    PPO._update_learning_rate(fake, 3000, 6000)
+    assert fake.learning_rate == pytest.approx(1.65e-4)
+    PPO._update_learning_rate(fake, 6000, 6000)
+    assert fake.learning_rate == pytest.approx(3e-5)
+    assert opt.param_groups[0]["lr"] == pytest.approx(3e-5)
+
+    PPO._update_log_std_bounds(fake, 0)
+    assert fake.actor_critic.log_std_max == pytest.approx(-0.4)
+    PPO._update_log_std_bounds(fake, 300)
+    assert fake.actor_critic.log_std_max == pytest.approx(-0.4)
+    PPO._update_log_std_bounds(fake, 2200)
+    assert fake.actor_critic.log_std_max == pytest.approx(-0.6)
+    PPO._update_log_std_bounds(fake, 3600)
+    assert fake.actor_critic.log_std_max == pytest.approx(-1.0)
+    PPO._update_log_std_bounds(fake, 4000)
+    assert fake.actor_critic.log_std_max == pytest.approx(-1.0)
+    PPO._update_log_std_bounds(fake, 5500)
+    assert fake.actor_critic.log_std_max == pytest.approx(-1.3862943611198906)
+    PPO._update_log_std_bounds(fake, 6000)
+    assert fake.actor_critic.log_std_max == pytest.approx(-1.3862943611198906)
+
+    PPO._update_entropy_coef(fake, 400, 6000)
+    assert fake.entropy_coef == pytest.approx(0.001)
+    PPO._update_entropy_coef(fake, 1700, 6000)
+    assert fake.entropy_coef == pytest.approx(5e-4)
+    PPO._update_entropy_coef(fake, 3000, 6000)
+    assert fake.entropy_coef == pytest.approx(0.0)
+
+
+def test_ppo_target_kl_early_stops_update_and_reports_kl():
+    """PPO stops an update early when mini-batch approx KL exceeds target_kl and returns KL stats."""
+    import torch
+
+    from rsl_rl.algorithms.ppo import PPO
+
+    class FakeAC(torch.nn.Module):
+        def __init__(self, new_log_prob):
+            super().__init__()
+            self.p = torch.nn.Parameter(torch.zeros(1))
+            self.is_recurrent = False
+            self.log_std_max = -0.6
+            self.new_log_prob = new_log_prob
+            self.entropy = None
+            self.action_mean = None
+            self.action_std = None
+
+        def act(self, obs, **kwargs):
+            b = obs.shape[0]
+            self.action_mean = torch.zeros(b, 3)
+            self.action_std = torch.ones(b, 3) * 0.5
+            self.entropy = torch.zeros(b)
+            return self.action_mean
+
+        def get_actions_log_prob(self, actions):
+            return torch.full((actions.shape[0],), self.new_log_prob) + self.p.sum() * 0.0
+
+        def evaluate(self, obs, **kwargs):
+            return torch.zeros(obs.shape[0], 1) + self.p.sum() * 0.0
+
+        def get_actor_parameters(self):
+            return [self.p]
+
+        def get_critic_parameters(self):
+            return [self.p]
+
+    class FakeStorage:
+        def __init__(self, n_batches, old_log_prob):
+            self.n_batches = n_batches
+            self.old_log_prob = old_log_prob
+            self.cleared = False
+
+        def mini_batch_generator(self, num_mini_batches, num_learning_epochs):
+            del num_mini_batches, num_learning_epochs
+            for _ in range(self.n_batches):
+                b = 2
+                yield (
+                    torch.zeros(b, 1), torch.zeros(b, 1), torch.zeros(b, 3), torch.zeros(b, 1),
+                    torch.ones(b), torch.zeros(b, 1),
+                    torch.full((b,), self.old_log_prob),
+                    torch.zeros(b, 3), torch.ones(b, 3),
+                    (None, None), None, None, None,
+                )
+
+        def clear(self):
+            self.cleared = True
+
+    # new/old log-prob difference = -old_log_prob = log(1.5) -> ratio 1.5
+    ac = FakeAC(0.0)
+    storage = FakeStorage(4, -math.log(1.5))
+    alg = PPO(
+        ac,
+        num_learning_epochs=2,
+        num_mini_batches=2,
+        clip_param=0.2,
+        value_clip_param=5.0,
+        gamma=0.999,
+        lam=0.95,
+        value_loss_coef=0.02,
+        entropy_coef=0.0,
+        learning_rate=1e-4,
+        max_grad_norm=1.0,
+        schedule="fixed",
+        desired_kl=0.01,
+        target_kl=0.03,
+        log_std_schedule="fixed",
+        device="cpu",
+    )
+    alg.storage = storage
+    value_loss, surrogate_loss, kl = alg.update(0, 10)
+    assert alg.last_early_stopped is True
+    assert alg.last_update_count == 1
+    assert kl == pytest.approx(1.5 - 1.0 - math.log(1.5), rel=1e-4)
+    assert alg.last_clip_fraction == pytest.approx(1.0)
+    assert storage.cleared
+    assert isinstance(value_loss, float) and isinstance(surrogate_loss, float)
+
+
 def test_go2w_v1p6_ppo_finetune_preset_keeps_fixed_low_lr(monkeypatch):
     monkeypatch.setenv("GO2W_ACTOR_LOCAL_ONLY", "1")
     monkeypatch.setenv("GO2W_SRULOCAL_FINETUNE", "1")
@@ -1457,6 +1741,7 @@ def test_go2w_v1p6_ppo_finetune_preset_keeps_fixed_low_lr(monkeypatch):
 
     cfg = Go2WNavPPORunnerPathAwareV1p6Cfg()
     assert cfg.algorithm.schedule == "fixed", "adaptive LR could raise a warm-started fine-tune LR"
+    assert cfg.algorithm.log_std_schedule == "fixed", "the fine-tune keeps the fixed sigma 0.33 wall"
     assert cfg.algorithm.learning_rate == pytest.approx(2.0e-4)
     assert cfg.policy.near_far_attention is False
     assert cfg.policy.log_std_max == pytest.approx(math.log(0.33))
@@ -2954,6 +3239,75 @@ def test_place_episode_blocker_uses_chosen_size_class(monkeypatch):
     assert float(assets[1].poses[0, 2]) < -10.0
 
 
+def test_place_episode_blocker_falls_back_to_next_size_class(monkeypatch):
+    """With attempts>1, a rejected size class retries the next class instead of giving up."""
+    from isaaclab_nav_task.navigation.mdp.navigation import goal_commands as gc
+    from isaaclab_nav_task.navigation.mdp.navigation import path_generator
+    from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import (
+        RobotNavigationGoalCommand,
+    )
+
+    class AssetProbe:
+        def __init__(self):
+            self.poses = None
+
+        def write_root_pose_to_sim(self, poses, env_ids):
+            self.poses = poses.clone()
+
+        def write_root_velocity_to_sim(self, velocities, env_ids):
+            self.velocities = velocities.clone()
+
+    # 3.6 m corridor: 0.6 m fits, 2.0 m is rejected.
+    heights = np.full((200, 200), WALL, dtype=np.int16)
+    heights[:, 82:118] = FREE
+    prm = make_prm(heights)
+    xs = np.linspace(20, 180, 15)
+    path_h = np.stack([xs, np.full_like(xs, 100.0), np.zeros_like(xs)], axis=1)
+    path_w = path_h * np.array([H_SCALE, H_SCALE, 0.0])
+    gp = SimpleNamespace(prm=prm, path=path_h.tolist())
+    assets = [AssetProbe(), AssetProbe()]
+    marked = {}
+    cmd = RobotNavigationGoalCommand.__new__(RobotNavigationGoalCommand)
+    cmd._env = SimpleNamespace(device="cpu")
+    cmd.env = cmd._env
+    cmd._debug_vis_handle = None
+    cmd._episode_blocker_enabled = True
+    cmd._blocker_assets = assets
+    cmd._blocker_sizes = [0.6, 2.0]
+    cmd._episode_blocker_size = torch.zeros(1)
+    cmd.metrics = {"blocker_size": torch.zeros(1)}
+    cmd.paths_manager = SimpleNamespace(
+        paths=[gp],
+        paths_w=torch.tensor(path_w[None], dtype=torch.float32),
+        mark_episode_blocker=lambda env_ids, vertices, blocker_xy, cfg, blocker_sizes_m=None: marked.update(
+            vertices=vertices, blocker_xy=blocker_xy, sizes=blocker_sizes_m
+        ),
+    )
+    terrain = SimpleNamespace(
+        _height_field_door_points=torch.full((1, 2, 4), -1.0),
+        _height_field_stair_mask=torch.zeros((1, 200, 200), dtype=torch.bool),
+        _height_field_visual=torch.zeros((1, 200, 200), dtype=torch.int16),
+        _height_field_blocker_eligible=torch.tensor([[True]]),
+    )
+    cmd.env = SimpleNamespace(scene=SimpleNamespace(terrain=terrain))
+    cmd.cfg = SimpleNamespace(
+        path_cfg=v2_cfg(block_prob_start=1.0, block_prob_end=1.0, block_prob_ramp_iters=1)
+    )
+    path_generator.set_path_curriculum_iteration(4000)
+    monkeypatch.setattr(path_generator.torch, "rand", lambda shape, device: torch.zeros(shape, device=device))
+    monkeypatch.setattr(
+        gc.torch, "randint",
+        lambda low, high, size, device=None, dtype=torch.long: torch.full(size, 1, dtype=dtype, device=device),
+    )
+    monkeypatch.setenv("GO2W_BLOCKER_PLACEMENT_ATTEMPTS", "2")
+    cmd._place_episode_blocker(torch.tensor([0]), torch.tensor([0]))
+    assert marked.get("vertices", [None])[0] is not None
+    assert float(cmd._episode_blocker_size[0]) == pytest.approx(0.6)
+    assert float(assets[0].poses[0, 2]) > 0.0
+    assert float(assets[1].poses[0, 2]) < -10.0
+    monkeypatch.delenv("GO2W_BLOCKER_PLACEMENT_ATTEMPTS")
+
+
 def test_phase3_episode_blocker_requires_a_wide_world_detour():
     from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import (
         select_episode_blocker_vertex,
@@ -3472,6 +3826,41 @@ def test_r4_rejoin_bonus_is_suppressed_when_r1_settlement_already_paid(monkeypat
     monkeypatch.delenv("GO2W_DETOUR_REWARD")
 
 
+def test_r4_rejoin_bonus_pays_on_world_path_active_episode(monkeypatch):
+    """World-path active episodes get R4 as completion signal (continuous progress pays detour)."""
+    from isaaclab_nav_task.navigation.mdp import rewards
+
+    class Pm:
+        def __init__(self):
+            self.passable = torch.tensor([False])
+            self.s_track = torch.tensor([0.0])
+
+        def get_nearest_passable(self):
+            return self.passable
+
+        def get_last_settlement_diagnostics(self):
+            return torch.tensor([True]), torch.tensor([1.0]), torch.zeros(1)
+
+    pm = Pm()
+    goal = SimpleNamespace(paths_manager=pm, world_path_active=lambda: torch.tensor([True]))
+    env = SimpleNamespace(
+        num_envs=1,
+        device="cpu",
+        step_dt=0.2,
+        episode_length_buf=torch.tensor([5]),
+        command_manager=SimpleNamespace(get_term=lambda name: goal),
+    )
+    monkeypatch.setenv("GO2W_DETOUR_REWARD", "1")
+    outs = []
+    for passable, s_track in ((False, 0.0), (False, 0.0), (True, 1.0)):
+        pm.passable = torch.tensor([passable])
+        pm.s_track = torch.tensor([s_track])
+        outs.append(float(rewards.rejoin_bonus(env, "robot_goal", bonus=0.5, min_block_steps=2, min_advance_m=0.1)[0]))
+    assert outs[-1] == pytest.approx(0.5 / 0.2)
+    assert outs[0] == pytest.approx(0.0) and outs[1] == pytest.approx(0.0)
+    monkeypatch.delenv("GO2W_DETOUR_REWARD")
+
+
 def test_v15_focus_goals_are_drawn_from_the_focus_region_and_spawns_from_outside():
     from isaaclab_nav_task.navigation.mdp.navigation.goal_commands import PositionSampler
 
@@ -3899,6 +4288,30 @@ def test_v18_stair_height_is_staged_by_hand_and_never_leaks_into_eval(monkeypatc
     assert play_stairs.stair_step_height_max == pytest.approx(0.20), (
         "a staged training height must never leak into evaluation"
     )
+
+
+def test_play_stair_step_height_override_is_explicit():
+    """play.py --stair_step_min/--stair_step_max is the only way to move Play off deployment."""
+    from isaaclab_nav_task.navigation.config.go2w.navigation_env_cfg import (
+        Go2WNavigationEnvCfg_PathAwareV1p6_VIEW,
+        apply_stair_step_height_override,
+    )
+
+    view = Go2WNavigationEnvCfg_PathAwareV1p6_VIEW()
+    stairs = apply_stair_step_height_override(view, step_min=0.10, step_max=0.12)
+    assert stairs.stair_step_height_min == pytest.approx(0.10)
+    assert stairs.stair_step_height_max == pytest.approx(0.12)
+    assert stairs.stair_width_m == pytest.approx(1.35), "the override only touches step height"
+
+    default_view = Go2WNavigationEnvCfg_PathAwareV1p6_VIEW()
+    default_stairs = apply_stair_step_height_override(default_view)
+    assert default_stairs.stair_step_height_min == pytest.approx(0.15)
+    assert default_stairs.stair_step_height_max == pytest.approx(0.20)
+
+    with pytest.raises(ValueError):
+        apply_stair_step_height_override(
+            Go2WNavigationEnvCfg_PathAwareV1p6_VIEW(), step_min=0.20, step_max=0.10
+        )
 
 
 def test_v18_play_judges_the_three_step_bar(monkeypatch):

@@ -53,6 +53,7 @@ from .path_generator import (
 from .detour_reward import (
     blocker_asset_name,
     blocker_height_m,
+    blocker_placement_attempts,
     blocker_size_classes,
     episode_blocker_prop_enabled,
     world_path_enabled,
@@ -1474,6 +1475,16 @@ class RobotNavigationGoalCommand(CommandTerm):
         place_probability = blocker_probability(self.cfg.path_cfg)
         place_mask = torch.rand((n,), device=self.device) < place_probability
         class_idx = torch.randint(0, len(sizes), (n,), device=self.device)
+        attempts = min(max(1, blocker_placement_attempts()), len(sizes))
+        if attempts > 1:
+            # Primary class is still the uniform draw above; fallbacks are the next classes in
+            # cyclic order, so every env gets `attempts` distinct classes and each class remains
+            # equally likely at every position.
+            class_candidates = torch.stack(
+                [(class_idx + j) % len(sizes) for j in range(attempts)], dim=1
+            )
+        else:
+            class_candidates = class_idx.unsqueeze(1)
         active_poses = torch.zeros((n, 7), device=self.device)
         active_poses[:, 2] = -20.0
         active_poses[:, 3] = 1.0
@@ -1497,44 +1508,47 @@ class RobotNavigationGoalCommand(CommandTerm):
             if blocker_eligible is not None and not bool(blocker_eligible[tile_id].any()):
                 continue
 
-            size = float(sizes[int(class_idx[i].item())])
             gp = self.paths_manager.paths[int(env_id)]
             path_h = np.asarray(gp.path, dtype=np.float64)
             path_w = self.paths_manager.paths_w[int(env_id), : len(path_h)].cpu().numpy()
-            selected = select_episode_blocker_vertex(
-                gp, path_h, path_w, blocker_size_m=size, with_alternative=True
-            )
-            if selected is None:
-                continue
-            if len(selected) == 3:
-                selected, world_path_h, alt_world_path_h = selected
-            else:
-                selected, world_path_h = selected
-                alt_world_path_h = None
-            if getattr(self, "world_paths", None) is not None:
-                world_pts = gp.prm.rescale_points_to_world(
-                    torch.as_tensor(world_path_h, dtype=torch.float32, device=self.device)
+            for attempt in range(attempts):
+                cls = int(class_candidates[i, attempt].item())
+                size = float(sizes[cls])
+                selected = select_episode_blocker_vertex(
+                    gp, path_h, path_w, blocker_size_m=size, with_alternative=True
                 )
-                if alt_world_path_h is not None:
-                    alt_pts = gp.prm.rescale_points_to_world(
-                        torch.as_tensor(alt_world_path_h, dtype=torch.float32, device=self.device)
+                if selected is None:
+                    continue
+                if len(selected) == 3:
+                    selected, world_path_h, alt_world_path_h = selected
+                else:
+                    selected, world_path_h = selected
+                    alt_world_path_h = None
+                if getattr(self, "world_paths", None) is not None:
+                    world_pts = gp.prm.rescale_points_to_world(
+                        torch.as_tensor(world_path_h, dtype=torch.float32, device=self.device)
                     )
-                    if alt_pts.shape[0] <= self.world_paths.max_points:
-                        self.world_paths.set_pair(int(env_id), world_pts, alt_pts)
+                    if alt_world_path_h is not None:
+                        alt_pts = gp.prm.rescale_points_to_world(
+                            torch.as_tensor(alt_world_path_h, dtype=torch.float32, device=self.device)
+                        )
+                        if alt_pts.shape[0] <= self.world_paths.max_points:
+                            self.world_paths.set_pair(int(env_id), world_pts, alt_pts)
+                        else:
+                            self.world_paths.set(int(env_id), world_pts)
                     else:
                         self.world_paths.set(int(env_id), world_pts)
-                else:
-                    self.world_paths.set(int(env_id), world_pts)
 
-            point = path_h[selected]
-            x = int(round(float(point[0])))
-            y = int(round(float(point[1])))
-            ground_z = float(gp.prm.height_map[x, y].item()) * float(gp.prm.v_scale)
-            active_poses[i, :2] = self.paths_manager.paths_w[int(env_id), selected, :2]
-            active_poses[i, 2] = ground_z + 0.5 * blocker_height_m(size) + 0.01
-            chosen_class[i] = int(class_idx[i].item())
-            chosen_size[i] = size
-            vertices[i] = selected
+                point = path_h[selected]
+                x = int(round(float(point[0])))
+                y = int(round(float(point[1])))
+                ground_z = float(gp.prm.height_map[x, y].item()) * float(gp.prm.v_scale)
+                active_poses[i, :2] = self.paths_manager.paths_w[int(env_id), selected, :2]
+                active_poses[i, 2] = ground_z + 0.5 * blocker_height_m(size) + 0.01
+                chosen_class[i] = cls
+                chosen_size[i] = size
+                vertices[i] = selected
+                break
 
         placed = torch.tensor([v is not None for v in vertices], device=self.device)
         # Park inactive classes per environment, not at the world origin: writing thousands of
@@ -2199,14 +2213,17 @@ class RobotNavigationGoalCommand(CommandTerm):
     def _update_path_marker(self):
         """Draw every env's planned global path in world frame as connected line segments.
 
-        Uses `MultiPath.paths_w`, i.e. the exact path the policy is given in its observations
-        (A* over the PRM, line-of-sight smoothing, resampled to `num_smooth_points`), so the
-        markers show what the robot is actually trying to track.
+        Uses `MultiPath.paths_dense_w` (falling back to `paths_w`): the dense terrain-following
+        polyline is what the local path observation tracks, and drawing it avoids the sparse
+        15-point chords visually cutting through stair flights/platforms.
         """
         if self.paths_manager is None:
             return
 
-        path_w = self.paths_manager.paths_w  # (num_envs, num_points, 3), world frame
+        path_w = getattr(self.paths_manager, "paths_dense_w", None)
+        if path_w is None:
+            path_w = self.paths_manager.paths_w
+        # (num_envs, num_points, 3), world frame
         starts = path_w[:, :-1, :]
         ends = path_w[:, 1:, :]
         seg_vecs = ends - starts

@@ -58,6 +58,22 @@ parser.add_argument(
     default=False,
     help="Zero the target_path observation and report how much the action changes (path counterfactual).",
 )
+parser.add_argument(
+    "--stair_step_min",
+    type=float,
+    default=None,
+    help=(
+        "Override the dedicated Go2W stairs step height minimum. Play pins the deployment "
+        "0.15-0.20 m staircase by default; pass 0.10 with --stair_step_max 0.12 to match a "
+        "low-band training run."
+    ),
+)
+parser.add_argument(
+    "--stair_step_max",
+    type=float,
+    default=None,
+    help="Override the dedicated Go2W stairs step height maximum (see --stair_step_min).",
+)
 
 # Append AppLauncher cli args
 AppLauncher.add_app_launcher_args(parser)
@@ -241,6 +257,26 @@ def main():
     # Instantiate the configs
     env_cfg: ManagerBasedRLEnvCfg = env_cfg_class()
     agent_cfg: RslRlOnPolicyRunnerCfg = agent_cfg_class()
+
+    # Optional explicit stair-height override (Play pins the deployment 0.15-0.20 m staircase
+    # even when GO2W_STAIR_STEP_* is exported, so a staged training shell cannot leak in).
+    if args_cli.stair_step_min is not None or args_cli.stair_step_max is not None:
+        from isaaclab_nav_task.navigation.config.go2w.navigation_env_cfg import (
+            apply_stair_step_height_override,
+        )
+
+        apply_stair_step_height_override(
+            env_cfg, step_min=args_cli.stair_step_min, step_max=args_cli.stair_step_max
+        )
+    _terrain = getattr(getattr(env_cfg, "scene", None), "terrain", None)
+    _gen = getattr(_terrain, "terrain_generator", None)
+    _stairs = _gen.sub_terrains.get("stairs") if _gen is not None else None
+    if _stairs is not None:
+        print(
+            f"[play] stairs step height: [{_stairs.stair_step_height_min}, "
+            f"{_stairs.stair_step_height_max}] m, width {_stairs.stair_width_m} m",
+            flush=True,
+        )
 
     # Override config from command line
     if args_cli.num_envs is not None:

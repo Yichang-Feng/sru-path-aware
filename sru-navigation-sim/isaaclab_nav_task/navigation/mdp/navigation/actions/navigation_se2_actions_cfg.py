@@ -35,6 +35,16 @@ class PerceptiveNavigationSE2ActionCfg(ActionTermCfg):
     """Observation group to use for the low level policy."""
     policy_scaling: list[float] = [1.0, 1.0, 1.0]
     """Policy dependent scaling for the actions [vx, vy, w]."""
+    min_forward_velocity: float | None = None
+    """Optional lower bound on the commanded forward velocity [m/s] after scaling.
+    None keeps the original reverse-capable action range. Setting 0.0 maps every negative vx
+    command to zero after scaling (and keeps the low-pass filter state non-negative), so a policy
+    that would back away from an obstacle or staircase stops instead of reversing."""
+    nonnegative_vx: bool = False
+    """If True, apply the non-negative parameterization to the forward axis after tanh:
+    ``vx = v_max * max(tanh(a_vx), 0)`` (with per-env scaling). Negative raw actions therefore
+    command exact zero forward speed, and the vx policy bias is suppressed so zero action is a
+    true stop rather than a small residual speed."""
     reorder_joint_list: list[str] | None = None
     """Reorder the joint actions given from the low-level policy to match the Isaac Sim order if policy has been
     trained with a different order. Set to None to disable reordering."""

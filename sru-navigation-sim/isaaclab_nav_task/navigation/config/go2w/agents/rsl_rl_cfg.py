@@ -211,9 +211,31 @@ class Go2WNavPPORunnerPathAwareV1p6Cfg(Go2WNavMDPORunnerPathAwareV1p6Cfg):
     Inherits the exact v1.6 environment/observation flags from the MDPO runner (local-only 6-point
     path, split near/far queries, path-context FiLM, sru-local fine-tune preset/freeze, path
     dropout off, seed 60) and replaces only the algorithm with a single policy on all envs.
-    PPO has no moving log_std wall or entropy/LR schedule besides ``adaptive``; ``policy.log_std_max``
-    stays at the v1.6 initial ceiling (-0.4, sigma 0.67) unless ``GO2W_NOISE_STD_FLOOR`` /
-    ``GO2W_SRULOCAL_FINETUNE`` overrides it.
+
+    2026-12-21: the first PPO v1.6 run (2026-12-18, 6000 it) exposed two scheduling defects. The
+    adaptive LR schedule hit PPO's hard-coded 1e-5 floor by ~iter 3000 (LR was already 1e-4 by
+    iter 500), so the policy was effectively frozen for the second half while the blocker
+    curriculum kept raising difficulty: completion peaked at 0.50 around iter 1400-2400 and
+    decayed to 0.43. The static `log_std_max=-0.4` wall pinned sigma at 0.67 for all 6000 iters
+    (high action-rate cost, worse no-blocker success). PPO now supports the same iteration-indexed
+    schedules as MDPO.
+
+    The first no-reverse PPO run with cosine LR 1e-3->1e-4, sigma 0.67 held to 1500 and fixed
+    entropy 0.001 (2026-12-21 local run, stopped ~iter 790) learned quickly (success_rate 0.61,
+    success_blocker peak ~0.22, stairs_up ~0.58 by iter 200-400) and then drifted progressively
+    into slow/stalled behavior: stairs_up 0.58->0.11, success_blocker 0.24->0.10, time_out
+    0.02->0.18, standstill_frac 0.02->0.07, base_contact flat ~0.36, stairs_down rising
+    0.60->0.76. Environment/path/reward distributions were stable, so this was optimization
+    drift under sustained high LR/Adam with no KL constraint and maximum exploration noise,
+    not a reward or network failure. This runner therefore uses a more conservative PPO recipe,
+    aligned with the proven MDPO v1.6 noise/entropy schedules:
+      * LR cosine 2.5e-4 -> 2.5e-5 over `max_iterations` (canonical Adam PPO range; the
+        2026-12-21 3e-4 run still had an early global collapse at iter ~140-200 while sigma was
+        pinned at 0.67, after which no_blocker/stairs recovered but blocker success stayed ~0.10);
+      * a lower/earlier log_std ceiling: sigma 0.55 held to 100, then 0.50 by 1800, 0.37 by
+        3200 and 0.25 through the 4000->5500 tail (the 0.67 early plateau maximized policy
+        stochasticity during the value-loss spike that triggered the conservative timeout basin);
+      * entropy_coef 0.001 cosine-annealed to 0 (hold 400, decay span 2600).
     """
 
     experiment_name = "go2w_navigation_ppo_pathaware_v1p6"
@@ -232,14 +254,32 @@ class Go2WNavPPORunnerPathAwareV1p6Cfg(Go2WNavMDPORunnerPathAwareV1p6Cfg):
         entropy_coef=0.001,
         num_learning_epochs=5,
         num_mini_batches=4,
-        learning_rate=1.0e-3,
-        # PPO only implements `adaptive` (KL-scaled LR); other schedules silently keep the
-        # initial LR frozen (see PPO.update). Do not set `cosine` here.
-        schedule="adaptive",
+        learning_rate=2.5e-4,
+        # Cosine decay to a 2.5e-5 floor (canonical PPO/Adam range). 1e-3 collapsed the 12-21 run;
+        # 3e-4 still showed an early conservative collapse at 140-200, hence the tighter recipe.
+        min_learning_rate=2.5e-5,
+        schedule="cosine",
         desired_kl=0.01,
+        # 2026-12-22: stop the remaining epochs of an update when the mini-batch approximate KL
+        # exceeds 0.03, guarding against the recurring early global collapse (~iter 140-190).
+        target_kl=0.03,
         gamma=0.999,
         lam=0.95,
         max_grad_norm=1.0,
+        entropy_schedule="cosine",
+        min_entropy_coef=0.0,
+        entropy_hold_iters=400,
+        entropy_decay_span=2600,
+        log_std_schedule="cosine",
+        log_std_anneal_start=100,
+        log_std_anneal_mid=1800,
+        log_std_anneal_end=3200,
+        log_std_max_initial=-0.6,
+        log_std_max_mid=-0.7,
+        log_std_max_final=-1.0,
+        log_std_tail_start=4000,
+        log_std_tail_end=5500,
+        log_std_tail_max=-1.3862943611198906,
     )
 
     def __post_init__(self):

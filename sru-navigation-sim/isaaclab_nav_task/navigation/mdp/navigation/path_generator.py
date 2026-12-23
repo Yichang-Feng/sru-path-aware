@@ -13,6 +13,7 @@ environment's goal/spawn is resampled - see
 
 from __future__ import annotations
 
+import math
 import os
 import random
 from typing import Optional, Sequence
@@ -1244,8 +1245,11 @@ class GlobalPath:
         # each resampled xy. LOS collapses a staircase into one chord (per-cell step rise <=
         # max_height_diff), and `resample_path` interpolates z straight across it, so the path
         # floated through/inside the steps on long spans and its dir_z was a shallow ramp. Snapping
-        # z here also makes the injection guard below see real stair dz values.
+        # z here also makes the injection guard below see real stair dz values. If a long chord
+        # still skips a terrain rise between waypoints, rebuild the 15 points from a cell-resolution
+        # terrain-following polyline so at least the hill/platform is represented.
         path = self.snap_path_z_to_heightfield(path)
+        path = self._refine_terrain_waypoints(path)
 
         # 3) at most one structured local blocking event per episode
         self.block_event = None
@@ -1292,6 +1296,95 @@ class GlobalPath:
             iy = int(np.clip(np.rint(y), 0, cols - 1))
             snapped[i, 2] = float(heights[ix, iy])
         return snapped
+
+    def _segment_worst_cut(self, a: np.ndarray, b: np.ndarray) -> tuple[float, np.ndarray, float]:
+        """Largest height-map excess above the straight 3D chord a->b along its xy rasterisation.
+
+        Returns `(excess_in_height_units, xy_point, z_height)` at the worst cell; excess <= 0 means
+        the chord stays on/above the terrain everywhere along the segment.
+        """
+        heights = self.prm._height_np
+        cc, rr = self.prm._segment_cells(a, b)
+        if cc.size == 0:
+            return -1.0, a[:2].copy(), float(a[2])
+        x0, y0, z0 = float(a[0]), float(a[1]), float(a[2])
+        x1, y1, z1 = float(b[0]), float(b[1]), float(b[2])
+        dx, dy = x1 - x0, y1 - y0
+        dxy2 = dx * dx + dy * dy
+        if dxy2 < 1e-12:
+            t = np.zeros(cc.shape, dtype=np.float64)
+        else:
+            t = np.clip(((cc - x0) * dx + (rr - y0) * dy) / dxy2, 0.0, 1.0)
+        z_chord = z0 + t * (z1 - z0)
+        terrain_h = heights[cc, rr].astype(np.float64)
+        excess = terrain_h - z_chord
+        k = int(np.argmax(excess))
+        tk = float(t[k])
+        point_xy = np.array([x0 + tk * dx, y0 + tk * dy], dtype=np.float64)
+        return float(excess[k]), point_xy, float(terrain_h[k])
+
+    def _refine_terrain_waypoints(self, path: np.ndarray) -> np.ndarray:
+        """Insert a terrain-peak waypoint when a 15-point chord skips a stair/platform hill.
+
+        LOS smoothing may collapse a full ground->stairs->platform->stairs->ground hill into one
+        straight xy segment (each tread rise is <= max_height_diff); snapping only the sparse
+        waypoints then leaves both endpoints at ground z and the 3D segment passes through the
+        hill. For each offending chord insert the terrain peak (on the same validated xy line, so
+        the split sub-segments remain passable); when the fixed waypoint budget is full, drop the
+        least-deviating interior corner whose shortcut is still passable and terrain-safe.
+        """
+        pts = np.asarray(path, dtype=np.float64).copy()
+        num_points = int(self.cfg.num_smooth_points)
+        tol_units = 0.10 / max(float(self.prm.v_scale), 1e-9)  # 10 cm physical tolerance
+        for _ in range(max(2, num_points)):
+            worst = None
+            for i in range(len(pts) - 1):
+                excess, xy, z_h = self._segment_worst_cut(pts[i], pts[i + 1])
+                if excess > tol_units and (worst is None or excess > worst[0]):
+                    worst = (excess, i, xy, z_h)
+            if worst is None:
+                break
+            _, seg_i, xy, z_h = worst
+            new_pt = np.array([xy[0], xy[1], z_h], dtype=np.float64)
+            if float(np.min(np.linalg.norm(pts[:, :2] - new_pt[:2], axis=1))) < 1e-6:
+                break
+            if len(pts) < num_points:
+                pts = np.insert(pts, seg_i + 1, new_pt, axis=0)
+                continue
+            if len(pts) > num_points:
+                break
+            # Budget full: free one slot by dropping the least-deviating removable interior corner.
+            best = None
+            for j in range(1, len(pts) - 1):
+                a, b = pts[j - 1], pts[j + 1]
+                if j == seg_i + 1:
+                    continue  # don't delete the endpoint of the offending segment we are splitting
+                if not self.prm.segment_passable(a, b, self._plan_padding_m):
+                    continue
+                excess_j, _, _ = self._segment_worst_cut(a, b)
+                if excess_j > tol_units:
+                    continue
+                ab = b[:2] - a[:2]
+                l2 = float(ab @ ab)
+                if l2 < 1e-12:
+                    dev = float(np.linalg.norm(pts[j, :2] - a[:2]))
+                else:
+                    t = float(np.clip((pts[j, :2] - a[:2]) @ ab / l2, 0.0, 1.0))
+                    dev = float(np.linalg.norm(pts[j, :2] - (a[:2] + t * ab)))
+                if best is None or dev < best[0]:
+                    best = (dev, j)
+            if best is None:
+                break
+            drop_j = best[1]
+            ins = seg_i + 1
+            pts = np.insert(pts, ins, new_pt, axis=0)
+            remove_idx = drop_j if drop_j < ins else drop_j + 1
+            if remove_idx == ins:
+                remove_idx += 1 if ins + 1 < len(pts) else -1
+                if remove_idx < 0 or remove_idx >= len(pts) or remove_idx in (0, len(pts) - 1):
+                    break
+            pts = np.delete(pts, remove_idx, axis=0)
+        return pts
 
     def _block_probability(self) -> float:
         """Ramped probability of injecting a blocking event (0.15 -> 0.30 over `block_prob_ramp_iters`)."""
@@ -1512,12 +1605,15 @@ class GlobalPath:
     def build_dense_path(self, path: np.ndarray) -> None:
         """Dense path in height-map coordinates, with `z_offset` already applied.
 
-        Vertex-preserving so the 64-point local-path observation follows the same polyline as the
-        15-point global path instead of cutting its corners.
+        Vertex-preserving in xy so the 64-point local-path observation follows the same polyline
+        as the global path instead of cutting its corners, and every dense point's z is refreshed
+        from the height map: linear z interpolation between sparse waypoints left the local path
+        (and its dir_z / FiLM context) at ground height inside stair flights and platforms.
         """
         dense = self.resample_path_preserving_vertices(
             np.array(path, dtype=np.float64), self.cfg.num_dense_points
         )
+        dense = self.snap_path_z_to_heightfield(dense)
         dense[:, 2] += self.cfg.z_offset / self.prm.v_scale
         self.path_dense = dense
 

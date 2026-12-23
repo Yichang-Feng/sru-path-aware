@@ -60,6 +60,25 @@ each episode picks a class uniformly at reset; the height keeps the original 0.6
 """
 
 
+def blocker_placement_attempts() -> int:
+    """How many size classes one episode-prop placement attempt may try (default 1).
+
+    The first drawn class is unchanged; if its footprint/side-clearance/local-detour gate rejects
+    every vertex, the remaining draws try further classes before giving up. This raises the
+    realized blocker-episode fraction without changing the underlying path gate.
+    """
+    raw = os.environ.get("GO2W_BLOCKER_PLACEMENT_ATTEMPTS", "").strip()
+    if not raw:
+        return 1
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"GO2W_BLOCKER_PLACEMENT_ATTEMPTS must be an integer, got {raw!r}.") from exc
+    if value < 1:
+        raise ValueError(f"GO2W_BLOCKER_PLACEMENT_ATTEMPTS must be >= 1, got {value}.")
+    return value
+
+
 def blocker_size_classes() -> tuple[float, ...]:
     """Return the sorted blocker footprint side classes in metres."""
     raw = os.environ.get("GO2W_BLOCKER_SIZES", "").strip()

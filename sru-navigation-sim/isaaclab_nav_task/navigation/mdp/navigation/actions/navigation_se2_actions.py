@@ -173,16 +173,43 @@ class PerceptiveNavigationSE2Action(ActionTerm):
         else:
             raise ValueError(f"Unknown policy distribution type: {self.cfg.policy_distr_type}")
 
+        nonnegative_vx = bool(getattr(self.cfg, "nonnegative_vx", False))
+        if nonnegative_vx:
+            # Forward-only parameterization: vx = v_max * max(tanh(a_vx), 0). Negative raw actions
+            # become an exact zero command before bias/scaling, so stopping is easy and there is
+            # no reverse blind zone.
+            self._processed_navigation_velocity_actions[:, 0].clamp_(min=0.0)
+
         # compute the current speed of the robot to generate low-level actions based on the current speed
         observations = self._env.observation_manager.compute_group(group_name=self.cfg.observation_group)
         base_lin_vel = observations[:, 0:3]
         vel_xyz = base_lin_vel.norm(dim=1, keepdim=True)
 
         # [vx, vy, omega]
-        self._processed_navigation_velocity_actions = (self._processed_navigation_velocity_actions + vel_xyz * self._policy_bias) * self._policy_scaling
+        bias_term = vel_xyz * self._policy_bias
+        if nonnegative_vx:
+            # Do not let the randomized additive bias turn an action of "stop" back into a
+            # positive forward creep (or require the final clamp to repair it).
+            bias_term = bias_term.clone()
+            bias_term[:, 0] = 0.0
+        self._processed_navigation_velocity_actions = (self._processed_navigation_velocity_actions + bias_term) * self._policy_scaling
+
+        min_forward_velocity = getattr(self.cfg, "min_forward_velocity", None)
+        if min_forward_velocity is not None:
+            self._processed_navigation_velocity_actions[:, 0].clamp_(min=float(min_forward_velocity))
+        elif nonnegative_vx:
+            self._processed_navigation_velocity_actions[:, 0].clamp_(min=0.0)
 
         # Apply low-pass filter to smooth velocity commands and add delay effect
         self._processed_navigation_velocity_actions = self.apply_low_pass_filter(self._processed_navigation_velocity_actions)
+        lower_bound = min_forward_velocity
+        if lower_bound is None and nonnegative_vx:
+            lower_bound = 0.0
+        if lower_bound is not None:
+            # Clamp both the emitted command and the filter state so a previous negative command
+            # cannot bleed through the low-pass filter on the next step.
+            self._processed_navigation_velocity_actions[:, 0].clamp_(min=float(lower_bound))
+            self._prev_filtered_velocity_commands[:, 0].clamp_(min=float(lower_bound))
 
     @torch.inference_mode()
     def apply_actions(self):
